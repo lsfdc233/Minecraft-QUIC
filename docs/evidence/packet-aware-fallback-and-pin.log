@@ -1,0 +1,36 @@
+# Phase 2C live fallback and wrong-pin checks against isolated Youer b85b26e0 test server — 2026-12-20
+# Test dir .research/youer-test (ignored); live 25565/PID 3688 untouched. Client = normal NeoForge 21.1.264 dev client.
+#
+# == A. QUIC unavailable -> TCP fallback (21:22-21:23) ==
+# server.properties: online-mode=false; test config server.enabled=false so no UDP QUIC listener; TCP listener on 25570 stayed up.
+# client config packet_aware=true. Screenshot: docs/evidence/packet-aware-youer-tcp-fallback.png
+
+== A CLIENT ==
+[21:23:24] [Render thread/INFO] [minecraft/ConnectScreen]: Connecting to 127.0.0.1, 25570
+[21:23:26] [Server Connector #1/INFO] [lsf_quic/]: LSF QUIC packet-aware negotiation unavailable for 127.0.0.1:25570 (QUIC handshake to 127.0.0.1:25570 is unavailable: Connection timed out after 1500 ms); continuing with the Phase 1/TCP selection path
+[21:23:28] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC unavailable for 127.0.0.1:25570 (QUIC handshake to 127.0.0.1:25570 is unavailable: Connection timed out after 1500 ms); falling back to TCP
+[21:23:28] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF TCP fallback connected to 127.0.0.1:25570 (127.0.0.1:25570); transport for this session is TCP
+[21:23:32] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[21:23:49] [Render thread/INFO] [minecraft/Minecraft]: Stopping!
+
+== A SERVER ==
+[21:22:19] [Server thread/INFO] [lsf_quic]: LSF QUIC server is disabled by config; vanilla TCP remains available
+[21:23:31] [Server thread/INFO]: Dev加入了游戏
+[21:23:31] [Server thread/INFO]: Dev[/127.0.0.1:5162] logged in with entity id 1 at (-4.5, -60.0, 4.540298516894267)
+
+# == B. Wrong pin -> security failure, no fallback (21:25-21:26) ==
+# server config server.enabled=true, packet_aware=true, online-mode=false. Client pin temporarily changed to all-zero 64 hex; reverted afterwards.
+# Screenshot: docs/evidence/packet-aware-wrong-pin.png (title 'Failed to Quick Play'; big message shows expected zeros vs actual server fingerprint).
+
+== B CLIENT ==
+[21:26:30] [Render thread/INFO] [minecraft/ConnectScreen]: Connecting to 127.0.0.1, 25570
+[21:26:33] [Server Connector #1/ERROR] [lsf_quic/]: LSF QUIC packet-aware security failure for 127.0.0.1:25570; refusing any fallback: QUIC server certificate rejected for 127.0.0.1:25570 (PIN_MISMATCH): server certificate SHA-256 fingerprint mismatch: expected 0000000000000000000000000000000000000000000000000000000000000000 but got 023a19080955f507e1b993b2e8bbaf8e3283c224b2126d32d4daf929fc1116c1
+[21:26:33] [Server Connector #1/ERROR] [minecraft/ConnectScreen]: Couldn't connect to server
+java.lang.IllegalStateException: LSF QUIC packet-aware security failure for 127.0.0.1:25570
+
+== B SERVER ==
+[21:25:13] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true); TCP listener untouched, clients without the mod keep using TCP
+# No 'packet-aware pipeline attached' and no Dev login lines after 21:25:13; server never accepted a session for this attempt.
+
+# Raw logs: .research/logs/client-2c-fallback-1.log, .research/logs/youer-fallback-latest.log,
+# .research/logs/client-2c-badpin-1.log, .research/logs/youer-wrongpin-latest.log (all ignored).

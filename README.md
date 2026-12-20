@@ -7,7 +7,7 @@ Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务
 >
 > **Phase 2A/2B（2026-12-20）**：`git init` + Phase 1 初始提交；网络栈审计 `docs/research/minecraft-network-pipeline.md`；Frame v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个单元测试）。
 >
-> **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已实测普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）与 **Youer 1.21.1-b85b26e0 实服（offline-mode，隔离 25570 测试实例）** 的登录、Configuration、Play、移动；两端日志确认跳过原版压缩，运行时 handler 顺序符合设计。**online-mode 正版登录尚未通过**：一次 online-mode=true 尝试被客户端 `Invalid session` 阻塞（没有正版测试账号，未走到 cipher 跳过路径），因此仍属实验功能。详见 `docs/testing.md` §7–§8 与 `docs/research/packet-pipeline-integration.md`。
+> **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已实测普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）与 **Youer 1.21.1-b85b26e0 实服（offline-mode，隔离 25570 测试实例）** 的登录、Configuration、Play、移动；两端日志确认跳过原版压缩，运行时 handler 顺序符合设计；并实测 QUIC 不可用→TCP 回退、错误 pin 拒绝回退。**online-mode 正版登录尚未通过**：一次 online-mode=true 尝试被客户端 `Invalid session` 阻塞（没有正版测试账号，未走到 cipher 跳过路径），因此仍属实验功能。详见 `docs/testing.md` §7–§8 与 `docs/research/packet-pipeline-integration.md`。
 
 ## 这一版做了什么
 

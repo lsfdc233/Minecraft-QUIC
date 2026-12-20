@@ -146,7 +146,7 @@ UDP QUIC stream → server bridge → loopback TCP → Netty channel
 - [x] channelActive context handoff + `lsf_frame_out`/`lsf_frame_in` Adapter 安装；加入 loopback/ACTIVE 校验与 thread-start 失败清理；
 - [x] Frame v2 + PacketId/sequence 校验（序列在全部字段校验通过后才提交）；`LsfFrameAdapterTest` 6 个 EmbeddedChannel 测试；
 - [x] `setEncryptionKey`/`setupEncryption` 条件跳过，`encrypted=true`；`setupCompression` 条件跳过——**Youer 实服的 setupCompression 跳过已从两端日志确认**；online-mode 的 cipher 跳过尚未实机执行；
-- [ ] 完整验收矩阵：Login/Configuration/Play 在普通 NeoForge 服务端与 **Youer b85b26e0 offline-mode 实服** 均通过；移动、`/help` 已过；NeoForge payload 专项、玩家交互、区块/传送、pin 错实机回退、UDP 不可用实机回退、中途异常断开**仍未做**；
+- [ ] 完整验收矩阵：Login/Configuration/Play 在普通 NeoForge 服务端与 **Youer b85b26e0 offline-mode 实服** 均通过；移动、`/help`、QUIC 不可用→TCP 实机回退、pin 错误实机拒绝回退已过（见 `docs/testing.md` §9）；NeoForge payload 专项、玩家交互、区块/传送、中途异常断开**仍未做**；
 - [ ] 普通 NeoForge 客户端 × **Youer online-mode 实服**测试（未通过前不宣称支持；尝试被客户端 `Invalid session` 阻塞，见 §9）；
 - [x] 全量回归：49 个测试全部通过（Phase 1 13 + Frame v2 20 + Phase 2C 16）；
 

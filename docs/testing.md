@@ -86,7 +86,7 @@ PONG_MATCH=true
 
 - 模组 JAR（最新，含 Phase 2C 硬化与 Youer 验证）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
 - 测试 XML：`build/test-results/test/TEST-*.xml`（当前 49 tests / 0 failures，见 §7.2 与 §8.4）。
-- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`。
 
 ## 5. 下一阶段增量（2026-12-20）
 
@@ -151,7 +151,7 @@ PONG_MATCH=true
 
 - §7.3 只验证普通 NeoForge 服务端；**Youer b85b26e0 实服 offline-mode 已另行验证通过（见 §8）**，但 Youer online-mode 未通过。
 - **online-mode=true 未通过验收**：尝试见 §8.3。没有正版账号可用，客户端在 `joinServer` 就被拒绝，未走到 `ServerboundKeyPacket`/`setupEncryption`；`setEncryptionKey` 与 `setupEncryption` 的跳过都未被实机执行。
-- 尚未系统验证：正版在线登录、secure chat / ProfileKeyPair、ServerTransfer、自定义 payload 通道的专项、玩家交互（攻击/放置/使用物品）、区块传输/传送、多个玩家、pin 错误实机回退、UDP 不可用实机回退、中途异常断开、性能。
+- 尚未系统验证：正版在线登录、secure chat / ProfileKeyPair、ServerTransfer、自定义 payload 通道的专项、玩家交互（攻击/放置/使用物品）、区块传输/传送、多个玩家、QUIC 中途断开、性能。pin 错误实机拒绝与 UDP 不可用/TCP 回退已在 §9 补测。
 - `client.packet_aware`/`server.packet_aware` 默认 false；未默认开启。Phase 2C 现在使用 `ProtocolLimits.PACKET_TRANSPORT`：`maxPacketSize=(1<<21)-1=2,097,151`、`maxFrameSize=2,097,176`，覆盖完整 Varint21 wire packet；无压缩上限从 1MiB 提升到 2MiB 后仍未专门做大区块/传送测试。
 - 未测试带实际全部 mod/plugin 的生产部署或独立 NeoForge 服务端 JAR；本次是 Gradle dev 客户端 + 隔离 Youer b85b26e0 server jar。
 - 已知架构限制（review 记录）：经回环桥接后服务端看到的玩家远端地址均为 127.0.0.1，`prevent-proxy-connections` 必须保持 false；否则正版 `hasJoinedServer` 可能失败且 IP 封禁/日志语义不准确。
@@ -193,3 +193,29 @@ PONG_MATCH=true
 - 新增诊断日志：`skipped vanilla compression setup`、`skipped Minecraft stream cipher setup via setEncryptionKey/setupEncryption`；并增加 protocol limits 单测（+1）。
 - 最终：`gradlew build` 成功；**49 tests，0 failures/0 errors**。JAR：9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`。
 - 仍未处理/需排期：`setupCompression` 取消也跳过 Paper 的 COMPRESSION_THRESHOLD_SET/COMPRESSION_DISABLED 事件；插件可在 splitter 前插 handler（`ChannelInitializeListener`）可能与 `lsf_frame_in` 次序冲突；服务端 stop 与 register handoff 的竞态；`prevent-proxy-connections` 必须 false 与真实 IP 语义；带宽/内存/性能与多玩家。
+## 9. 验收矩阵补测：live 回退与 pin 错误（2026-12-20 晚）
+
+环境仍为隔离 Youer b85b26e0（25570，offline-mode 初始），普通 NeoForge 21.1.264 dev 客户端；线上 25565/PID 3688 未动。
+
+### 9.1 QUIC 不可用 → TCP 回退（通过）
+
+- 配置：测试服 `server.enabled=false`（关闭 QUIC listener，TCP listener 仍在 25570）；客户端 `packet_aware=true`。
+- 客户端日志：`packet-aware negotiation unavailable ... (Connection timed out after 1500 ms); continuing with the Phase 1/TCP selection path` → 现有 Phase 1 路径也失败（再等 1500 ms）→ `LSF QUIC unavailable ... falling back to TCP` → `LSF TCP fallback connected ... transport for this session is TCP` → `Dev joined the game`。
+- 服务端日志：`LSF QUIC server is disabled by config; vanilla TCP remains available` → `Dev加入了游戏` / `Dev[...] logged in ...`；无 `packet-aware pipeline attached`。
+- 结果：客户端在约 3 秒内回退到普通 TCP 并正常进服，证明 QUIC 不可用回退路径仍可用；同时说明开启 packet_aware 但服务端不支持时会多等一轮 1500 ms（Phase1 也尝试一次）。
+- 证据：`docs/evidence/packet-aware-fallback-and-pin.log` §A、`docs/evidence/packet-aware-youer-tcp-fallback.png`。
+
+### 9.2 错误 pin → 安全失败，不回退（通过）
+
+- 配置：测试服 `server.enabled=true`、`packet_aware=true`、`online-mode=false`；客户端 pin 临时改为 64 个 0（之后已恢复原 pin）。
+- 客户端日志：`LSF QUIC packet-aware security failure for 127.0.0.1:25570; refusing any fallback: ... (PIN_MISMATCH): ... expected 000... but got 023a...` → `ConnectScreen: Couldn't connect to server`；界面截图显示 `Failed to Quick Play` 与指纹错误。
+- 服务端日志没有新的 `packet-aware pipeline attached`、没有 `Dev joined the game`；未建立 QUIC 或 TCP 会话。
+- 结果：packet-aware 预检的 PIN_MISMATCH 被识别为安全失败并拒绝回退 TCP；与单测 `QuicConnectionNegotiatorTest.pinMismatchIsASecurityFailureAndNotAFallback` 一致。
+- 证据：`docs/evidence/packet-aware-fallback-and-pin.log` §B、`docs/evidence/packet-aware-wrong-pin.png`。
+
+### 9.3 仍未补测
+
+- QUIC 会话建立后中途断开（不能切换 TCP 继续原会话）实机测试；
+- 玩家交互、实体更新、区块传输/传送、多个玩家；
+- NeoForge payload 通道专项、安全聊天/ProfileKeyPair、ServerTransfer；
+- online-mode（需有效正版会话，见 §8.3）。
