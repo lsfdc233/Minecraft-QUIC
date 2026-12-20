@@ -235,6 +235,13 @@ public final class LsfStreamSpill implements AutoCloseable {
         totalPendingBytes -= recordSize;
         deliveredFrames++;
         deliveredBytes += recordSize;
+        if (lane.pendingFrames == 0L) {
+            // Drained lanes must not keep byte offsets growing forever across spill/refill churn.
+            // Truncate now so disk usage is bounded by the current pending quota, not session lifetime.
+            lane.file.setLength(0L);
+            lane.readOffset = 0L;
+            lane.writeOffset = 0L;
+        }
         return new Record(wireBytes, enqueueNanos);
     }
 

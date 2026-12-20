@@ -1037,6 +1037,39 @@ class MultiStreamRelayTest {
         }
     }
 
+    @Test
+    @Timeout(20)
+    void spillModeWatchdogResetsBaselineForFirstFrameAfterIdle(@TempDir Path spillDir) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-spill-watchdog-idle");
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        fixture.abortAction(), "relay-test-spill-watchdog-idle", Duration.ofMillis(300),
+                        LsfSpillPolicy.enabled(spillDir, 64 * 1024, 128 * 1024)));
+                Thread.sleep(700); // connection is idle for longer than the no-progress timeout
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                localOut.write(FrameCodec.encode(bulkFrame(2L, 1, 200), small));
+                localOut.flush();
+                PipedInputStream peerIn = fixture.peerInputs.get(StreamType.BULK);
+                waitAvailable(peerIn, 1, 5000);
+                FrameInputStream in = new FrameInputStream(peerIn, small);
+                assertNotNull(in.readFrame());
+                assertFalse(result.isDone(),
+                        "the first outbound frame after an idle period must not be killed by a stale watchdog baseline");
+                assertFalse(fixture.remoteAborted.get());
+                fixture.localPeer.shutdownOutput();
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                assertFalse(result.get(5, TimeUnit.SECONDS));
+            } finally {
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
     private static ProtocolLimits smallSpillLimits() {
         return new ProtocolLimits(1024, 1000, 4096, 2400L, 1200L, 250L);
     }

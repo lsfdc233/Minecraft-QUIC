@@ -597,6 +597,7 @@ public final class MultiStreamRelay {
 
         // ---- Writer stall watchdog: a blocked Kwik OutputStream must not hang the session forever. ----
         Thread stallWatchdog = Thread.ofPlatform().daemon().name(threadName + "-writer-watchdog").unstarted(() -> {
+            boolean wasPendingOutbound = false;
             try {
                 while (true) {
                     synchronized (lock) {
@@ -607,6 +608,12 @@ public final class MultiStreamRelay {
                                 // some other writer keeps completing frames. Fail only when outbound work
                                 // remains and no writer has made progress for the whole timeout window.
                                 boolean pendingOutbound = hasPendingOutbound(queues, mailboxes, spill);
+                                if (pendingOutbound && !wasPendingOutbound) {
+                                    // New outbound work starts a fresh no-progress window; an idle
+                                    // connection's stale progress timestamp must not fail its first frame.
+                                    lastOutboundProgressNanos.set(now);
+                                }
+                                wasPendingOutbound = pendingOutbound;
                                 if (pendingOutbound) {
                                     long noProgressNanos = now - lastOutboundProgressNanos.get();
                                     if (noProgressNanos >= writerStallNanos) {

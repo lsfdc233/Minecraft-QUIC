@@ -37,3 +37,12 @@
 - 测试：`LsfStreamSpillTest`、`MultiStreamRelayTest`（新增/改写：T1 spill 开启 BULK 阻塞下 REALTIME 通过；T2 sticky/refill 反复跨边界 FIFO 恰好一次；T3 spill 配额满回退暂停不丢；T4 先判后放；T5 本地 EOF spill drain 后 FIN；T6 运行期 spill append IO 失败 fail-closed 清理；W1 spill 模式 watchdog 容忍单流阻塞/全无进展仍 fail）全部通过；全量 **188 个 JUnit 测试**（35 个测试类）通过；未运行高负载/多玩家/长时/实机（未做性能验收）。
 - 未完成/边界：未做 server-wide 全局 spill 配额（当前仅 per-session 每流/总配额）；spill 文件为明文临时数据，依赖用户私有目录与 close 清理（崩溃残留不恢复）；spill 配额满仍退回暂停 upload（不丢、不 fail）；真实磁盘满/IO 异常只以目录删除后的 append IOException 确定性覆盖；未做 SendBuffer probe/per-stream source/outbound direct；上游 Netty 无界、QUIC MAX_DATA/入站锁残余耦合与默认关闭时 H1 原样不变，均未宣称解决。
 
+
+## P1 spill-valve 独立复审与 High 修复（2026-12-21 07:2x）
+
+- 复审报告 docs/research/phase4-spill-review.md（reviewer：默认 off 路径无 Blocker/High、可保留 main；但 spill 启用前有 2 High，已复现并修复）。
+- **H1 High**：spill 文件只追加、poll 不截断，quota 只限 pending → 反复 spill/refill 磁盘无界。修复：Lane pendingFrames==0 时 setLength(0)+readOffset/writeOffset=0；新增 2000 次 churn 文件长度≤recordSize 回归测试。
+- **H2 High**：spill 模式 lastOutboundProgressNanos 只在初始化和 writer 完成时更新；空闲>timeout 后首个正常帧会被误杀。修复：watchdog 用 wasPendingOutbound 检测 none→pending 时重置 baseline；新增 idle 700ms（timeout300ms）后发送正常帧应存活的回归测试。
+- 修复后 clean build 成功，**190 tests / 35 suites / 0 failures**；JAR 9,758,102 bytes SHA-256 6E289F0B46A3CDC6C80371D3D11A36D1C2B3D99235E8BDDB96D5C7973AFBE65D。
+- 未做：真实 spill 高负载/多人/长时；spill 启用后由复审 Medium 列出的锁内磁盘 IO、无跨 session 配额、启动 per>total 校验等仍未处理。默认 off 的 H1 原样（先判后放修复除外）。
+

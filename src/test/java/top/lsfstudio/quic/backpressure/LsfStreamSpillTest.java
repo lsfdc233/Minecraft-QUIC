@@ -121,4 +121,29 @@ class LsfStreamSpillTest {
             assertEquals(20L, LsfStreamSpill.recordSize(8));
         }
     }
+
+    @Test
+    void drainedLaneTruncatesFileSoChurnDoesNotGrowUnbounded(@TempDir Path tempDir) throws Exception {
+        try (LsfStreamSpill spill = LsfStreamSpill.open(LsfSpillPolicy.enabled(tempDir, 1024, 2048), 64)) {
+            byte[] wire = new byte[64];
+            for (int i = 0; i < 2000; i++) {
+                assertEquals(LsfStreamSpill.AppendResult.APPENDED, spill.tryAppend(StreamType.BULK, wire, i));
+                assertTrue(spill.poll(StreamType.BULK) != null);
+            }
+            assertEquals(0L, spill.totalPendingBytes());
+            try (var files = Files.list(spill.sessionDirectory())) {
+                long spillFiles = 0;
+                long maxLength = 0;
+                for (Path path : files.toList()) {
+                    if (path.getFileName().toString().endsWith(".spill")) {
+                        spillFiles++;
+                        maxLength = Math.max(maxLength, Files.size(path));
+                    }
+                }
+                assertTrue(spillFiles > 0);
+                assertTrue(maxLength <= LsfStreamSpill.recordSize(64),
+                        "drained spill file must be truncated; maxLength=" + maxLength);
+            }
+        }
+    }
 }
