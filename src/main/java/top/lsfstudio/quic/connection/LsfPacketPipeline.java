@@ -26,6 +26,9 @@ public final class LsfPacketPipeline {
     public static final String OUTBOUND_HANDLER = "lsf_frame_out";
     private static final AttributeKey<LsfConnectionContext> CONTEXT_KEY =
             AttributeKey.valueOf("lsf_quic:connection_context");
+    /** Bit mask: 1 = serverbound custom payload logged, 2 = clientbound custom payload logged. */
+    private static final AttributeKey<Integer> CUSTOM_PAYLOAD_SEEN =
+            AttributeKey.valueOf("lsf_quic:custom_payload_seen");
 
     private LsfPacketPipeline() {
     }
@@ -57,6 +60,17 @@ public final class LsfPacketPipeline {
                 classified = LsfPacketClassifier.classify(protocolState, direction, packet.getClass());
             } catch (RuntimeException e) {
                 classified = StreamType.CONTROL;
+            }
+        }
+        if (packet.getClass().getName().endsWith("CustomPayloadPacket")) {
+            int bit = flow == PacketFlow.CLIENTBOUND ? 2 : 1;
+            Integer seen = channel.attr(CUSTOM_PAYLOAD_SEEN).get();
+            if (seen == null || (seen & bit) == 0) {
+                channel.attr(CUSTOM_PAYLOAD_SEEN).set((seen == null ? 0 : seen) | bit);
+                LOGGER.info("LSF QUIC multi-stream: custom payload {} classified as {} (state={}, flow={})",
+                        packet.getClass().getSimpleName(),
+                        classified == null ? StreamType.CONTROL : classified,
+                        state, flow);
             }
         }
         LsfOutboundRouting.recordSelection(channel, delimiter, classified);
