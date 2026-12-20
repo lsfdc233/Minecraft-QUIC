@@ -9,7 +9,11 @@ import org.slf4j.LoggerFactory;
 import tech.kwik.core.QuicStream;
 import top.lsfstudio.quic.QuicConfig;
 import top.lsfstudio.quic.bridge.StreamRelay;
+import top.lsfstudio.quic.connection.LsfConnectionContext;
+import top.lsfstudio.quic.connection.LsfConnectionContextRegistry;
+import top.lsfstudio.quic.connection.TransportMode;
 import top.lsfstudio.quic.protocol.QuicProtocol;
+import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.transport.QuicServerTransport;
 import top.lsfstudio.quic.transport.QuicTls;
 
@@ -106,7 +110,7 @@ public final class QuicServerService {
                 stopping = false;
 
                 InetAddress bindAddress = InetAddress.getByName(QuicConfig.SERVER_BIND_ADDRESS.get());
-                QuicServerTransport candidate = QuicServerTransport.builder()
+                QuicServerTransport.Builder endpointBuilder = QuicServerTransport.builder()
                         .port(port)
                         .bindAddress(bindAddress)
                         .alpn(QuicProtocol.ALPN)
@@ -118,12 +122,16 @@ public final class QuicServerService {
                         .maxBidirectionalStreamBufferSize(QuicConfig.SERVER_STREAM_BUFFER_BYTES.get())
                         .maxConnectionBufferSize(QuicConfig.SERVER_CONNECTION_BUFFER_BYTES.get())
                         .handshakeTimeout(Duration.ofMillis(QuicConfig.SERVER_HANDSHAKE_TIMEOUT_MS.get()))
-                        .idleTimeout(Duration.ofMillis(QuicConfig.SERVER_IDLE_TIMEOUT_MS.get()))
-                        .start();
+                        .idleTimeout(Duration.ofMillis(QuicConfig.SERVER_IDLE_TIMEOUT_MS.get()));
+                boolean packetAware = QuicConfig.SERVER_PACKET_AWARE.get();
+                if (packetAware) {
+                    endpointBuilder.additionalProtocol(QuicProtocol.ALPN_PACKET_V2, QuicServerService::handlePacketAwareStream);
+                }
+                QuicServerTransport candidate = endpointBuilder.start();
                 transport = candidate;
                 installShutdownHook();
-                LOGGER.info("LSF QUIC listening on udp://{} (alpn={}); TCP listener untouched, clients without the mod keep using TCP",
-                        candidate.localAddress(), candidate.alpn());
+                LOGGER.info("LSF QUIC listening on udp://{} (alpn={}, packet_aware={}); TCP listener untouched, clients without the mod keep using TCP",
+                        candidate.localAddress(), candidate.alpn(), packetAware);
             } catch (Throwable t) {
                 LOGGER.error("LSF QUIC failed to start; the server keeps running with vanilla TCP only", t);
                 cleanupResources();
@@ -195,6 +203,7 @@ public final class QuicServerService {
             }
         }
         BACKEND_SOCKETS.clear();
+        LsfConnectionContextRegistry.clearServerHandoffs();
         ExecutorService executor = streamExecutor;
         streamExecutor = null;
         if (executor != null) {
@@ -253,6 +262,84 @@ public final class QuicServerService {
         }
     }
 
+    /**
+     * Phase 2C: the lsf-quic/2 stream carries LSF Frame v2 bytes, not a raw Minecraft
+     * TCP stream. The local Minecraft pipeline gets the same bytes over a loopback
+     * socket whose source port identifies the per-connection context. The normal
+     * Minecraft login still runs; only its wire bytes are wrapped in LSF frames.
+     */
+    private static void handlePacketAwareStream(QuicStream stream) {
+        if (stopping || streamExecutor == null) {
+            abortStream(stream);
+            return;
+        }
+        if (!streamSlots.tryAcquire()) {
+            LOGGER.warn("LSF QUIC: connection limit reached; rejecting a packet-aware stream");
+            abortStream(stream);
+            return;
+        }
+        int id = TUNNEL_IDS.incrementAndGet();
+        Socket backend = null;
+        int sourcePort = -1;
+        LsfConnectionContext context = null;
+        try {
+            context = LsfConnectionContext.negotiating(
+                    TransportMode.QUIC_PACKET_V2,
+                    backendAddress.getHostAddress(),
+                    backendPort,
+                    ProtocolLimits.DEFAULT,
+                    () -> abortStream(stream));
+            context.markActive();
+            backend = new Socket();
+            backend.setTcpNoDelay(true);
+            backend.bind(new InetSocketAddress(backendAddress, 0));
+            sourcePort = backend.getLocalPort();
+            // Must be visible before connect(): channelActive for the server Connection can
+            // run as soon as the kernel completes the loopback handshake.
+            LsfConnectionContextRegistry.registerServerBackend(sourcePort, context);
+            backend.connect(new InetSocketAddress(backendAddress, backendPort), BACKEND_CONNECT_TIMEOUT_MS);
+            BACKEND_SOCKETS.add(backend);
+            LOGGER.debug("LSF QUIC packet-aware stream {} accepted (context {}, source port {})", id, context.id(), sourcePort);
+            boolean failed = StreamRelay.pump(
+                    backend,
+                    stream.getInputStream(),
+                    stream.getOutputStream(),
+                    () -> {
+                        try {
+                            stream.getOutputStream().close();
+                        } catch (IOException ignored) {
+                        }
+                    },
+                    () -> abortStream(stream),
+                    "lsf-quic-packet-server-" + id
+            );
+            if (failed) {
+                LOGGER.debug("LSF QUIC packet-aware stream {} ended after a relay error", id);
+            }
+        } catch (Throwable t) {
+            if (!stopping) {
+                LOGGER.warn("LSF QUIC packet-aware stream {} could not be bridged to the local Minecraft listener: {}", id, t.toString());
+            }
+            abortStream(stream);
+        } finally {
+            if (sourcePort > 0) {
+                // No-op if channelActive already consumed it. Otherwise this prevents a stale
+                // hand-off from binding to a future, unrelated loopback connection.
+                LsfConnectionContextRegistry.takeServerBackend(sourcePort);
+            }
+            if (context != null) {
+                context.close();
+            }
+            if (backend != null) {
+                BACKEND_SOCKETS.remove(backend);
+                try {
+                    backend.close();
+                } catch (IOException ignored) {
+                }
+            }
+            streamSlots.release();
+        }
+    }
     private static void abortStream(QuicStream stream) {
         try {
             stream.abortReading(PROTOCOL_ERROR);

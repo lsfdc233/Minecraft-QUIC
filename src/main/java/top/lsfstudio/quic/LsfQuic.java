@@ -13,10 +13,10 @@ import top.lsfstudio.quic.server.QuicServerService;
 /**
  * LSF QUIC Transport - an optional, two-sided NeoForge mod for Minecraft 1.21.1.
  *
- * <p>Phase 1 deliberately contains no NeoForge payload channels. The transport is
- * negotiated only below Minecraft (QUIC/TLS ALPN + cert pin) and falls back to the
- * untouched vanilla TCP path. Therefore absent mods can never trigger required-channel
- * negotiation errors.</p>
+ * <p>The Phase 1 raw tunnel keeps Minecraft's pipeline untouched and falls back to
+ * vanilla TCP when QUIC is unavailable. Phase 2C adds an experimental, opt-in
+ * Packet-aware mode (ALPN {@code lsf-quic/2}) that wraps wire-level Minecraft
+ * packets in LSF Frame v2; it is disabled by default in both configs.</p>
  */
 @Mod(LsfQuic.MOD_ID)
 public final class LsfQuic {
@@ -30,6 +30,6 @@ public final class LsfQuic {
         NeoForge.EVENT_BUS.addListener(QuicServerService::onServerStarting);
         NeoForge.EVENT_BUS.addListener(QuicServerService::onServerStopping);
         NeoForge.EVENT_BUS.addListener(QuicServerService::onServerStopped);
-        LOGGER.info("LSF QUIC Transport loaded: {} (Phase 1: pinned single-stream QUIC with TCP fallback)", QuicProtocol.NAME);
+        LOGGER.info("LSF QUIC Transport loaded: {} (Phase 1 tunnel + opt-in Phase 2C packet-aware Frame v2)", QuicProtocol.NAME);
     }
 }

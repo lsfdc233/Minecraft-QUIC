@@ -71,6 +71,9 @@ dependencies {
     testImplementation platform('org.junit:junit-bom:5.10.2')
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    // EmbeddedChannel unit tests for the LSF frame adapters need the same Netty line as Minecraft.
+    testImplementation 'io.netty:netty-transport:4.1.97.Final'
+    testImplementation 'io.netty:netty-codec:4.1.97.Final'
 }
 
 tasks.withType(JavaCompile).configureEach {

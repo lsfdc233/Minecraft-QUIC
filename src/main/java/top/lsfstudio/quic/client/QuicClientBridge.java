@@ -4,11 +4,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import top.lsfstudio.quic.QuicConfig;
 import top.lsfstudio.quic.bridge.StreamRelay;
+import top.lsfstudio.quic.connection.LsfConnectionContextRegistry;
+import top.lsfstudio.quic.connection.QuicConnectionNegotiator;
 import top.lsfstudio.quic.protocol.QuicProtocol;
+import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.transport.CertificatePin;
 import top.lsfstudio.quic.transport.QuicClientOptions;
 import top.lsfstudio.quic.transport.QuicClientSession;
 import top.lsfstudio.quic.transport.QuicClientTransport;
+import top.lsfstudio.quic.transport.QuicSecurityException;
 import top.lsfstudio.quic.transport.QuicTransportException;
 
 import java.io.IOException;
@@ -92,6 +96,12 @@ public final class QuicClientBridge {
                 throw new IllegalStateException("LSF QUIC: unresolved endpoint " + resolved + " and client.fallback_tcp=false");
             }
             InetSocketAddress dialTarget = new InetSocketAddress(resolved.getAddress(), resolved.getPort());
+            if (QuicConfig.CLIENT_PACKET_AWARE.get()) {
+                InetSocketAddress packetAware = tryPacketAwarePreflight(target, dialTarget, pin);
+                if (packetAware != null) {
+                    return packetAware;
+                }
+            }
             ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
             listener.setSoTimeout(LOOPBACK_ACCEPT_TIMEOUT_MS);
             long id = TUNNEL_SEQUENCE.incrementAndGet();
@@ -119,6 +129,122 @@ public final class QuicClientBridge {
         }
     }
 
+    /**
+     * Phase 2C pre-connect: complete the QUIC v2 handshake and ALPN check BEFORE a
+     * loopback listener is created, so Minecraft Login has not started yet. On success
+     * the context is handed off by the loopback port the game Connection will dial.
+     * Returns null only for an ordinary, fallback-allowed unavailability; a security
+     * failure throws IllegalStateException (which the caller never converts to TCP).
+     */
+    private static InetSocketAddress tryPacketAwarePreflight(
+            PendingTarget target,
+            InetSocketAddress dialTarget,
+            CertificatePin logicalPin
+    ) {
+        QuicConnectionNegotiator.Negotiated negotiated;
+        try {
+            negotiated = QuicConnectionNegotiator.negotiatePacketV2(
+                    target.host(),
+                    target.port(),
+                    dialTarget.getAddress().getHostAddress(),
+                    dialTarget.getPort(),
+                    logicalPin,
+                    Duration.ofMillis(QuicConfig.CLIENT_CONNECT_TIMEOUT_MS.get()),
+                    Duration.ofMillis(QuicConfig.CLIENT_IDLE_TIMEOUT_MS.get()),
+                    ProtocolLimits.DEFAULT
+            );
+        } catch (QuicSecurityException e) {
+            LOGGER.error("LSF QUIC packet-aware security failure for {}:{}; refusing any fallback: {}",
+                    target.host(), target.port(), e.getMessage());
+            throw new IllegalStateException("LSF QUIC packet-aware security failure for " + target.host() + ":" + target.port(), e);
+        } catch (QuicTransportException e) {
+            if (!e.fallbackAllowed()) {
+                throw new IllegalStateException("LSF QUIC packet-aware negotiation failed for " + target.host() + ":" + target.port(), e);
+            }
+            LOGGER.info("LSF QUIC packet-aware negotiation unavailable for {}:{} ({}); continuing with the Phase 1/TCP selection path",
+                    target.host(), target.port(), e.getMessage());
+            return null;
+        }
+
+        ServerSocket listener = null;
+        try {
+            listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+            listener.setSoTimeout(LOOPBACK_ACCEPT_TIMEOUT_MS);
+            long id = TUNNEL_SEQUENCE.incrementAndGet();
+            int loopbackPort = listener.getLocalPort();
+            LsfConnectionContextRegistry.registerClientLoopback(loopbackPort, negotiated.context());
+            InetSocketAddress loopback = new InetSocketAddress(listener.getInetAddress(), loopbackPort);
+            ServerSocket ownedListener = listener;
+            Thread.ofPlatform()
+                    .daemon()
+                    .name("lsf-quic-packet-client-" + id)
+                    .start(() -> servePacketAware(ownedListener, target, negotiated, id));
+            LOGGER.debug("LSF QUIC packet-aware: routed {}:{} through loopback {} before Login",
+                    target.host(), target.port(), loopback);
+            return loopback;
+        } catch (Throwable t) {
+            if (listener != null) {
+                try {
+                    listener.close();
+                } catch (IOException ignored) {
+                }
+            }
+            negotiated.close();
+            LOGGER.error("LSF QUIC packet-aware: could not prepare the loopback bridge for {}:{}", target.host(), target.port(), t);
+            throw new IllegalStateException("LSF QUIC packet-aware loopback setup failed for " + target.host() + ":" + target.port(), t);
+        }
+    }
+
+    private static void servePacketAware(
+            ServerSocket listener,
+            PendingTarget target,
+            QuicConnectionNegotiator.Negotiated negotiated,
+            long id
+    ) {
+        int loopbackPort = listener.getLocalPort();
+        try (listener) {
+            Socket local;
+            try {
+                local = listener.accept();
+            } catch (SocketTimeoutException e) {
+                LOGGER.warn("LSF QUIC packet-aware: Minecraft did not connect to loopback for {}:{} within {} ms; closing negotiated session",
+                        target.host(), target.port(), LOOPBACK_ACCEPT_TIMEOUT_MS);
+                return;
+            }
+            try {
+                listener.close();
+            } catch (IOException ignored) {
+            }
+            try (Socket managed = local) {
+                managed.setTcpNoDelay(true);
+                QuicClientSession active = negotiated.session();
+                LOGGER.info("LSF QUIC packet-aware connected to {}:{} via ALPN {} (stream {}); transport is now immutable for this session",
+                        target.host(), target.port(), QuicProtocol.ALPN_PACKET_V2, active.streamId());
+                boolean failed = StreamRelay.pump(
+                        managed,
+                        active.stream().getInputStream(),
+                        active.stream().getOutputStream(),
+                        () -> {
+                            try {
+                                active.stream().getOutputStream().close();
+                            } catch (IOException ignored) {
+                            }
+                        },
+                        () -> negotiated.context().close(),
+                        "lsf-quic-packet-client-" + id
+                );
+                LOGGER.info("LSF QUIC packet-aware session {} for {}:{} ended ({})", id, target.host(), target.port(),
+                        failed ? "relay error" : "closed");
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("LSF QUIC packet-aware loopback tunnel {} for {}:{} failed: {}", id, target.host(), target.port(), t.toString());
+        } finally {
+            // No-op if channelActive already took it. Otherwise remove a stale hand-off
+            // so a future unrelated loopback connection on this port cannot claim the context.
+            LsfConnectionContextRegistry.takeClientLoopback(loopbackPort);
+            negotiated.close();
+        }
+    }
     private static CertificatePin findPin(String host, int port) {
         List<? extends String> entries;
         try {

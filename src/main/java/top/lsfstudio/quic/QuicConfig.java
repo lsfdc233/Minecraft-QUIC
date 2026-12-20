@@ -18,12 +18,14 @@ public final class QuicConfig {
 
     public static final ModConfigSpec.BooleanValue CLIENT_ENABLED;
     public static final ModConfigSpec.BooleanValue CLIENT_PREFER_QUIC;
+    public static final ModConfigSpec.BooleanValue CLIENT_PACKET_AWARE;
     public static final ModConfigSpec.BooleanValue CLIENT_FALLBACK_TCP;
     public static final ModConfigSpec.IntValue CLIENT_CONNECT_TIMEOUT_MS;
     public static final ModConfigSpec.IntValue CLIENT_IDLE_TIMEOUT_MS;
     public static final ModConfigSpec.ConfigValue<List<? extends String>> CLIENT_TRUSTED_SERVER_PINS;
 
     public static final ModConfigSpec.BooleanValue SERVER_ENABLED;
+    public static final ModConfigSpec.BooleanValue SERVER_PACKET_AWARE;
     public static final ModConfigSpec.BooleanValue SERVER_INTEGRATED_ENABLED;
     public static final ModConfigSpec.ConfigValue<String> SERVER_BIND_ADDRESS;
     public static final ModConfigSpec.ConfigValue<String> SERVER_BACKEND_ADDRESS;
@@ -48,6 +50,9 @@ public final class QuicConfig {
         CLIENT_PREFER_QUIC = builder
                 .comment("Try QUIC before TCP for servers that have a configured certificate pin.")
                 .define("prefer_quic", true);
+        CLIENT_PACKET_AWARE = builder
+                .comment("Phase 2C experimental: negotiate the Packet-aware Frame v2 ALPN (lsf-quic/2) before Minecraft Login. Requires a server with server.packet_aware=true. Default false keeps the Phase 1 behavior.")
+                .define("packet_aware", false);
         CLIENT_FALLBACK_TCP = builder
                 .comment("Use plain TCP when QUIC is unavailable or fails for a non-security reason. Certificate pin failures never fall back.")
                 .define("fallback_tcp", true);
@@ -67,6 +72,9 @@ public final class QuicConfig {
         SERVER_ENABLED = builder
                 .comment("Start the QUIC listener on dedicated servers. Disable to opt out without removing the mod.")
                 .define("enabled", true);
+        SERVER_PACKET_AWARE = builder
+                .comment("Phase 2C experimental: additionally register the Packet-aware Frame v2 ALPN (lsf-quic/2) on the QUIC listener. Default false keeps the Phase 1 raw tunnel only.")
+                .define("packet_aware", false);
         SERVER_INTEGRATED_ENABLED = builder
                 .comment("Also start the listener for the integrated single-player/LAN server. Experimental; disabled by default.")
                 .define("integrated_enabled", false);

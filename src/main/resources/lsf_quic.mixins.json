@@ -2,6 +2,9 @@
   "required": true,
   "package": "top.lsfstudio.quic.mixin",
   "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "ConnectionIntegrationMixin"
+  ],
   "client": [
     "ConnectScreenMixin",
     "ConnectionMixin"

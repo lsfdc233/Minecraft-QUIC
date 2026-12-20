@@ -33,9 +33,17 @@ public final class LsfConnectionContextRegistry {
         return SERVER_BACKEND.remove(sourcePort);
     }
 
-    /** Removes entries that never reached a channel, e.g. on server stop. */
+    /** Closes and removes entries that never reached a channel, e.g. on stop or in tests. */
     public static void clear() {
+        CLIENT_LOOPBACK.values().forEach(LsfConnectionContext::close);
+        SERVER_BACKEND.values().forEach(LsfConnectionContext::close);
         CLIENT_LOOPBACK.clear();
+        SERVER_BACKEND.clear();
+    }
+
+    /** Closes and removes only server-side entries that never reached a channel. */
+    public static void clearServerHandoffs() {
+        SERVER_BACKEND.values().forEach(LsfConnectionContext::close);
         SERVER_BACKEND.clear();
     }
 
