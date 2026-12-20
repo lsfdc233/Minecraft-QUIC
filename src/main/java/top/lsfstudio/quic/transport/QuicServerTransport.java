@@ -15,7 +15,11 @@ import java.net.InetSocketAddress;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -121,7 +125,7 @@ public final class QuicServerTransport implements AutoCloseable {
      * Entries from Kwik's peer-initiated-stream callback. Must remain non-blocking.
      * Only the dispatcher work is done here; the handler runs on the injected executor.
      */
-    private void acceptPeerInitiatedStream(QuicStream stream) {
+    private void acceptPeerInitiatedStream(Consumer<QuicStream> handler, QuicStream stream) {
         if (closed.get() || !stream.isBidirectional() || !stream.isClientInitiatedBidirectional()) {
             rejectStream(stream, closed.get()
                     ? APPLICATION_ERROR_STREAM_HANDLER_FAILED
@@ -129,15 +133,15 @@ public final class QuicServerTransport implements AutoCloseable {
             return;
         }
         try {
-            executor.execute(() -> runHandler(stream));
+            executor.execute(() -> runHandler(handler, stream));
         } catch (RuntimeException rejected) {
             rejectStream(stream, APPLICATION_ERROR_STREAM_HANDLER_FAILED);
         }
     }
 
-    private void runHandler(QuicStream stream) {
+    private void runHandler(Consumer<QuicStream> handler, QuicStream stream) {
         try {
-            streamHandler.accept(stream);
+            handler.accept(stream);
         } catch (Throwable failure) {
             // The consumer contract is an ownership transfer of the stream; if it fails,
             // make sure the peer observes an error rather than a dangling stream.
@@ -159,6 +163,12 @@ public final class QuicServerTransport implements AutoCloseable {
     }
 
     private final class Acceptor implements ApplicationProtocolConnectionFactory {
+        private final Consumer<QuicStream> handler;
+
+        private Acceptor(Consumer<QuicStream> handler) {
+            this.handler = Objects.requireNonNull(handler, "handler");
+        }
+
         @Override
         public int maxConcurrentPeerInitiatedBidirectionalStreams() {
             return maxBidirectionalStreams;
@@ -184,7 +194,7 @@ public final class QuicServerTransport implements AutoCloseable {
             return new ApplicationProtocolConnection() {
                 @Override
                 public void acceptPeerInitiatedStream(QuicStream stream) {
-                    QuicServerTransport.this.acceptPeerInitiatedStream(stream);
+                    QuicServerTransport.this.acceptPeerInitiatedStream(handler, stream);
                 }
             };
         }
@@ -195,6 +205,7 @@ public final class QuicServerTransport implements AutoCloseable {
         private int port = -1;
         private InetAddress bindAddress;
         private String alpn = DEFAULT_ALPN;
+        private final List<AdditionalProtocol> additionalProtocols = new ArrayList<>();
         private QuicTls.KeyMaterial keyMaterial;
         private Executor executor;
         private Consumer<QuicStream> streamHandler;
@@ -227,6 +238,21 @@ public final class QuicServerTransport implements AutoCloseable {
         public Builder alpn(String alpn) {
             this.alpn = Objects.requireNonNull(alpn, "alpn");
             return this;
+        }
+
+        /**
+         * Registers one more ALPN on the same UDP endpoint, with its own stream handler.
+         * This is how the Phase 2C Packet-aware transport (lsf-quic/2) coexists with the
+         * Phase 1 raw tunnel (lsf-quic/1) on the Minecraft server port.
+         */
+        public Builder additionalProtocol(String alpn, Consumer<QuicStream> streamHandler) {
+            Objects.requireNonNull(alpn, "alpn");
+            Objects.requireNonNull(streamHandler, "streamHandler");
+            this.additionalProtocols.add(new AdditionalProtocol(alpn, streamHandler));
+            return this;
+        }
+
+        private record AdditionalProtocol(String alpn, Consumer<QuicStream> streamHandler) {
         }
 
         public Builder keyMaterial(QuicTls.KeyMaterial keyMaterial) {
@@ -324,7 +350,10 @@ public final class QuicServerTransport implements AutoCloseable {
                 CertificatePin pin = CertificatePin.of(keyMaterial.certificate());
                 QuicServerTransport transport = new QuicServerTransport(connector, bound, alpn, pin,
                         executor, streamHandler, maxBidirectionalStreams, maxTotalBidirectionalStreams);
-                connector.registerApplicationProtocol(alpn, transport.new Acceptor());
+                connector.registerApplicationProtocol(alpn, transport.new Acceptor(streamHandler));
+                for (AdditionalProtocol extra : additionalProtocols) {
+                    connector.registerApplicationProtocol(extra.alpn(), transport.new Acceptor(extra.streamHandler()));
+                }
                 connector.start();
                 return transport;
             } catch (GeneralSecurityException e) {
@@ -351,6 +380,16 @@ public final class QuicServerTransport implements AutoCloseable {
             }
             if (alpn == null || alpn.isBlank()) {
                 throw new IllegalArgumentException("ALPN must not be blank");
+            }
+            Set<String> knownAlpns = new HashSet<>();
+            knownAlpns.add(alpn);
+            for (AdditionalProtocol extra : additionalProtocols) {
+                if (extra.alpn().isBlank()) {
+                    throw new IllegalArgumentException("Additional ALPN must not be blank");
+                }
+                if (!knownAlpns.add(extra.alpn())) {
+                    throw new IllegalArgumentException("Duplicate ALPN registration: " + extra.alpn());
+                }
             }
             if (maxBidirectionalStreams < 1) {
                 throw new IllegalArgumentException("maxBidirectionalStreams must be >= 1");

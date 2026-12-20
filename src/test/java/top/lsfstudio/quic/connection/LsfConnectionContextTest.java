@@ -1,0 +1,144 @@
+package top.lsfstudio.quic.connection;
+
+import org.junit.jupiter.api.Test;
+import top.lsfstudio.quic.protocol.v2.Frame;
+import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
+
+import java.lang.reflect.Field;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class LsfConnectionContextTest {
+    private static LsfConnectionContext context(TransportMode mode, Runnable closeAction) {
+        return LsfConnectionContext.negotiating(mode, "play.example.test", 25565, ProtocolLimits.DEFAULT, closeAction);
+    }
+
+    @Test
+    void modesDescribeTransportCapabilities() {
+        assertFalse(TransportMode.TCP.usesQuic());
+        assertFalse(TransportMode.TCP.isPacketAware());
+        assertTrue(TransportMode.QUIC_TUNNEL_V1.usesQuic());
+        assertFalse(TransportMode.QUIC_TUNNEL_V1.isPacketAware());
+        assertTrue(TransportMode.QUIC_PACKET_V2.usesQuic());
+        assertTrue(TransportMode.QUIC_PACKET_V2.isPacketAware());
+    }
+
+    @Test
+    void lifecycleIsExplicitAndCloseActionRunsOnce() {
+        AtomicInteger closes = new AtomicInteger();
+        LsfConnectionContext ctx = context(TransportMode.QUIC_PACKET_V2, closes::incrementAndGet);
+        assertEquals(LsfConnectionContext.State.NEGOTIATING, ctx.state());
+        assertEquals("play.example.test", ctx.targetHost());
+        assertEquals(25565, ctx.targetPort());
+        assertEquals(TransportMode.QUIC_PACKET_V2, ctx.mode());
+        assertEquals(ProtocolLimits.DEFAULT, ctx.limits());
+        ctx.markActive();
+        assertTrue(ctx.isActive());
+        ctx.markActive(); // idempotent
+        assertTrue(ctx.isActive());
+        ctx.close();
+        assertTrue(ctx.isClosed());
+        assertEquals(1, closes.get());
+        ctx.close();
+        assertEquals(1, closes.get());
+        assertThrows(IllegalStateException.class, ctx::markActive);
+        assertThrows(IllegalStateException.class, ctx::allocateOutboundSequence);
+        assertThrows(IllegalStateException.class, () -> ctx.acceptInboundSequence(1));
+    }
+
+    @Test
+    void nonPacketAwareModesCannotAllocateFrameSequences() {
+        LsfConnectionContext tcp = context(TransportMode.TCP, null);
+        LsfConnectionContext tunnel = context(TransportMode.QUIC_TUNNEL_V1, null);
+        assertThrows(IllegalStateException.class, tcp::allocateOutboundSequence);
+        assertThrows(IllegalStateException.class, tunnel::allocateOutboundSequence);
+        assertThrows(IllegalStateException.class, () -> tunnel.acceptInboundSequence(1));
+        tcp.close();
+        tunnel.close();
+    }
+
+    @Test
+    void outboundAndInboundSequencesAreIndependentAndStrictlyOrdered() {
+        LsfConnectionContext ctx = context(TransportMode.QUIC_PACKET_V2, null);
+        ctx.markActive();
+        assertEquals(1, ctx.allocateOutboundSequence());
+        assertEquals(2, ctx.allocateOutboundSequence());
+        assertEquals(1, ctx.expectedInboundSequence());
+        assertTrue(ctx.acceptInboundSequence(1));
+        assertFalse(ctx.acceptInboundSequence(3));
+        assertEquals(2, ctx.expectedInboundSequence(), "a rejected sequence must not advance the expectation");
+        assertTrue(ctx.acceptInboundSequence(2));
+        assertEquals(3, ctx.allocateOutboundSequence(), "inbound acceptance must not change outbound sequence");
+        ctx.close();
+    }
+
+    @Test
+    void sequenceWrapsFromUint32MaxToOneAndSkipsZero() throws Exception {
+        LsfConnectionContext ctx = context(TransportMode.QUIC_PACKET_V2, null);
+        ctx.markActive();
+        forceAtomic(ctx, "nextOutboundSequence", Frame.MAX_UINT32);
+        assertEquals(Frame.MAX_UINT32, ctx.allocateOutboundSequence());
+        assertEquals(1, ctx.allocateOutboundSequence());
+        assertEquals(2, ctx.allocateOutboundSequence());
+
+        forceAtomic(ctx, "expectedInboundSequence", Frame.MAX_UINT32);
+        assertTrue(ctx.acceptInboundSequence(Frame.MAX_UINT32));
+        assertTrue(ctx.acceptInboundSequence(1));
+        assertFalse(ctx.acceptInboundSequence(0));
+        assertTrue(ctx.acceptInboundSequence(2));
+        ctx.close();
+    }
+
+    private static void forceAtomic(LsfConnectionContext ctx, String field, long value) throws Exception {
+        Field f = LsfConnectionContext.class.getDeclaredField(field);
+        f.setAccessible(true);
+        ((AtomicLong) f.get(ctx)).set(value);
+    }
+
+    @Test
+    void constructorRejectsInvalidTargetsButAllowsNoCloseAction() {
+        assertThrows(IllegalArgumentException.class, () -> LsfConnectionContext.negotiating(
+                TransportMode.TCP, "", 25565, ProtocolLimits.DEFAULT, null));
+        assertThrows(IllegalArgumentException.class, () -> LsfConnectionContext.negotiating(
+                TransportMode.TCP, "host", 0, ProtocolLimits.DEFAULT, null));
+        assertThrows(NullPointerException.class, () -> LsfConnectionContext.negotiating(
+                null, "host", 25565, ProtocolLimits.DEFAULT, null));
+        LsfConnectionContext ctx = context(TransportMode.QUIC_PACKET_V2, null);
+        ctx.close(); // must not throw when there is no action
+        assertTrue(ctx.isClosed());
+    }
+
+    @Test
+    void handoffRegistryTakesEachContextExactlyOncePerSide() {
+        LsfConnectionContextRegistry.clear();
+        LsfConnectionContext client = context(TransportMode.QUIC_PACKET_V2, null);
+        LsfConnectionContext server = context(TransportMode.QUIC_PACKET_V2, null);
+        try {
+            LsfConnectionContextRegistry.registerClientLoopback(40001, client);
+            LsfConnectionContextRegistry.registerServerBackend(40002, server);
+            assertEquals(1, LsfConnectionContextRegistry.pendingClientHandoffs());
+            assertEquals(1, LsfConnectionContextRegistry.pendingServerHandoffs());
+            assertSame(client, LsfConnectionContextRegistry.takeClientLoopback(40001));
+            assertNull(LsfConnectionContextRegistry.takeClientLoopback(40001));
+            assertSame(server, LsfConnectionContextRegistry.takeServerBackend(40002));
+            assertNull(LsfConnectionContextRegistry.takeServerBackend(40002));
+            assertEquals(0, LsfConnectionContextRegistry.pendingClientHandoffs());
+            assertEquals(0, LsfConnectionContextRegistry.pendingServerHandoffs());
+            LsfConnectionContextRegistry.registerClientLoopback(40003, client);
+            assertThrows(IllegalStateException.class, () -> LsfConnectionContextRegistry.registerClientLoopback(40003, client));
+            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerClientLoopback(40004, context(TransportMode.TCP, null)));
+            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerServerBackend(0, server));
+        } finally {
+            LsfConnectionContextRegistry.clear();
+            client.close();
+            server.close();
+        }
+    }
+}

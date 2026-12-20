@@ -1,0 +1,193 @@
+package top.lsfstudio.quic.connection;
+
+import top.lsfstudio.quic.protocol.v2.Frame;
+import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
+
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Mutable lifecycle state that belongs to exactly one negotiated connection.
+ * It is created for a successful pre-login negotiation, attaches to the Netty
+ * channel for that connection, and is closed with it. No packet path may look up
+ * a single global context; the only static hand-off is the short-lived registry
+ * keyed by the loopback endpoint port.
+ */
+public final class LsfConnectionContext implements AutoCloseable {
+    public enum State {
+        NEGOTIATING,
+        ACTIVE,
+        CLOSED
+    }
+
+    private static final AtomicLong IDS = new AtomicLong();
+
+    private final long id;
+    private final TransportMode mode;
+    private final String targetHost;
+    private final int targetPort;
+    private final ProtocolLimits limits;
+    private final Runnable closeAction;
+    private final AtomicReference<State> state = new AtomicReference<>(State.NEGOTIATING);
+    private final AtomicLong nextOutboundSequence = new AtomicLong(Frame.SEQUENCE_START);
+    private final AtomicLong expectedInboundSequence = new AtomicLong(Frame.SEQUENCE_START);
+    private final AtomicBoolean closeActionRan = new AtomicBoolean(false);
+
+    private LsfConnectionContext(
+            TransportMode mode,
+            String targetHost,
+            int targetPort,
+            ProtocolLimits limits,
+            Runnable closeAction
+    ) {
+        this.id = IDS.incrementAndGet();
+        this.mode = Objects.requireNonNull(mode, "mode");
+        if (targetHost == null || targetHost.isBlank()) {
+            throw new IllegalArgumentException("targetHost must not be blank");
+        }
+        if (targetPort < 1 || targetPort > 65535) {
+            throw new IllegalArgumentException("targetPort must be in 1..65535, got " + targetPort);
+        }
+        this.targetHost = targetHost;
+        this.targetPort = targetPort;
+        this.limits = Objects.requireNonNull(limits, "limits");
+        this.closeAction = closeAction == null ? () -> { } : closeAction;
+    }
+
+    /** Creates a context in the NEGOTIATING state. It only becomes ACTIVE after attach/handshake succeeds. */
+    public static LsfConnectionContext negotiating(
+            TransportMode mode,
+            String targetHost,
+            int targetPort,
+            ProtocolLimits limits,
+            Runnable closeAction
+    ) {
+        return new LsfConnectionContext(mode, targetHost, targetPort, limits, closeAction);
+    }
+
+    /** Local-only identifier for logs/diagnostics. Never sent over the network. */
+    public long id() {
+        return id;
+    }
+
+    public TransportMode mode() {
+        return mode;
+    }
+
+    public String targetHost() {
+        return targetHost;
+    }
+
+    public int targetPort() {
+        return targetPort;
+    }
+
+    public ProtocolLimits limits() {
+        return limits;
+    }
+
+    public State state() {
+        return state.get();
+    }
+
+    public boolean isPacketAware() {
+        return mode.isPacketAware();
+    }
+
+    public boolean isActive() {
+        return state.get() == State.ACTIVE;
+    }
+
+    public boolean isClosed() {
+        return state.get() == State.CLOSED;
+    }
+
+    /** Makes a negotiated context usable by the packet pipeline. Idempotent while ACTIVE. */
+    public void markActive() {
+        while (true) {
+            State current = state.get();
+            if (current == State.ACTIVE) {
+                return;
+            }
+            if (current != State.NEGOTIATING) {
+                throw new IllegalStateException("Cannot activate context " + id + " in state " + current);
+            }
+            if (state.compareAndSet(State.NEGOTIATING, State.ACTIVE)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Reserves the next outbound Frame sequence for this connection and direction.
+     * Valid values are 1..0xFFFFFFFF; 0 is reserved for an absent dependency and is skipped.
+     */
+    public long allocateOutboundSequence() {
+        requirePacketAware("allocateOutboundSequence");
+        ensureOpen();
+        while (true) {
+            long current = nextOutboundSequence.get();
+            long next = current == Frame.MAX_UINT32 ? Frame.SEQUENCE_START : current + 1;
+            if (nextOutboundSequence.compareAndSet(current, next)) {
+                return current;
+            }
+        }
+    }
+
+    /**
+     * Checks that an inbound sequence is exactly the next expected value for this connection.
+     * A single reliable QUIC stream delivers in order, so mismatch is a protocol error.
+     */
+    public boolean acceptInboundSequence(long sequence) {
+        requirePacketAware("acceptInboundSequence");
+        ensureOpen();
+        while (true) {
+            long expected = expectedInboundSequence.get();
+            if (sequence != expected) {
+                return false;
+            }
+            long next = expected == Frame.MAX_UINT32 ? Frame.SEQUENCE_START : expected + 1;
+            if (expectedInboundSequence.compareAndSet(expected, next)) {
+                return true;
+            }
+        }
+    }
+
+    public long expectedInboundSequence() {
+        return expectedInboundSequence.get();
+    }
+
+    private void requirePacketAware(String operation) {
+        if (!mode.isPacketAware()) {
+            throw new IllegalStateException(operation + " requires a packet-aware transport mode, got " + mode);
+        }
+    }
+
+    private void ensureOpen() {
+        if (isClosed()) {
+            throw new IllegalStateException("Connection context " + id + " is closed");
+        }
+    }
+
+    /** Closes the context and runs its close action at most once; safe in any state. */
+    @Override
+    public void close() {
+        State previous = state.getAndSet(State.CLOSED);
+        if (previous != State.CLOSED && closeActionRan.compareAndSet(false, true)) {
+            try {
+                closeAction.run();
+            } catch (RuntimeException ignored) {
+                // Closing a transport is best effort; the context must remain closed.
+            }
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "LsfConnectionContext[id=" + id + ", mode=" + mode + ", target=" + targetHost + ':' + targetPort
+                + ", state=" + state.get() + ']';
+    }
+}

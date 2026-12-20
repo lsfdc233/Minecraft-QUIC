@@ -5,8 +5,14 @@ public final class QuicProtocol {
     /** Human-readable protocol identifier from the design document. */
     public static final String NAME = "LSF-QUIC/1";
     public static final int VERSION = 1;
-    /** TLS ALPN token. A mismatch makes the TLS handshake fail, which is a normal TCP-fallback case. */
+    /** Phase 1 raw TCP-tunnel ALPN. */
     public static final String ALPN = "lsf-quic/1";
+    /**
+     * Phase 2C Packet-aware (Frame v2) ALPN. It is a distinct application protocol so a
+     * server that only supports the raw tunnel cannot accidentally receive LSF Frames as
+     * Minecraft bytes (and vice versa).
+     */
+    public static final String ALPN_PACKET_V2 = "lsf-quic/2";
 
     private QuicProtocol() {
     }
