@@ -43,12 +43,12 @@
 
 - ~~客户端 Disconnect 后仍记录五条 `download stream ... failed: tech.kwik.core.StreamClosedException: Connection closed` WARN，session 结束标签仍是 **relay error**。~~ **该问题已在 §6（28b7159）修复；本段为修复前证据。** 当时服务端同刻 group ended **closed** 且玩家正常退出；客户端标签在 Phase 2D 旧日志已存在。
 - 2D 实机仅 offline dev 客户端一轮、约 45s；没有 online 正版 smoke。2C `/2` 与 Phase 1 `/1` 已在当前构建另行回归，见 §2b（均为 offline dev 单次短连接，非 2D 的 online 证据）。
-- WDRR 目前是准入/交接调度（scheduler→每流 writer），不是线速公平调度；没有性能/压力结论。
+- WDRR 目前是准入/交接调度（scheduler→每流 writer），不是线速公平调度；没有性能/压力结论。**H1 边界**：非 HOL 只到有界缓冲为止（mailbox 4帧/1MiB，队列高水位默认约3MiB/流、12MiB/总）；超过后 upload 停读全部流，阻塞 writer 无超时，不能称为端到端“Realtime 不被 Bulk 长阻塞”验收通过。
 - Sequence/Dependency、安全 Coalescing 仍未接线；`LsfPacketSemanticRegistry` 没有生产 Packet 注册。
 
 ## 2b. 同一 Phase 3 构建的 Phase 2C / Phase 1 回归（2026-12-20 23:56–23:58）
 
-- 同一 JAR、同一隔离 Youer 25570 服务端继续运行；仅改 `run/config/lsf_quic-common.toml` 的客户端配置，之后已恢复原值（packet_aware=true、multi_stream=true）。
+- 同一 JAR；隔离 Youer 25570 服务在 2D smoke 后于 23:55:51 重启，随后继续复用该进程做 2C/1 回归（不是与 2D 同一进程连续运行）。仅改 `run/config/lsf_quic-common.toml` 的客户端配置，之后已恢复原值（packet_aware=true、multi_stream=true）。
 - **Phase 2C `/2`**：client.multi_stream=false、packet_aware=true；客户端日志 `LSF QUIC packet-aware connected ... via ALPN lsf-quic/2 (stream 0)`、`packet-aware pipeline attached`、skipped compression，随后 `Dev joined the game`（23:57:00）。Disconnect 后服务端 lost connection/退出；客户端记录 `LSF QUIC packet-aware session 1 ... ended (relay error)` —— 沿用既有 2C teardown 标签（**后续 §6 修复后已 clean**）。
 - **Phase 1 `/1`**：client.packet_aware=false；客户端日志 `LSF QUIC connected to 127.0.0.1:25570 via QUIC ... stream 0`，随后 `Dev joined the game`（23:58:26）；Disconnect 后客户端 `LSF QUIC session 1 ... ended (closed)`，服务端正常 lost connection/退出。
 - 两种模式都不经过 `MultiStreamRelay`；此结果支持“Phase 3 构建下 1/2C 行为仍可用”，但每种仅一次 offline dev 短连接，未做 online 或压力回归。

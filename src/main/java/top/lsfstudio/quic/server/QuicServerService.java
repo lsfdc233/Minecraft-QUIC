@@ -77,6 +77,41 @@ public final class QuicServerService {
     private QuicServerService() {
     }
 
+    /** Effective limits after the Phase 2D five-stream clamp; package-private for tests. */
+    record EffectiveMultiStreamConfig(int maxBidirectionalStreams, long streamBufferBytes, long connectionBufferBytes) {
+    }
+
+    /**
+     * Applies the Phase 2D effective budget without touching config or starting an endpoint.
+     * Multi-stream must keep five per-stream receive windows inside the 64 MiB connection budget,
+     * so the per-stream buffer is clamped first and the connection buffer is then raised to at
+     * least {@code max(8 MiB, 5 * effectiveStreamBuffer)}. Non-multi-stream values are unchanged.
+     */
+    static EffectiveMultiStreamConfig effectiveMultiStreamConfig(
+            boolean multiStream, int maxBidirectionalStreams, long streamBufferBytes, long connectionBufferBytes) {
+        if (!multiStream) {
+            return new EffectiveMultiStreamConfig(maxBidirectionalStreams, streamBufferBytes, connectionBufferBytes);
+        }
+        if (maxBidirectionalStreams < MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT) {
+            LOGGER.warn("LSF QUIC Phase 2D: server.max_bidirectional_streams={} is below the five-stream requirement; using effective {}",
+                    maxBidirectionalStreams, MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT);
+            maxBidirectionalStreams = MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT;
+        }
+        if (streamBufferBytes > MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER) {
+            LOGGER.warn("LSF QUIC Phase 2D: server.stream_buffer_bytes={} cannot fit five streams in the 64 MiB connection budget; using effective {}",
+                    streamBufferBytes, MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER);
+            streamBufferBytes = MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER;
+        }
+        long requiredBuffer = Math.max(MULTI_STREAM_EFFECTIVE_MIN_CONNECTION_BUFFER,
+                streamBufferBytes * StreamType.values().length);
+        if (connectionBufferBytes < requiredBuffer) {
+            LOGGER.warn("LSF QUIC Phase 2D: server.connection_buffer_bytes={} is below the five-stream safe budget; using effective {}",
+                    connectionBufferBytes, requiredBuffer);
+            connectionBufferBytes = requiredBuffer;
+        }
+        return new EffectiveMultiStreamConfig(maxBidirectionalStreams, streamBufferBytes, connectionBufferBytes);
+    }
+
     public static void onServerStarting(ServerStartingEvent event) {
         start(event.getServer());
     }
@@ -131,27 +166,14 @@ public final class QuicServerService {
                 InetAddress bindAddress = InetAddress.getByName(QuicConfig.SERVER_BIND_ADDRESS.get());
                 boolean packetAware = QuicConfig.SERVER_PACKET_AWARE.get();
                 boolean multiStream = packetAware && QuicConfig.SERVER_MULTI_STREAM.get();
-                int maxBidirectionalStreams = QuicConfig.SERVER_MAX_BIDIRECTIONAL_STREAMS.get();
-                long streamBufferBytes = QuicConfig.SERVER_STREAM_BUFFER_BYTES.get();
-                long connectionBufferBytes = QuicConfig.SERVER_CONNECTION_BUFFER_BYTES.get();
-                if (multiStream) {
-                    if (maxBidirectionalStreams < MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT) {
-                        LOGGER.warn("LSF QUIC Phase 2D: server.max_bidirectional_streams={} is below the five-stream requirement; using effective {}",
-                                maxBidirectionalStreams, MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT);
-                        maxBidirectionalStreams = MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT;
-                    }
-                    if (streamBufferBytes > MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER) {
-                        LOGGER.warn("LSF QUIC Phase 2D: server.stream_buffer_bytes={} cannot fit five streams in the 64 MiB connection budget; using effective {}",
-                                streamBufferBytes, MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER);
-                        streamBufferBytes = MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER;
-                    }
-                    long requiredBuffer = Math.max(MULTI_STREAM_EFFECTIVE_MIN_CONNECTION_BUFFER, streamBufferBytes * 5L);
-                    if (connectionBufferBytes < requiredBuffer) {
-                        LOGGER.warn("LSF QUIC Phase 2D: server.connection_buffer_bytes={} is below the five-stream safe budget; using effective {}",
-                                connectionBufferBytes, requiredBuffer);
-                        connectionBufferBytes = requiredBuffer;
-                    }
-                }
+                EffectiveMultiStreamConfig effective = effectiveMultiStreamConfig(
+                        multiStream,
+                        QuicConfig.SERVER_MAX_BIDIRECTIONAL_STREAMS.get(),
+                        QuicConfig.SERVER_STREAM_BUFFER_BYTES.get(),
+                        QuicConfig.SERVER_CONNECTION_BUFFER_BYTES.get());
+                int maxBidirectionalStreams = effective.maxBidirectionalStreams();
+                long streamBufferBytes = effective.streamBufferBytes();
+                long connectionBufferBytes = effective.connectionBufferBytes();
                 QuicServerTransport.Builder endpointBuilder = QuicServerTransport.builder()
                         .port(port)
                         .bindAddress(bindAddress)

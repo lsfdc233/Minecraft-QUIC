@@ -60,7 +60,8 @@ public final class MultiStreamRelay {
      * @param remoteReaders  one FrameInputStream per StreamType (may contain handshake read-ahead)
      * @param remoteOutputs  one QUIC OutputStream per StreamType
      * @param limits         ProtocolLimits for encoding forwarded frames and queue bounds
-     * @param remoteAbort    closes the QUIC connection/group to unblock readers; must be idempotent
+     * @param remoteAbort    closes the QUIC connection/group to unblock readers AND any blocked writer;
+     *                       must be idempotent (a permanently blocked writer has no built-in timeout)
      * @return true when a relay error closed the session (not a clean local EOF/disconnect)
      */
     public static boolean pump(Socket local,
@@ -99,7 +100,12 @@ public final class MultiStreamRelay {
             return true;
         }
 
-        LsfQueueManager queues = new LsfQueueManager(limits, limits.maxStreamQueuedBytes(), limits.maxConnectionQueuedBytes());
+        // Custom ProtocolLimits may allow a frame larger than the stream queue budget. The
+        // relay must at least be able to queue one valid maximum-size frame (fail closed only
+        // on genuine budget violations, not on an internally inconsistent limits combination).
+        long streamQueueLimit = Math.max(limits.maxStreamQueuedBytes(), (long) limits.maxFrameSize());
+        long totalQueueLimit = Math.max(limits.maxConnectionQueuedBytes(), streamQueueLimit);
+        LsfQueueManager queues = new LsfQueueManager(limits, streamQueueLimit, totalQueueLimit);
         LsfBackpressureController backpressure = new LsfBackpressureController(queues);
         LsfFlowController flow = new LsfFlowController();
         LsfStreamScheduler scheduler = new LsfStreamScheduler(LsfSchedulingPolicy.initial());
@@ -345,24 +351,27 @@ public final class MultiStreamRelay {
                                 } catch (FrameFormatException e) {
                                     throw new IOException("Cannot re-encode inbound frame: " + e.getMessage(), e);
                                 }
-                                synchronized (localOut) {
-                                    localOut.write(wire);
-                                    localOut.flush();
+                                try {
+                                    synchronized (localOut) {
+                                        localOut.write(wire);
+                                        localOut.flush();
+                                    }
+                                } catch (IOException localWriteFailure) {
+                                    // The local Minecraft peer may close its receive side right after
+                                    // initiating a normal Disconnect. Only a local output-write failure
+                                    // after local EOF is expected teardown; protocol/decoder errors below
+                                    // still fail the session.
+                                    if (localEof.get() && !failed.get()) {
+                                        LOGGER.debug("LSF QUIC multi-stream relay {} download stream {} stopped writing after local EOF: {}",
+                                                threadName, type, localWriteFailure.toString());
+                                        return;
+                                    }
+                                    throw localWriteFailure;
                                 }
                             }
                         } catch (Throwable t) {
-                            if (localEof.get()) {
-                                // Local Minecraft closed first (normal Disconnect). Its receive socket may
-                                // reject remaining writes; the local side is gone, so do not relabel the
-                                // whole session as a transport failure. Other stream/download readers still
-                                // observe the peer's FINs and finish normally; upload has already closed
-                                // all five outputs after draining queued work.
-                                LOGGER.debug("LSF QUIC multi-stream relay {} download stream {} ended after local EOF: {}",
-                                        threadName, type, t.toString());
-                            } else {
-                                LOGGER.warn("LSF QUIC multi-stream relay {} download stream {} failed: {}", threadName, type, t.toString(), t);
-                                fail.run();
-                            }
+                            LOGGER.warn("LSF QUIC multi-stream relay {} download stream {} failed: {}", threadName, type, t.toString(), t);
+                            fail.run();
                         } finally {
                             finished.countDown();
                         }

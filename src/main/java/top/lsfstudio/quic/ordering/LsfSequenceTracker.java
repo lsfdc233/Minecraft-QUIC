@@ -21,7 +21,7 @@ public final class LsfSequenceTracker {
         resetAll();
     }
 
-    public long nextOutbound(StreamType type) {
+    public synchronized long nextOutbound(StreamType type) {
         return get(type, Direction.OUTBOUND);
     }
 

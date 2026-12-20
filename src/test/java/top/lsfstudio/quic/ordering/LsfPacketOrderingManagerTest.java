@@ -4,9 +4,12 @@ import org.junit.jupiter.api.Test;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamType;
 
+import java.lang.reflect.Field;
+import java.util.EnumMap;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -150,4 +153,98 @@ class LsfPacketOrderingManagerTest {
         assertEquals(List.of(), manager.submit(waiting, dep(target), "waiting again", 3_000_000L));
         assertEquals(1, manager.pendingFrames());
     }
+    @Test
+    void deliveredHistoryEvictionDoesNotStrandReleasedWaitersInOtherStreams() {
+        // Regression for Phase 3 review B1 probe 1: deliveredHistory cap=2, pending cap=16.
+        LsfDependencyTracker tinyHistory = new LsfDependencyTracker(1_000_000_000L, 16, 2);
+        LsfPacketOrderingManager<String> manager = new LsfPacketOrderingManager<>(LIMITS, tinyHistory);
+        LsfFrameRef target = ref(StreamType.CONTROL, 1);
+        LsfFrameRef bulk = ref(StreamType.BULK, 1);
+        LsfFrameRef realtime = ref(StreamType.REALTIME, 1);
+        LsfFrameRef entity = ref(StreamType.ENTITY, 1);
+        assertEquals(List.of(), manager.submit(bulk, dep(target), "bulk", 0L));
+        assertEquals(List.of(), manager.submit(realtime, dep(target), "realtime", 0L));
+        assertEquals(List.of(), manager.submit(entity, dep(target), "entity", 0L));
+
+        var released = manager.submit(target, 0L, "control", 0L);
+        assertEquals(List.of(target, realtime, entity, bulk), frames(released),
+                "every waiter must still be delivered after the target is evicted from the bounded cache");
+        assertEquals(0, manager.pendingFrames());
+        assertEquals(0, manager.dependencyTracker().pendingCount());
+        assertEquals(1L, manager.deliveredCount(StreamType.CONTROL));
+        assertEquals(1L, manager.deliveredCount(StreamType.BULK));
+        assertEquals(1L, manager.deliveredCount(StreamType.REALTIME));
+        assertEquals(1L, manager.deliveredCount(StreamType.ENTITY));
+        manager.checkTimeouts(1_100_000_000L); // must not throw: nothing is actually waiting
+    }
+
+    @Test
+    void oldDeliveredTargetStillSatisfiesNonHeadWaiterAfterCacheEviction() {
+        // Regression for Phase 3 review B1 probe 2: A is not head when T is delivered; by the time
+        // A becomes head, T has been evicted from the tracker's bounded delivered cache.
+        LsfDependencyTracker tinyHistory = new LsfDependencyTracker(1_000_000_000L, 64, 2);
+        LsfPacketOrderingManager<String> manager = new LsfPacketOrderingManager<>(LIMITS, tinyHistory);
+        LsfFrameRef blocker = ref(StreamType.BULK, 1);
+        LsfFrameRef waiter = ref(StreamType.BULK, 2);
+        LsfFrameRef oldTarget = ref(StreamType.REALTIME, 1);
+        LsfFrameRef laterTarget = ref(StreamType.ENTITY, 10);
+        assertEquals(List.of(), manager.submit(blocker, dep(laterTarget), "blocked", 0L));
+        assertEquals(List.of(), manager.submit(waiter, dep(oldTarget), "waiter", 0L),
+                "second BULK frame queues behind the blocked head and is not registered yet");
+        assertEquals(List.of(oldTarget), frames(manager.submit(oldTarget, 0L, "old target", 0L)));
+        for (int i = 2; i <= 10; i++) {
+            var out = manager.submit(ref(StreamType.REALTIME, i), 0L, "realtime " + i, 0L);
+            assertEquals(1, out.size());
+        }
+        assertFalse(manager.dependencyTracker().isDelivered(oldTarget),
+                "the bounded cache must really have evicted the old target before the waiter becomes head");
+        for (int i = 1; i < 10; i++) {
+            var out = manager.submit(ref(StreamType.ENTITY, i), 0L, "entity " + i, 0L);
+            assertEquals(1, out.size());
+        }
+        var finalOut = manager.submit(laterTarget, 0L, "later target", 0L);
+        assertEquals(List.of(laterTarget, blocker, waiter), frames(finalOut),
+                "old target's delivered watermark, not the cache entry, must release the queued waiter");
+        assertEquals(0, manager.pendingFrames());
+        assertEquals(0, manager.dependencyTracker().pendingCount());
+        assertEquals(2L, manager.deliveredCount(StreamType.BULK));
+        manager.checkTimeouts(1_100_000_000L);
+    }
+
+    @Test
+    void externallyCancelledTrackerWaitIsReRegisteredInsteadOfStrandingTheHead() {
+        LsfPacketOrderingManager<String> manager = new LsfPacketOrderingManager<>(LIMITS);
+        LsfFrameRef target = ref(StreamType.ENTITY, 1);
+        LsfFrameRef waiting = ref(StreamType.BULK, 1);
+        assertEquals(List.of(), manager.submit(waiting, dep(target), "wait", 0L));
+        assertTrue(manager.dependencyTracker().cancel(waiting));
+        assertEquals(0, manager.dependencyTracker().pendingCount());
+        // An unrelated delivery drains again and notices the tracker has no pending entry for
+        // the still-blocked head; it must re-register instead of keeping registered=true forever.
+        var unrelated = manager.submit(ref(StreamType.CONTROL, 1), 0L, "control", 0L);
+        assertEquals(1, unrelated.size());
+        assertEquals(1, manager.pendingFrames());
+        assertTrue(manager.dependencyTracker().isWaiting(waiting));
+        manager.checkTimeouts(200_000_000L); // less than default 250 ms wait
+        var released = manager.submit(target, 0L, "target", 0L);
+        assertEquals(List.of(target, waiting), frames(released));
+        assertEquals(0, manager.pendingFrames());
+    }
+
+    @Test
+    void dependencyTargetsAfterUint32WrapFailClosedAsAmbiguous() throws Exception {
+        LsfPacketOrderingManager<String> manager = new LsfPacketOrderingManager<>(LIMITS);
+        Field counts = LsfPacketOrderingManager.class.getDeclaredField("deliveredCounts");
+        counts.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        EnumMap<StreamType, Long> deliveredCounts = (EnumMap<StreamType, Long>) counts.get(manager);
+        // Simulate that CONTROL has delivered through one full uint32 cycle and wrapped.
+        deliveredCounts.put(StreamType.CONTROL, (1L << 32) + 3L);
+        LsfFrameRef frame = ref(StreamType.REALTIME, 1);
+        long dependency = dep(ref(StreamType.CONTROL, 2));
+        assertThrows(LsfPacketOrderingManager.OrderingException.class,
+                () -> manager.submit(frame, dependency, "ambiguous after wrap", 0L),
+                "29-bit dependency target cannot distinguish cycles after wrap; must fail closed");
+    }
+
 }

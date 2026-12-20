@@ -49,7 +49,8 @@ public final class LsfBackpressureController {
     }
 
     public long highWatermarkBytes(long limitBytes) {
-        return (long) Math.floor(limitBytes * highWatermarkRatio);
+        // Never let tiny test/custom limits collapse the watermark to 0 (which would DELAY forever).
+        return Math.max(1L, (long) Math.floor(limitBytes * highWatermarkRatio));
     }
 
     public long perStreamHighWatermarkBytes() {

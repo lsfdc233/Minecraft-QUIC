@@ -30,7 +30,7 @@ public record LsfFrameRef(StreamType streamType, long sequence) {
             throw new IllegalArgumentException("sequence " + sequence
                     + " cannot be encoded in a 29-bit dependency target (max " + MAX_DEPENDENCY_SEQUENCE + ")");
         }
-        return ((long) streamType.ordinal() << 29) | sequence;
+        return ((long) streamType.wireId() << 29) | sequence;
     }
 
     /** Decode a non-zero Dependency uint32 into the target frame reference. */
@@ -41,15 +41,18 @@ public record LsfFrameRef(StreamType streamType, long sequence) {
         if (dependency < 0L || dependency > MAX_SEQUENCE) {
             throw new IllegalArgumentException("dependency must be a non-zero uint32: " + dependency);
         }
-        int ordinal = (int) (dependency >>> 29);
+        int wireId = (int) (dependency >>> 29);
         long sequence = dependency & SEQUENCE_MASK;
-        if (ordinal >= StreamType.values().length) {
-            throw new IllegalArgumentException("dependency has unknown stream ordinal " + ordinal);
+        StreamType targetType;
+        try {
+            targetType = StreamType.fromWireId(wireId);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("dependency has unknown stream wireId " + wireId, e);
         }
         if (sequence == 0L) {
             throw new IllegalArgumentException("dependency target sequence must be >= 1");
         }
-        return new LsfFrameRef(StreamType.values()[ordinal], sequence);
+        return new LsfFrameRef(targetType, sequence);
     }
 
     /** Convenience encoder for the Dependency field. */

@@ -97,6 +97,28 @@ class QuicConnectionNegotiatorTest {
     }
 
     @Test
+    @Timeout(40)
+    void explicitContextCloseAfterRelayChannelInactiveStillClosesSessionForRemoteAbort() throws Exception {
+        try (ServerHandle server = startServer(stream -> { }, stream -> { })) {
+            QuicConnectionNegotiator.Negotiated negotiated = QuicConnectionNegotiator.negotiatePacketV2(
+                    "play.example.test", 25565, "localhost", server.port(), identity.pin(),
+                    Duration.ofSeconds(3), Duration.ofSeconds(10), ProtocolLimits.DEFAULT);
+            try {
+                negotiated.context().onChannelInactive();
+                assertTrue(negotiated.context().isClosed());
+                assertTrue(negotiated.session().isOpen());
+                // StreamRelay's 2C remoteAbort calls context.close() after channelInactive may have
+                // already marked the pipeline state CLOSED; it must still close the QUIC session.
+                negotiated.context().close();
+                assertFalse(negotiated.session().isOpen(),
+                        "explicit context.close()/remoteAbort after channelInactive must still close the transport");
+            } finally {
+                negotiated.close();
+            }
+        }
+    }
+
+    @Test
     @Timeout(30)
     void pinMismatchIsASecurityFailureAndNotAFallback() throws Exception {
         AtomicInteger v2Calls = new AtomicInteger();

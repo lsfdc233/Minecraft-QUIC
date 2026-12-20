@@ -231,11 +231,16 @@ public final class LsfConnectionContext implements AutoCloseable {
         close();
     }
 
-    /** Closes the context and runs its close action at most once; safe in any state. */
+    /**
+     * Marks context CLOSED and runs its close action at most once. The action is tracked
+     * independently from state: a client relay context already marked CLOSED by
+     * onChannelInactive must still allow an explicit close()/remoteAbort to close the QUIC
+     * session (e.g. 2C StreamRelay failure after channelInactive).
+     */
     @Override
     public void close() {
-        State previous = state.getAndSet(State.CLOSED);
-        if (previous != State.CLOSED && closeActionRan.compareAndSet(false, true)) {
+        state.set(State.CLOSED);
+        if (closeActionRan.compareAndSet(false, true)) {
             try {
                 closeAction.run();
             } catch (RuntimeException ignored) {

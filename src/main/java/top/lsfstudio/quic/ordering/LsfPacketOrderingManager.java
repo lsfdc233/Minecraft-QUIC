@@ -53,6 +53,14 @@ public final class LsfPacketOrderingManager<T> {
     private final LsfSequenceTracker sequences = new LsfSequenceTracker();
     private final LsfDependencyTracker dependencies;
     private final EnumMap<StreamType, ArrayDeque<Pending<T>>> queues = new EnumMap<>(StreamType.class);
+    /**
+     * Authoritative contiguous delivered count per stream. Sequence acceptance is contiguous
+     * and this manager delivers each stream strictly in sequence order from sequence 1, so a
+     * target has been delivered iff its sequence is within this count. This is deliberately
+     * independent of LsfDependencyTracker's bounded history cache, which may evict old
+     * delivered targets while later frames still legally wait on them.
+     */
+    private final EnumMap<StreamType, Long> deliveredCounts = new EnumMap<>(StreamType.class);
     private int pendingFrames;
 
     public LsfPacketOrderingManager(ProtocolLimits limits) {
@@ -65,6 +73,7 @@ public final class LsfPacketOrderingManager<T> {
         this.maxPendingFrames = limits.maxPendingFrames();
         for (StreamType type : StreamType.values()) {
             queues.put(type, new ArrayDeque<>());
+            deliveredCounts.put(type, 0L);
         }
     }
 
@@ -119,12 +128,20 @@ public final class LsfPacketOrderingManager<T> {
             queue.clear();
         }
         pendingFrames = 0;
+        for (StreamType type : StreamType.values()) {
+            deliveredCounts.put(type, 0L);
+        }
         sequences.reconnect();
         dependencies.reset();
     }
 
     public synchronized long expectedInbound(StreamType type) {
         return sequences.expectedInbound(type);
+    }
+
+    /** Number of frames delivered in strict sequence order for this stream (monotonic per connection). */
+    public synchronized long deliveredCount(StreamType type) {
+        return deliveredCounts.get(Objects.requireNonNull(type, "type"));
     }
 
     public synchronized int pendingFrames() {
@@ -143,6 +160,26 @@ public final class LsfPacketOrderingManager<T> {
         return sequences;
     }
 
+    /**
+     * Authoritative delivered check for the ordering manager. Does not consult the tracker's
+     * bounded deliveredHistory (which can evict still-referenced old targets).
+     */
+    private boolean isDependencySatisfied(long dependency) {
+        if (dependency == 0L) {
+            return true;
+        }
+        LsfFrameRef target = LsfFrameRef.fromDependency(dependency);
+        long delivered = deliveredCounts.get(target.streamType());
+        if (delivered > LsfFrameRef.MAX_SEQUENCE) {
+            // Dependency encodes only a 29-bit sequence, so after a uint32 wrap it cannot
+            // distinguish the current cycle from an older delivered frame. Fail closed rather
+            // than treating a not-yet-delivered current-cycle target as already satisfied.
+            throw new OrderingException("Dependency target " + target
+                    + " is ambiguous after the stream wrapped; reset/reconnect required");
+        }
+        return delivered >= target.sequence();
+    }
+
     private List<Delivered<T>> drain(long nowNanos) {
         List<Delivered<T>> delivered = new ArrayList<>();
         boolean progress = true;
@@ -157,13 +194,19 @@ public final class LsfPacketOrderingManager<T> {
                     }
                     boolean satisfied;
                     try {
-                        satisfied = dependencies.isSatisfied(head.dependency);
+                        satisfied = isDependencySatisfied(head.dependency);
                     } catch (IllegalArgumentException e) {
                         throw new OrderingException("Invalid dependency for " + head.frame + ": " + e.getMessage(), e);
                     }
                     if (!satisfied) {
                         if (head.registered) {
-                            break; // waiting for its registered target to be delivered
+                            if (dependencies.isWaiting(head.frame)) {
+                                break; // waiting for its registered target to be delivered
+                            }
+                            // The tracker pending entry disappeared without manager delivery (e.g. an
+                            // external cancel/reset through the diagnostic tracker accessor). Re-register
+                            // below instead of stranding the head forever.
+                            head.registered = false;
                         }
                         LsfDependencyTracker.Registration registration;
                         try {
@@ -180,6 +223,7 @@ public final class LsfPacketOrderingManager<T> {
                     }
                     queue.pollFirst();
                     pendingFrames--;
+                    deliveredCounts.put(type, deliveredCounts.get(type) + 1L);
                     try {
                         dependencies.satisfy(head.frame, nowNanos);
                     } catch (RuntimeException e) {

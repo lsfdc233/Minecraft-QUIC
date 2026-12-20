@@ -31,16 +31,16 @@
 
 ### 2.3 接入点（3.3b 已接入 `MultiStreamRelay`）
 - upload 读线程现在只解析本地 Frame 并 `offer` 到五条字节有界队列，不再写 QUIC；硬限拒绝会关闭会话（不丢帧）。
-- scheduler 线程用 `LsfStreamScheduler` 从非 flow-blocked 的非空队列中选 stream，将已预编码的 `LsfQueuedFrame` 交给该 stream 的**有界 mailbox**（最多 4 帧 / 1 MiB）；每个 stream 各有一个 writer 线程做阻塞 `write+flush`。mailbox 达上限时对 `LsfFlowController` 标记该 stream blocked，writer 消费后解除，因此一个 stream 的 Kwik 写阻塞不会挡住其他 stream 的 scheduler 准入。
-- upload 在每流/总队列达到 75% 高水位时暂停读取本地 socket（合作式 TCP 背压，待 writer drain 后由同一 lock 唤醒）；`poll`/writer 成功完成后才允许 early FIN。
+- scheduler 线程用 `LsfStreamScheduler` 从非 flow-blocked 的非空队列中选 stream，将已预编码的 `LsfQueuedFrame` 交给该 stream 的**有界 mailbox**（最多 4 帧 / 1 MiB）；每个 stream 各有一个 writer 线程做阻塞 `write+flush`。mailbox 达上限时对 `LsfFlowController` 标记该 stream blocked，writer 消费后解除，因此一个 stream 的 Kwik 写阻塞不会挡住其他 stream 的 scheduler 准入。**但这不是端到端非 HOL 保证**：若该 writer 持续阻塞，其队列增到高水位后 upload 会停读本地 socket，所有流一起暂停（review H1 已指出并实测）；writer 无超时，永久阻塞会让 pump 挂起。
+- upload 在每流/总队列达到 75% 高水位时暂停读取本地 socket（合作式 TCP 背压，待 writer drain 后由同一 lock 唤醒）；`poll`/writer 成功完成后才允许 early FIN。**默认高水位约 3 MiB/流、12 MiB/总（受配置与 custom limits 影响）**；达到后会连带暂停其他流，非 HOL 只在有界缓冲内成立。
 - 2D teardown 仍保持：本地 EOF 是 clean initiator（必须等 queues+mailboxes 全空再 FIN 五个输出）；对端协调五流 FIN 在 500ms grace 内 clean；单流/部分 FIN 超时或异常 → fail。
-- **边界**：这是 WDRR 的准入/交接调度，不是严格线速调度：五个 writer 可以同时在不同 Kwik stream 上写，实际 wire interleaving 仍受 Kwik SendBuffer/拥塞控制影响。mailbox 容量、暂停门限和调度 weights 仍需实机/压力调优；目前没有实机或吞吐证据。接收端 ordering/coalescing 仍未接入。
+- **边界**：这是 WDRR 的准入/交接调度，不是严格线速调度：五个 writer 可以同时在不同 Kwik stream 上写，实际 wire interleaving 仍受 Kwik SendBuffer/拥塞控制影响。mailbox 容量、暂停门限和调度 weights 仍需实机/压力调优；目前没有实机或吞吐证据。**H1 高水位问题未改代码**：非 HOL 仅在 mailbox+队列有界缓冲内；超过约 3 MiB/流或 12 MiB/总后 upload 停读所有流，永久阻塞 writer 无超时。接收端 ordering/coalescing 仍未接入。
 
 ## 3. Backpressure / 队列（3.3）
 
 - `LsfQueueManager`（3.3 纯核心已实现）：五条 per-stream 队列；按**编码后 wire bytes** 计并保留帧数/age 诊断。默认草案每流 4 MiB、总 16 MiB（constructor 可配，要求 total ≥ per-stream；5 条流共享总预算）；`offer` 在超限时返回 REJECTED_FRAME_TOO_LARGE / REJECTED_STREAM_LIMIT / REJECTED_TOTAL_LIMIT 且不修改队列；不静默丢弃。
 - `LsfBackpressureController`（3.3 纯核心已实现）：`evaluate(type, frameBytes)` 返回 ACCEPT / DELAY / REJECT；默认高水位为硬上限 75%（可配比例），高于等于高水位或连接不可写→DELAY，投影超硬限或单帧超限→REJECT；调用者不得丢数据。
-- `LsfFlowController`（3.3 纯核心已实现）：连接 writable + 每 Stream blocked 状态（`blockStream`/`unblockStream`/`isWritable`）；writer 写阻塞/连接 `MAX_DATA` 受限时暂缓该 stream，不阻塞其他 stream。pending/等待/过期由 `LsfQueueManager` 的 `totalQueuedBytes`/`oldestAgeNanos` 提供。
+- `LsfFlowController`（3.3 纯核心已实现）：连接 writable + 每 Stream blocked 状态（`blockStream`/`unblockStream`/`isWritable`）；writer 写阻塞/连接 `MAX_DATA` 受限时暂缓该 stream，不阻塞其他 stream。`LsfQueueManager` 提供 `totalQueuedBytes`、`queuedFrames`、`oldestAgeNanos` 等字节/队龄诊断；**没有自动过期/剔除实现**（`oldestAgeNanos` 主线尚无调用者）。
 - 默认 4 MiB/流、16 MiB/总连接是工程草案（并不是 QUIC 窗口值；`MultiStreamRelay` 当前使用 `ProtocolLimits.maxStreamQueuedBytes/maxConnectionQueuedBytes`）；实机调优前不要当性能承诺。`MultiStreamRelay` 现已用这些高水位暂停 upload 读取，并在 `offer` 硬限拒绝时关闭会话；mailbox 1 MiB/4 帧的 flow-block 已接线。**`LsfBackpressureController.evaluate` 的 ACCEPT/DELAY/REJECT 纯决策接口尚无线上调用者**（上传只用其高水位 getter）；未做实机压力验证。
 
 ## 4. Sequence 与 Dependency（3.4，已交付纯核心）
@@ -62,7 +62,7 @@
 
 - `await(frame, dependency, nowNanos)`：dependency=0 或目标已在有界 delivered history → READY；否则检查自依赖/重复等待/循环/等待数上限后登记，返回 WAITED。
 - 循环检测沿 pending 依赖链（A→B→…）找到自身时抛 `IllegalArgumentException`，不改 pending；自依赖/非法编码同样立即拒绝。依赖目标缺失（尚未到达）则等待；超时由 `expire(now)` 返回并移除；`cancel(frame)` 可取消单个等待。
-- `satisfy(target, now)` 记录已交付并返回因它变为 ready 的等待者；等待者移除 pending 后由调用者交付并再次 satisfy，实现级联。已交付历史默认上限 `maxPendingFrames`（防止无限增长），旧目标被逐出；仍被等待的目标暂不逐出。
+- `satisfy(target, now)` 记录已交付并返回因它变为 ready 的等待者；等待者移除 pending 后由调用者交付并再次 satisfy，实现级联。已交付历史默认上限 `maxPendingFrames`（这是有界缓存，旧目标会被逐出）。`LsfPacketOrderingManager` 另外维护每流 `deliveredCount` 已交付水位，作为“目标是否已交付”的权威判定，因此 tracker 历史逐出后队列中旧目标的依赖仍正确满足（B1 修复，Phase 3 收尾复审）。**不要仅依赖 tracker 的 `isSatisfied`/`isDelivered` 判断旧目标**；tracker 的缓存只用于其 waiter 生命周期。
 - 上限/超时来自 `ProtocolLimits.maxPendingFrames` 与 `maxDependencyWaitMs`（默认 4096 / 250 ms，仅测试起点，不是生产建议）；可通过构造函数注入更小值。`reset()` 清空等待、历史与所有状态（重连）。
 
 ### 4.4 `LsfPacketOrderingManager<T>`（已实现）
@@ -102,9 +102,9 @@
 
 ## 6. 验收与边界（§5.7）
 
-- 目标：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验、跨 Stream 依赖正常、高负载游戏状态一致。
+- 目标（部分未达成/未验收）：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞（**仅限有界缓冲内，见 H1；高水位后停读全部流，未达验收**）、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验（核心已有）、跨 Stream 依赖（未接线）、高负载游戏状态一致（未验收）。
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
-- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、接收端 ordering/coalescing、连续 MAX_DATA 事件或实机/长时/多玩家验证。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。
+- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、接收端 ordering/coalescing、连续 MAX_DATA 事件或实机/长时/多玩家验证。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。H1：持续阻塞 writer + 高水位会停读全部 upload；writer 无超时。
 
 ## 7. 已交付纯核心（3.2 + 3.3 + 3.4 + 3.5，2026-12-20 晚）
 
