@@ -1,0 +1,18 @@
+# Phase 2D branch Phase 1 tunnel live regression — 2026-12-20 22:59 (Asia/Hong_Kong)
+# Same Phase 2D JAR (9,675,640 bytes SHA F356...CC4C) installed in isolated Youer b85b26e0 (127.0.0.1:25570, offline-mode).
+# Dev client switched to client.packet_aware=false so the Phase 1 raw QUIC tunnel path (ALPN lsf-quic/1) is selected;
+# server kept packet_aware=true/multi_stream=true but the client only offered ALPN lsf-quic/1. No packet-aware/multi-stream log appeared.
+
+== Client (client-phase1-2d-regression.log) ==
+[22:59:15] [modloading-worker-0/INFO] [lsf_quic/]: LSF QUIC Transport loaded: LSF-QUIC/1 (Phase 1 tunnel + opt-in Phase 2C packet-aware Frame v2)
+[22:59:24] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC connected to 127.0.0.1:25570 via QUIC (127.0.0.1:25570); stream 0
+[22:59:29] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[22:59:47] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC session 1 for 127.0.0.1:25570 ended (closed)
+
+== Server (youer-phase1-regression-final.log) ==
+[22:59:28] [Server thread/INFO]: Dev加入了游戏
+[22:59:28] [Server thread/INFO]: Dev[/127.0.0.1:28017] logged in with entity id 1 at (5035.5, -60.0, 5035.5)
+[22:59:47] [Server thread/INFO]: Dev lost connection: 连接中断
+[22:59:47] [Server thread/INFO]: Dev退出了游戏
+
+Phase 1 TCP-byte-stream tunnel still connects, joins and cleans up with the multi-stream-capable JAR. After the test client.packet_aware was restored to true (and multi_stream to true).

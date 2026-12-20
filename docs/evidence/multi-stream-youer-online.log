@@ -1,0 +1,51 @@
+# Phase 2D online-mode multi-stream validation with authenticated Minecraft account — 2026-12-20 22:54-22:55 (Asia/Hong_Kong)
+# Build: feature/phase-2d-multi-stream + custom-payload diagnostic; JAR 9,675,640 bytes SHA-256 F356CA69D07FB74FB465B285CC3FE4B320E5E4FC37130B803A638E87D4ACCC4C.
+# Server: isolated Youer 1.21.1-b85b26e0 at 127.0.0.1:25570, online-mode=true, prevent-proxy-connections=false, only lsf_quic, 0 plugins.
+#   server.packet_aware=true, server.multi_stream=true; effective (clamped) max_bidirectional_streams=8, connection_buffer_bytes=8,388,608.
+# Client: PCL-launched normal Minecraft 1.21.1 / NeoForge 21.1.264 version 1.21.1-NeoForge_21.1.264 with the same JAR;
+#   client.packet_aware=true, client.multi_stream=true. Authenticated profile LiSFeDCo_ (正版验证, UUID from User Authenticator below).
+#   PCL/game windows were elevated so CUA only took screenshots; the user clicked PCL launch and joined 127.0.0.1:25570.
+#   Account email is intentionally not recorded. Live 25565/PID 3688 was untouched; test server stopped and online-mode restored false after.
+
+== Client PCL log (version logs/latest.log) ==
+[22:54:29.037] [Render thread/INFO] [net.minecraft.client.Minecraft/]: Setting user: LiSFeDCo_
+[22:54:41.068] [Server Connector #1/INFO] [lsf_quic/]: LSF QUIC multi-stream preflight ready for 127.0.0.1:25570 via ALPN lsf-quic/3; streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}
+[22:54:41.075] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream connected to 127.0.0.1:25570 via ALPN lsf-quic/3 (streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}); transport is now immutable for this session
+[22:54:41.077] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:58594 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[22:54:41.535] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true (QUIC TLS supplies encryption)
+[22:54:42.383] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[22:54:42.470] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC multi-stream: custom payload ServerboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=SERVERBOUND)
+[22:55:40.379] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream session 1 for 127.0.0.1:25570 ended (relay error); frames: CONTROL outFrames=35 inFrames=977; REALTIME outFrames=613 inFrames=3; INTERACTION outFrames=128 inFrames=0; ENTITY outFrames=0 inFrames=35; BULK outFrames=63 inFrames=209
+# The client-visible chat line 'LiSFeDCo_加入了游戏' was also shown in the in-world screenshot multi-stream-online-success.png.
+
+== Youer online-mode server log ==
+[22:52:18] [Server thread/INFO] [lsf_quic]: LSF QUIC Phase 2D multi-stream enabled: alpn=lsf-quic/3, effective max_bidirectional_streams=8, connection_buffer_bytes=8388608
+[22:52:18] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true, multi_stream=true); TCP listener untouched, clients without the mod keep using TCP
+[22:54:41] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 accepted (context 1, source port 58595); streams=5
+[22:54:41] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:58595 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[22:54:41] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setupEncryption; Connection.encrypted=true (QUIC TLS supplies encryption)
+[22:54:42] [User Authenticator #0/INFO]: UUID of player LiSFeDCo_ is 6a92ebb8-2813-4899-84b9-6e54289f9023
+[22:54:42] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[22:54:42] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC multi-stream: custom payload ClientboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=CLIENTBOUND)
+[22:54:45] [Server thread/INFO]: LiSFeDCo_加入了游戏
+[22:54:45] [Server thread/INFO]: LiSFeDCo_[/127.0.0.1:58595] logged in with entity id 1 at (-9.342368416882053, -60.0, 13.44853983544208)
+[22:55:08] [Server thread/INFO]: LiSFeDCo_ issued server command: /Tpsbar
+[22:55:12] [Server thread/INFO]: LiSFeDCo_ issued server command: /tpsbar
+[22:55:40] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=977 inFrames=35; REALTIME outFrames=3 inFrames=613; INTERACTION outFrames=0 inFrames=128; ENTITY outFrames=35 inFrames=0; BULK outFrames=209 inFrames=63
+[22:55:40] [Server thread/INFO]: LiSFeDCo_ lost connection: 连接中断
+[22:55:40] [Server thread/INFO]: LiSFeDCo_退出了游戏
+
+== Per-stream frame counters (client out/in = server in/out) ==
+Stream      | client out | client in | server out | server in
+CONTROL     |         35 |       977 |        977 |        35
+REALTIME    |        613 |         3 |          3 |       613
+INTERACTION |        128 |         0 |          0 |       128
+ENTITY      |          0 |        35 |         35 |          0
+BULK        |         63 |       209 |        209 |        63
+
+Interpretation: authenticated online-mode client used all five streams on ALPN lsf-quic/3; cipher skip executed on both sides (client setEncryptionKey / Youer setupEncryption, encrypted=true), compression skip on both sides, and custom payload packets in both directions stayed on CONTROL per classifier. Login/Configuration/Play succeeded. Counts mirror exactly.
+Disconnect note: after the user clicked Disconnect, the client helper logged 'relay error' as on the existing 2C single-stream disconnect, while the server group ended 'closed' and logged normal lost-connection / quit lines; no exception stack or residual session.
+
+# Raw logs (ignored copies): .research/logs/pcl-client-2d-online-final.log, .research/logs/youer-2d-online-final.log.
+# Earlier online attempt log: .research/logs/pcl-client-2d-online.log (before final summary line).
+# Screenshot: docs/evidence/multi-stream-online-success.png.

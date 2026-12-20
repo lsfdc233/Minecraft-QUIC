@@ -2,12 +2,14 @@
 
 Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务端都可选的传输模组。
 
-> **当前状态：Phase 1 基线 + Phase 2C Packet-aware 实验模式（默认关闭）**。Phase 1 已实现证书指纹校验的 QUIC 握手、单条 QUIC 双向流承载 Minecraft 字节流、TCP 回退、服务端自动证书、客户端连接入口接管；已有真实开发客户端进服证据。
-> **未实现**：多 Stream、优先级、WDRR、依赖屏障、状态合并、诊断 UI、Youer 核心补丁、生产级证书轮换。不要把这一版当成“多 Stream 加速已完成”。
+> **当前状态：Phase 1 基线 + Phase 2C Packet-aware 单流 + Phase 2D Multi-Stream 实验模式（默认关闭）**。Phase 1 已实现证书指纹校验的 QUIC 握手、单条 QUIC 双向流承载 Minecraft 字节流、TCP 回退、服务端自动证书、客户端连接入口接管；已有真实开发客户端进服证据。
+> **未实现**：WDRR/优先级调度、依赖屏障、状态合并、诊断 UI、Youer 核心补丁、生产级证书轮换。多流已能工作，但不宣称比 TCP 快。
 >
 > **Phase 2A/2B（2026-12-20）**：`git init` + Phase 1 初始提交；网络栈审计 `docs/research/minecraft-network-pipeline.md`；Frame v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个单元测试）。
 >
 > **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已实测普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）与 **Youer 1.21.1-b85b26e0 实服（offline-mode，隔离 25570 测试实例）** 的登录、Configuration、Play、移动；两端日志确认跳过原版压缩，运行时 handler 顺序符合设计；并实测 QUIC 不可用→TCP 回退、错误 pin 拒绝回退。**online-mode 正版登录已通过（2026-12-20）**：通过 PCL 启动的已认证正版账号（`LiSFeDCo_`）经普通 NeoForge 21.1.264 客户端连接隔离 Youer b85b26e0 online-mode 实服；两端日志确认跳过 Minecraft cipher（客户端 `setEncryptionKey`、Youer `setupEncryption`）并设 `encrypted=true`，随后正常进入世界与断开。仍默认关闭、属实验功能。详见 `docs/testing.md` §7–§12 与 `docs/research/packet-pipeline-integration.md`。
+>
+> **Phase 2D Multi-Stream（`feature/phase-2d-multi-stream` 分支，默认关闭）**：在 `packet_aware=true` 基础上，**客户端和服务端都再设 `multi_stream=true`** 才使用 ALPN `lsf-quic/3` 与五条逻辑 Stream（S0 Control、S1 Realtime、S2 Interaction、S3 Entity、S4 Bulk）。客户端在 Login 前完成五条流的显式 StreamInit(nonce+type) 握手；PacketEncoder mixin 按真实协议状态/方向/Packet 类分类，bundle 整组与所有 CustomPayload 走 S0；每条流独立序号。已用普通 NeoForge 21.1.264 客户端 × 隔离 Youer b85b26e0 实服在 **offline-mode 与 online-mode 正版账号（PCL，LiSFeDCo_）** 下验证 Login/Configuration/Play、移动、命令、实体、传送、交互、断开；五条流均有双向真实帧计数并两端镜像，2C 单流模式回归通过。**尚无 WDRR、依赖屏障、状态合并；跨流无全局顺序风险仍在**，不要当成加速完成。详见 `docs/testing-phase2d.md` 与 `docs/protocol/stream-routing.md`。
 
 ## 这一版做了什么
 
@@ -77,7 +79,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 5. 连接后看客户端日志：成功时 `LSF QUIC connected to <host>:<port> via QUIC ...`；回退时 `LSF QUIC unavailable ... falling back to TCP`，之后出现 `LSF TCP fallback connected ...`。
 6. **没有对应 pin 时不会尝试 QUIC**，直接走原版 TCP；pin 错误/证书无效则拒绝连接，不会悄悄回退。
 
-> **Packet-aware（实验，默认关闭）**：客户端 `[client]` 与服务端 `[server]` 同时设 `packet_aware = true` 才会使用 `lsf-quic/2`；改配置后需重启。已在普通 NeoForge 开发服、隔离 Youer b85b26e0（offline-mode 与 online-mode 正版账号）验证；仍属实验功能，不要用于生产；已知限制见 [docs/testing.md](docs/testing.md) §7.4、§8 与 §12。
+> **Packet-aware（实验，默认关闭）**：客户端 `[client]` 与服务端 `[server]` 同时设 `packet_aware = true` 才会使用 `lsf-quic/2`；若双方再设 `multi_stream = true`，优先尝试 `lsf-quic/3` 五流模式（不可用时回退 Phase 2C 单流 / TCP 选择）。改配置后需重启。已在普通 NeoForge 开发服、隔离 Youer b85b26e0（offline-mode 与 online-mode 正版账号）验证；仍属实验功能，不要用于生产；已知限制见 [docs/testing.md](docs/testing.md) §7.4、§8、§12 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
 
 ### 服务端配置要点
 
@@ -87,6 +89,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 [server]
 enabled = true
 packet_aware = false   # Phase 2C 实验模式
+multi_stream = false   # Phase 2D 实验模式（依赖 packet_aware；需 >=8 streams / 8 MiB effective）
 integrated_enabled = false
 bind_address = "0.0.0.0"
 backend_address = "127.0.0.1"
@@ -95,8 +98,9 @@ private_key_path = "lsf_quic/server-key.pem"
 auto_generate_certificate = true
 handshake_timeout_ms = 3000
 idle_timeout_ms = 30000
-max_bidirectional_streams = 1
+max_bidirectional_streams = 8
 max_connections = 256
+connection_buffer_bytes = 8388608
 ```
 
 - 端口始终跟随 Minecraft 的 `server.getPort()`，不提供单独的 UDP 端口设置；`server-port=0` 目前不支持（`getPort()` 不回写实际临时端口）。
@@ -105,7 +109,7 @@ max_connections = 256
 
 ## 已知边界与风险
 
-- **Phase 1 只有单流**：一条 QUIC 双向流承载原版 TCP 字节流。它在丢包/大区块流量下依然可能被流内队头阻塞，**不宣称比 TCP 快**。多 Stream 与优先级是后续阶段，需要按包分类并重做加密/压缩/顺序模型。
+- **Phase 1/2C 仍是单流**：一条 QUIC 双向流承载原版 TCP 字节流或 Frame v2 包。丢包/大区块流量下仍可能流内队头阻塞，**不宣称比 TCP 快**。Phase 2D 的实验五流模式已可运行，但没有 WDRR/依赖屏障/状态合并，跨流无全局顺序风险仍在。
 - **服务端看到的玩家 IP 是回环地址**（`127.0.0.1`）。`prevent-proxy-connections=true` 会因验证 IP 与连接 IP 不同而踢人；依赖真实 IP 的封禁/地区/审计插件也会受影响。首版未做 IP 伪造或 PROXY protocol。已用 offline-mode 与 online-mode 正版账号在隔离 Youer 服务端验证了完整进服与离开；**`prevent-proxy-connections` 必须保持 false**。
 - **依赖 QUIC 时两端都必须装模组**；只有一端安装只会走 TCP。pin 配置是必须的显式信任步骤，没有 TOFU 或不安全开关。
 - **只覆盖普通多人游戏、QuickPlay 和服务器 transfer 路径**。Realms 的 `RealmsConnect` 绕过 `ConnectScreen.startConnecting`，不会走 QUIC（继续 TCP）；服务器列表延迟 ping 与单机内存连接不受影响。

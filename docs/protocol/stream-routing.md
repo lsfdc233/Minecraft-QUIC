@@ -148,9 +148,10 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 - 传输：connection-aware `QuicServerTransport.ConnectionStreamHandler`、`LsfServerStreamGroup`、`QuicClientTransport.connectMultiStream` + `QuicMultiStreamSession`、`QuicServerTransport` 真实 Kwik 集成测试。
 - Minecraft 集成：`TransportMode.QUIC_MULTISTREAM_V2` + `LsfConnectionContext.negotiatingMultiStream`；`PacketEncoderMixin` 在 encode HEAD 按真实 ProtocolInfo 状态/方向分类并写入 hint；bundle delimiter+children 强制 S0；`LsfFrameInboundHandler`/`LsfFrameOutboundHandler` 多流分支使用 per-stream sequence 与 `LsfStreamRouter` 校验；`LsfPacketPipeline.onPacketEncoderHead`。
 - 端到端接入：`QuicConnectionNegotiator.negotiateMultiStreamV2`；`QuicClientBridge` 多流预检/回退和 `MultiStreamRelay`；`QuicServerService` 按 `QuicConnection` 维护 `LsfServerStreamGroup`，一组一个 backend/context/slot；`QuicConfig` 增加 `client.multi_stream`/`server.multi_stream`（默认 false），服务端默认 max_bidirectional_streams=8、connection_buffer_bytes=8 MiB，并对旧配置在线程启动时提高 effective 值；会话结束按 StreamType 输出帧计数。
-- 自动化：全量 `gradlew build`（2026-12-20 22:41）：**85 tests，0 failures/errors**。当前 JAR：9,675,205 bytes，SHA-256 `7E7B551F6F342F047C22F84707B867272602795059AA1CAA19F832BD8CD6C312`。
-- 已实机验证（offline-mode dev client ↔ 隔离 Youer b85b26e0）：ALPN `lsf-quic/3`、五条 stream 0/4/8/12/16、同一 group、Login/Configuration/Play、W 移动、/help、/summon armor_stand + 查询、/tp、左键点击、断开；五条流均有真实双向帧。2C 单流回归（ALPN lsf-quic/2）也在同一个 multi-enabled 服务端通过。详见 `docs/evidence/multi-stream-youer-offline.log`。
-- 尚未完成/未验证：2D 的 online-mode 正版账号复测；独立 custom payload 的专项（当前 CustomPayload 按设计走 S0）；独立 stream 关闭/异常/重建的实机压力测试；多玩家、性能、带插件；2C 与 2D 的完整验收清单收尾。因此 Phase 2D **尚未标记完成**。
+- 自动化：全量 `gradlew build`（2026-12-20 22:51）：**85 tests，0 failures/errors**。当前 JAR：9,675,640 bytes，SHA-256 `F356CA69D07FB74FB465B285CC3FE4B320E5E4FC37130B803A638E87D4ACCC4C`。
+- 已实机验证 offline-mode（dev client ↔ 隔离 Youer b85b26e0）：ALPN `lsf-quic/3`、五条 stream 0/4/8/12/16、同一 group、Login/Configuration/Play、W 移动、/help、/summon armor_stand + 查询、/tp、左键点击、断开；五条流均有真实双向帧。2C 单流回归（ALPN lsf-quic/2）也通过。详见 `docs/evidence/multi-stream-youer-offline.log`。
+- 已实机验证 online-mode（PCL 正版账号 `LiSFeDCo_`，普通 NeoForge 21.1.264 客户端 ↔ 隔离 Youer b85b26e0）：ALPN `lsf-quic/3` + 5 条流，登录成功；客户端 `setEncryptionKey` 与 Youer `setupEncryption` 的 cipher skip 均命中；自定义 payload 分类日志显示 `ServerboundCustomPayloadPacket` / `ClientboundCustomPayloadPacket` 在 CONFIGURATION 下走 CONTROL；五条流统计双向镜像（见 §13）。
+- 剩余非 gate 项：真实流 reset/异常故障注入与严格泄漏度量、多玩家/性能/带插件；不影响本轮 2D 核心验收。详见 `docs/testing-phase2d.md`。
 
 ## 12. 首次端到端实机验证（offline-mode，已通过）
 
@@ -171,3 +172,13 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 - 2C 回归：client.multi_stream=false、packet_aware=true 时，同一服务端以 `ALPN lsf-quic/2 (stream 0)` 登录进服成功；服务端没有创建 multi-stream group。
 - 证据：`docs/evidence/multi-stream-youer-offline.log`；截图 `docs/evidence/multi-stream-*.png`；ignored 原始日志 `.research/logs/*-2d-*-success.log` / `*-2c-regression-2d.log`。
 - 尚未验证：2D online-mode、显式自定义 payload、独立 stream 异常/重建压力、多玩家/性能；见 §11 的未完成列表。
+## 13. Online-mode 正版验收与自定义 Payload（已通过）
+
+- 环境：隔离 Youer b85b26e0，`127.0.0.1:25570`，`online-mode=true`、`prevent-proxy-connections=false`，仅 lsf_quic、0 插件；`server.packet_aware=true`、`server.multi_stream=true`，effective max streams=8 / connection buffer=8,388,608。
+- 客户端：PCL 启动的普通 1.21.1 / NeoForge 21.1.264，账号 `LiSFeDCo_`（User Authenticator UUID `6a92ebb8-2813-4899-84b9-6e54289f9023`）；同一 JAR/config（`client.packet_aware=true`、`client.multi_stream=true`）。
+- 客户端：`ALPN lsf-quic/3` preflight streams 0/4/8/12/16 成功；`skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true`；`skipped vanilla compression setup (validate=false)`；`custom payload ServerboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=SERVERBOUND)`。
+- 服务端：`multi-stream group 1 accepted ... streams=5`；`skipped Minecraft stream cipher setup via setupEncryption; Connection.encrypted=true`；`UUID of player LiSFeDCo_ is 6a92...`；`skipped vanilla compression setup (validate=true)`；`custom payload ClientboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=CLIENTBOUND)`；`LiSFeDCo_加入了游戏`。
+- 五条流计数（客户端 out/in；server 为镜像）：CONTROL 35/977、REALTIME 613/3、INTERACTION 128/0、ENTITY 0/35、BULK 63/209；server 对应 out/in：977/35、3/613、0/128、35/0、209/63。
+- 用户点击 Disconnect 后，server group 结束 `closed` 并记录 lost connection / 退出了游戏；客户端仅沿用既有 'relay error' 标签，无异常栈。
+- 证据：`docs/evidence/multi-stream-youer-online.log`、`docs/evidence/multi-stream-online-success.png`；原始日志保存在 ignored `.research/logs/`。账号邮箱未写入仓库。
+- 这说明 online-mode 下 2D 多流与自定义 payload（至少 Configuration 双向）均可正常工作；仍无 WDRR、依赖屏障或状态合并。
