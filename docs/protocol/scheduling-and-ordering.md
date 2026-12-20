@@ -35,10 +35,10 @@
 
 ## 3. Backpressure / 队列（3.3）
 
-- `LsfQueueManager`：五条 per-stream 有界队列；按**字节**计（同时保留帧数诊断）。每流上限可配置（待定，默认草案 2 MiB 或按 2D maxFrameSize 推算），总上限 ≤ 连接预算；queue full 时不得静默丢不可合并包。
-- `LsfBackpressureController`：接收者/发送者窗口状态与队列水位，返回 ACCEPT / DELAY / REJECT；对 READY 后关键 stream 满队列时关闭会话而不是悄悄丢弃（数据语义缺失）。
-- `LsfFlowController`：在 writer 写阻塞/连接 `MAX_DATA` 受限时暂缓该 stream 的发送机会，不阻塞其他 stream；监控 pending frames/bytes、可写状态、等待时长、过期（`LsfQueueManager` 指标）。
-- 需要明确字节上限与每流配额；不得只按帧数限制。未实装前不得声称“背压已完成”。
+- `LsfQueueManager`（3.3 纯核心已实现）：五条 per-stream 队列；按**编码后 wire bytes** 计并保留帧数/age 诊断。默认草案每流 4 MiB、总 16 MiB（constructor 可配，要求 total ≥ per-stream；5 条流共享总预算）；`offer` 在超限时返回 REJECTED_FRAME_TOO_LARGE / REJECTED_STREAM_LIMIT / REJECTED_TOTAL_LIMIT 且不修改队列；不静默丢弃。
+- `LsfBackpressureController`（3.3 纯核心已实现）：`evaluate(type, frameBytes)` 返回 ACCEPT / DELAY / REJECT；默认高水位为硬上限 75%（可配比例），高于等于高水位或连接不可写→DELAY，投影超硬限或单帧超限→REJECT；调用者不得丢数据。
+- `LsfFlowController`（3.3 纯核心已实现）：连接 writable + 每 Stream blocked 状态（`blockStream`/`unblockStream`/`isWritable`）；writer 写阻塞/连接 `MAX_DATA` 受限时暂缓该 stream，不阻塞其他 stream。pending/等待/过期由 `LsfQueueManager` 的 `totalQueuedBytes`/`oldestAgeNanos` 提供。
+- 默认 4 MiB/流、16 MiB/总连接是工程草案（并不是 QUIC 窗口值）；实机调优前不要当性能承诺。**目前只到纯核心**：尚未接入 `MultiStreamRelay`/writer 循环，故不能声称背压已在实机生效。
 
 ## 4. Sequence 与 Dependency（3.4）
 
@@ -59,9 +59,10 @@
 
 - 目标：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验、跨 Stream 依赖正常、高负载游戏状态一致。
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
-- 当前阶段实现只到 WDRR 纯算法核心；尚未接到 MultiStreamRelay/QUIC IO，**不能宣称性能/公平性在实机已达成**。
+- 当前阶段实现只到 WDRR + 队列/背压/flow 纯核心；尚未接到 MultiStreamRelay/QUIC IO，**不能宣称性能/公平性或背压在实机已达成**。
 
-## 7. 3.2 首切片交付（本轮）
+## 7. 已交付纯核心（3.2 + 3.3，2026-12-20 晚）
 
-- `top.lsfstudio.quic.scheduler.LsfSchedulingPolicy`、`LsfDeficitState`、`LsfScheduler`、`LsfStreamScheduler` 纯 Java 核心；单元测试覆盖默认权重、每权重字节预算、多帧轮转、单活跃大帧进度、低优先级不饥饿、空队列复位、reset。
-- 未接入网络 IO/队列（后续 3.3 及接线任务）。
+- **3.2 调度**：`top.lsfstudio.quic.scheduler.LsfSchedulingPolicy`、`LsfDeficitState`、`LsfScheduler`、`LsfStreamScheduler` 纯 Java 核心；7 个单测覆盖默认权重、每权重字节预算、多帧轮转、单活跃大帧进度、低优先级不饥饿、空队列复位、reset。
+- **3.3 队列/背压/flow 核心**：`top.lsfstudio.quic.backpressure.LsfQueuedFrame`、`LsfQueueManager`（4 MiB/流、16 MiB/总草案默认；encode-on-offer；按字节计数/限额）、`LsfBackpressureController`（高水位 75%）、`LsfFlowController`（连接+单流 writable/blocked）；9 个单测覆盖 FIFO/字节释放、每流/总超限拒绝不改状态、超大帧拒绝、水位 DELAY、硬限 REJECT、不可写 DELAY、flow 状态、clear/age。
+- 尚未接入 `MultiStreamRelay` 的 reader/writer、Kwik 写阻塞与连接 MAX_DATA 事件；下一接线任务需把本地 reader 改为非阻塞投递到五条队列，避免 S4 写阻塞挡住 S0/S1；并接入 `LsfScheduler` 选流、按 `LsfFlowController` 暂停阻塞流、对 REJECT/入队失败关闭会话（不得静默丢包）。
