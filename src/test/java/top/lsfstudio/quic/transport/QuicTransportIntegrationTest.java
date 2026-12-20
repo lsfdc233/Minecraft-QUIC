@@ -102,6 +102,7 @@ class QuicTransportIntegrationTest {
                     () -> QuicClientTransport.connect("127.0.0.1", server.port(), wrongPin, options));
 
             assertEquals(SecurityFailureReason.PIN_MISMATCH, failure.reason());
+            assertEquals(TransportFailureKind.PIN_MISMATCH, failure.failureKind());
             assertEquals(QuicTransportException.Category.SECURITY, failure.category());
             assertTrue(failure.isSecurityFailure());
             assertFalse(failure.fallbackAllowed(), "a pinned identity mismatch must never allow TCP fallback");
@@ -120,6 +121,7 @@ class QuicTransportIntegrationTest {
             QuicSecurityException scopeFailure = assertThrows(QuicSecurityException.class,
                     () -> QuicClientTransport.connect("127.0.0.1", server.port(), otherEndpointPin, options));
             assertEquals(SecurityFailureReason.PIN_SCOPE_MISMATCH, scopeFailure.reason());
+            assertEquals(TransportFailureKind.PIN_MISMATCH, scopeFailure.failureKind());
             assertFalse(scopeFailure.fallbackAllowed());
             assertTrue(scopeFailure.isSecurityFailure());
         }
@@ -140,6 +142,7 @@ class QuicTransportIntegrationTest {
             long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
 
             assertEquals(QuicTransportException.Category.UNAVAILABLE, failure.category());
+            assertEquals(TransportFailureKind.QUIC_TIMEOUT, failure.failureKind());
             assertTrue(failure.fallbackAllowed());
             assertFalse(failure.isSecurityFailure());
             assertTrue(elapsedMs >= 200, "should have waited for the handshake timeout, elapsed=" + elapsedMs);
@@ -159,6 +162,9 @@ class QuicTransportIntegrationTest {
             QuicUnavailableException failure = assertThrows(QuicUnavailableException.class,
                     () -> QuicClientTransport.connect("127.0.0.1", server.port(), identity.pin(), options));
             assertEquals(QuicTransportException.Category.UNAVAILABLE, failure.category());
+            // agent15 surfaces this server-side ALPN rejection as handshake timeout (no ALPN text in the
+            // exception), so the best observable kind is QUIC_TIMEOUT; it remains UNAVAILABLE/fallback-allowed.
+            assertEquals(TransportFailureKind.QUIC_TIMEOUT, failure.failureKind());
             assertTrue(failure.fallbackAllowed());
         }
     }

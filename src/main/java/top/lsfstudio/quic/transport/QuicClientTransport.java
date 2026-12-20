@@ -155,8 +155,9 @@ public final class QuicClientTransport {
             } catch (TimeoutException timeout) {
                 closeQuietly(connection);
                 initialization.cancel(true);
-                throw new QuicUnavailableException("Phase 2D StreamInit on " + targetHost + ":" + port
-                        + " timed out after " + initTimeout.toMillis() + " ms", timeout);
+                throw new QuicUnavailableException(TransportFailureKind.QUIC_TIMEOUT,
+                        "Phase 2D StreamInit on " + targetHost + ":" + port
+                                + " timed out after " + initTimeout.toMillis() + " ms", timeout);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 closeQuietly(connection);
@@ -175,8 +176,9 @@ public final class QuicClientTransport {
                 if (cause instanceof Error error) {
                     throw error;
                 }
-                throw new QuicUnavailableException("Phase 2D multi-stream initialization failed on "
-                        + targetHost + ":" + port + ": " + cause, cause);
+                throw new QuicUnavailableException(TransportFailureKind.PROTOCOL_INCOMPATIBLE,
+                        "Phase 2D multi-stream initialization failed on "
+                                + targetHost + ":" + port + ": " + cause, cause);
             }
         } catch (QuicTransportException e) {
             closeQuietly(connection);
@@ -264,9 +266,32 @@ public final class QuicClientTransport {
                     "QUIC server certificate rejected for " + endpoint + ": " + message, failure);
         }
 
-        return new QuicUnavailableException(
+        return new QuicUnavailableException(classifyUnavailableKind(failure),
                 "QUIC handshake to " + endpoint + " is unavailable: "
                         + (message != null ? message : failure.getClass().getSimpleName()), failure);
+    }
+
+    /** Maps ordinary (non-security) IO failures to a finer diagnostic kind without changing fallback. */
+    private static TransportFailureKind classifyUnavailableKind(IOException failure) {
+        String text = (failure.getMessage() == null ? "" : failure.getMessage()).toLowerCase(Locale.ROOT);
+        if (text.contains("alpn") || text.contains("application protocol")) {
+            return TransportFailureKind.ALPN_MISMATCH;
+        }
+        if (failure instanceof java.net.SocketTimeoutException || text.contains("timed out")
+                || text.contains("timeout")) {
+            return TransportFailureKind.QUIC_TIMEOUT;
+        }
+        if (failure instanceof java.net.ConnectException || text.contains("connection refused")
+                || text.contains("no listener")) {
+            return TransportFailureKind.NO_QUIC_LISTENER;
+        }
+        if (text.contains("connection closed") || text.contains("peer closed")) {
+            return TransportFailureKind.REMOTE_CLOSED;
+        }
+        if (text.contains("handshake")) {
+            return TransportFailureKind.TLS_HANDSHAKE_FAILED;
+        }
+        return TransportFailureKind.NETWORK_UNAVAILABLE;
     }
 
     /**

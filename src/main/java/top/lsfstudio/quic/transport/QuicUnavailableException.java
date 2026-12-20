@@ -10,10 +10,18 @@ public final class QuicUnavailableException extends QuicTransportException {
     private static final long serialVersionUID = 1L;
 
     public QuicUnavailableException(String message, Throwable cause) {
-        super(Category.UNAVAILABLE, message, cause);
+        super(Category.UNAVAILABLE, TransportFailureKind.NETWORK_UNAVAILABLE, message, cause);
     }
 
     public QuicUnavailableException(String message) {
-        super(Category.UNAVAILABLE, message);
+        super(Category.UNAVAILABLE, TransportFailureKind.NETWORK_UNAVAILABLE, message);
+    }
+
+    public QuicUnavailableException(TransportFailureKind kind, String message, Throwable cause) {
+        super(Category.UNAVAILABLE, kind, message, cause);
+    }
+
+    public QuicUnavailableException(TransportFailureKind kind, String message) {
+        super(Category.UNAVAILABLE, kind, message);
     }
 }

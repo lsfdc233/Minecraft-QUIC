@@ -23,15 +23,28 @@ public class QuicTransportException extends IOException {
     }
 
     private final Category category;
+    private final TransportFailureKind failureKind;
 
     protected QuicTransportException(Category category, String message, Throwable cause) {
-        super(message, cause);
-        this.category = Objects.requireNonNull(category, "category");
+        this(category, defaultKind(category), message, cause);
     }
 
     protected QuicTransportException(Category category, String message) {
-        super(message);
+        this(category, defaultKind(category), message, null);
+    }
+
+    protected QuicTransportException(Category category, TransportFailureKind failureKind, String message, Throwable cause) {
+        super(message, cause);
         this.category = Objects.requireNonNull(category, "category");
+        this.failureKind = Objects.requireNonNull(failureKind, "failureKind");
+    }
+
+    protected QuicTransportException(Category category, TransportFailureKind failureKind, String message) {
+        this(category, failureKind, message, null);
+    }
+
+    private static TransportFailureKind defaultKind(Category category) {
+        return category == Category.SECURITY ? TransportFailureKind.CERTIFICATE_INVALID : TransportFailureKind.UNKNOWN;
     }
 
     public Category category() {
@@ -45,5 +58,10 @@ public class QuicTransportException extends IOException {
 
     public boolean isSecurityFailure() {
         return category == Category.SECURITY;
+    }
+
+    /** Finer-grained machine-readable classification for diagnostics and compatibility policy. */
+    public TransportFailureKind failureKind() {
+        return failureKind;
     }
 }

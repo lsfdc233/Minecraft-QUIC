@@ -13,12 +13,19 @@ public final class QuicSecurityException extends QuicTransportException {
     private final SecurityFailureReason reason;
 
     public QuicSecurityException(SecurityFailureReason reason, String message, Throwable cause) {
-        super(Category.SECURITY, message, cause);
+        super(Category.SECURITY, kindFor(reason), message, cause);
         this.reason = Objects.requireNonNull(reason, "reason");
     }
 
     public QuicSecurityException(SecurityFailureReason reason, String message) {
         this(reason, message, null);
+    }
+
+    private static TransportFailureKind kindFor(SecurityFailureReason reason) {
+        return switch (reason) {
+            case PIN_MISMATCH, PIN_SCOPE_MISMATCH -> TransportFailureKind.PIN_MISMATCH;
+            default -> TransportFailureKind.CERTIFICATE_INVALID;
+        };
     }
 
     /** Machine-readable reason, e.g. PIN_MISMATCH or HOSTNAME_MISMATCH. */
