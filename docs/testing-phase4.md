@@ -21,4 +21,4 @@
 
 - 新增 `FrameDecoderHostileInputTest`：5000 个随机/带 magic+version 前缀的 hostile byte buffer，只用 `FrameFormatException` 拒绝、不泄漏 unchecked 异常；验证合法编码的每一个截断长度均被拒绝；合法帧仍可解码。通过。
 - 范围：FrameDecoder 单测级 fuzz，无真实 UDP/服务端进程；后续可补更多真实 socket / 超大声明长度 / 并发连接故障注入。
-- 测试计数：175→176。
+- 测试计数：175→177（该测试类 2 个 @Test：随机/ hostile 5000 输入、合法帧全截断）。

@@ -51,7 +51,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
 
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
-- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**176 个 JUnit 测试全部通过**（33 个测试类；在 Phase 3 clean 的 162 基础上 Phase 3.7 新增 13 + Phase4 hostile-frame fuzz 1：dependency hot链/relay 6、Rot coalescing/registry/容量 6、relay 硬限拒绝→fail 1；纯状态机/编解码单测 + 本地 loopback/transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
+- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**177 个 JUnit 测试全部通过**（34 个测试类；在 Phase 3 clean 的 162 基础上 Phase 3.7 新增 13 + Phase4 hostile-frame fuzz 2：dependency hot链/relay 6、Rot coalescing/registry/容量 6、relay 硬限拒绝→fail 1；纯状态机/编解码单测 + 本地 loopback/transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
 - Phase 3.7 最终 clean build：**JAR 9,742,738 bytes，SHA-256 `F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6`**（`gradlew clean build --no-build-cache`，175 tests）。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
