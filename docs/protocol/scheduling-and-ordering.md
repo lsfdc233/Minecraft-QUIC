@@ -76,12 +76,26 @@
 - 未把 `LsfStreamContext` 的现有序号检查迁移/委托给 tracker；两者目前并存（2D context 仍在线上工作，纯核心未影响它）。
 - 未设置任何真实 Packet 的 dependency；未验证高负载、S2→S1 或 S4→S3 的发送端标注策略与实机顺序。
 
-## 5. 安全 Packet Coalescing（3.5）
+## 5. 安全 Packet Coalescing（3.5，已交付纯核心）
 
-- `LsfPacketSemanticRegistry`：显式登记可覆盖快照的 Packet 类与语义（例如玩家移动、部分定位/旋转状态），白名单由类+方向+协议状态明确确认；**不能仅按类名字符串含 Move/Position 判断**。默认不合并。
-- `LsfCoalescingPolicy` / `LsfPacketCoalescer`：仅合并**尚未发送**、同一 stream、语义允许被替换的同位连续快照；不可合并操作（攻击、交互、使用物品、传送确认、必须逐次执行/有明确先后关系的状态变更）绝不合并/丢弃。
-- 合并必须在有界队列/调度之前定义清楚；无可靠发送确认前不得丢弃旧快照。合并不改变 Packet 语义，仅替换未被发送的过期快照。
-- 尚未实现；验收需包含不可合并操作不丢失测试。
+### 5.1 语义白名单（deny-by-default）
+
+- `LsfPacketSemantics` 枚举显式定义可覆盖快照类别：PLAYER_POSITION_SNAPSHOT、PLAYER_POSITION_ROTATION_SNAPSHOT、PLAYER_ROTATION_SNAPSHOT、ENTITY_POSITION_SNAPSHOT、ENTITY_POSITION_ROTATION_SNAPSHOT、ENTITY_ROTATION_SNAPSHOT。攻击、交互、使用物品、传送确认、一次性操作和有先后关系的状态变更不属于这些类别，**永不登记**。
+- `LsfPacketSemanticRegistry`：精确键 = `packetClass` 的 Class 身份 + Direction + ProtocolState，值为明确语义。子类、同名类、类似类名都不匹配；**不使用 contains('Move')/contains('Position') 或 class 名称字符串启发式**。未登记 = 不可合并。
+- **当前 registry 默认为空，没有任何生产 Packet 注册**：本轮只交付白名单/策略/缓冲语义与测试，不把任何真实 MC Packet 标为可合并。接入时必须逐个类验证 payload 语义与 vanilla 行为后再注册。
+
+### 5.2 `LsfCoalescingPolicy`（已实现）
+
+- 仅当 queued 与 incoming 的 StreamType、精确 packetClass、Direction、ProtocolState、slotKey 全部相同，且 registry 查到的语义都存在并相等时返回 true；否则 false。slotKey 由语义层明确给出（如 player、entity:42），不从类名猜。
+- 即使两个不同类登记为同一语义枚举，也因精确 Class 必须相同而不可互相替换。
+
+### 5.3 `LsfPacketCoalescer<T>`（已实现，尚未接线上）
+
+- 只拥有**尚未分配 Frame sequence 的 staging 队列**（按 StreamType 分区）；`offer(descriptor, payload, now)` 只会尝试替换该 Stream 队列的**队尾**，条件由 policy 判定。
+- 只替换队尾保证不会跨过中间包/攻击/交互/其他 slot 移动新状态，也不会改变已排队顺序；不匹配或未登记的操作一律 APPENDED，**不丢弃**。替换成功后队尾保留同一位置，payload/时间戳更新，旧快照被替代。
+- `poll(type)` 之后该包离开 staging，永不再参与合并（sent 不可召回）；`reset()` 清空。提供 pending/peekTail 诊断。
+- **关键接线约束**：合并必须在 Frame sequence 分配之前完成；一旦已经分配到 Frame/进入 QUIC 队列，删除旧帧会制造同流 sequence gap。当前 `MultiStreamRelay`/`LsfFrameOutboundHandler` 尚未接入该 staging 模型，发送路径行为未改变。
+- **实测范围**：纯 Java 单测覆盖：未登记但类名含 Move/Position 的包绝不合并、攻击/交互类不可合并、中间非合并操作打断队尾合并且不丢失、不同 slot/stream 不合并、poll 后不可替换、精确 Class/方向/state/语义匹配、reset。没有真实游戏 Packet 注册，也没有实机验证。
 
 ## 6. 验收与边界（§5.7）
 
@@ -89,9 +103,10 @@
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
 - 当前阶段实现只到 WDRR + 队列/背压/flow 纯核心；尚未接到 MultiStreamRelay/QUIC IO，**不能宣称性能/公平性或背压在实机已达成**。
 
-## 7. 已交付纯核心（3.2 + 3.3 + 3.4，2026-12-20 晚）
+## 7. 已交付纯核心（3.2 + 3.3 + 3.4 + 3.5，2026-12-20 晚）
 
 - **3.2 调度**：`top.lsfstudio.quic.scheduler.LsfSchedulingPolicy`、`LsfDeficitState`、`LsfScheduler`、`LsfStreamScheduler` 纯 Java 核心；7 个单测覆盖默认权重、每权重字节预算、多帧轮转、单活跃大帧进度、低优先级不饥饿、空队列复位、reset。
 - **3.3 队列/背压/flow 核心**：`top.lsfstudio.quic.backpressure.LsfQueuedFrame`、`LsfQueueManager`（4 MiB/流、16 MiB/总草案默认；encode-on-offer；按字节计数/限额）、`LsfBackpressureController`（高水位 75%）、`LsfFlowController`（连接+单流 writable/blocked）；9 个单测覆盖 FIFO/字节释放、每流/总超限拒绝不改状态、超大帧拒绝、水位 DELAY、硬限 REJECT、不可写 DELAY、flow 状态、clear/age。
 - 尚未接入 `MultiStreamRelay` 的 reader/writer、Kwik 写阻塞与连接 MAX_DATA 事件；下一接线任务需把本地 reader 改为非阻塞投递到五条队列，避免 S4 写阻塞挡住 S0/S1；并接入 `LsfScheduler` 选流、按 `LsfFlowController` 暂停阻塞流、对 REJECT/入队失败关闭会话（不得静默丢包）。
 - **3.4 补充**：`top.lsfstudio.quic.ordering.LsfFrameRef`、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>` 纯核心与 17 个单测；不在线上路径，未改 Frame wire/sender dependency。
+- **3.5 补充**：`top.lsfstudio.quic.coalescing.LsfPacketSemantics`、`LsfPacketDescriptor`、`LsfPacketSemanticRegistry`、`LsfCoalescingPolicy`、`LsfPendingPacket<T>`、`LsfPacketCoalescer<T>` 纯核心与 10 个单测；registry 无生产注册，未接线上 staging/sequence。

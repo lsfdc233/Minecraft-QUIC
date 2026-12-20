@@ -11,7 +11,7 @@ Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务
 >
 > **Phase 2D Multi-Stream（`feature/phase-2d-multi-stream` 分支，默认关闭）**：在 `packet_aware=true` 基础上，**客户端和服务端都再设 `multi_stream=true`** 才使用 ALPN `lsf-quic/3` 与五条逻辑 Stream（S0 Control、S1 Realtime、S2 Interaction、S3 Entity、S4 Bulk）。客户端在 Login 前完成五条流的显式 StreamInit(nonce+type) 握手；PacketEncoder mixin 按真实协议状态/方向/Packet 类分类，bundle 整组与所有 CustomPayload 走 S0；每条流独立序号。已用普通 NeoForge 21.1.264 客户端 × 隔离 Youer b85b26e0 实服验证：**offline-mode** 下 Login/Configuration/Play、W 移动、`/help`、`/summon armor_stand` + `/data get`、`/tp`、左键点击与断开；**online-mode 正版账号（PCL，LiSFeDCo_）** 下五流登录进服、两端 cipher/compression skip，并观察到 CONFIGURATION 双向 CustomPayload 分类日志。两端逐流帧计数镜像：**五条流均承载真实帧；CONTROL/REALTIME/BULK 双向有帧，INTERACTION 仅 client→server，ENTITY 仅 server→client**。2C `/2` 与 Phase1 `/1` 实机回归通过。**尚无 WDRR、依赖屏障、状态合并；跨流无全局顺序风险仍在**，也不宣称比 TCP 快。独立 code review 后修复了断连/拒绝/资源预算问题（`8ea2d49`、`19a0fa3`），复审结论为代码可合并；详见 `docs/testing-phase2d.md` 与 `docs/protocol/stream-routing.md`。
 >
-> **Phase 3（`feature/phase-3-scheduler` 分支，开发中）**：Phase 2D 已合并 `main`（`c6e0eae`）；设计见 `docs/protocol/scheduling-and-ordering.md`。已交付纯核心：WDRR（`LsfSchedulingPolicy`/`LsfDeficitState`/`LsfScheduler`/`LsfStreamScheduler`；权重 100/80/60/30/10；7 个单测）与字节队列/背压/flow（`LsfQueueManager` 默认草案 4 MiB/流、16 MiB/总；`LsfBackpressureController` 75% 高水位；`LsfFlowController`；9 个单测）。已交付 Sequence/Dependency 纯核心（`LsfFrameRef` 依赖编码、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>`；17 个单测：序号校验/回绕、跨流依赖等待与级联、循环/非法目标/超时/上限、队列阻塞与 reset）。**尚未接入 MultiStreamRelay/QUIC IO**；发送端仍不写入非零 dependency，安全 Coalescing 仍待实现，不能宣称调度、背压、依赖或性能已在实机生效。
+> **Phase 3（`feature/phase-3-scheduler` 分支，开发中）**：Phase 2D 已合并 `main`（`c6e0eae`）；设计见 `docs/protocol/scheduling-and-ordering.md`。已交付纯核心：WDRR（`LsfSchedulingPolicy`/`LsfDeficitState`/`LsfScheduler`/`LsfStreamScheduler`；权重 100/80/60/30/10；7 个单测）与字节队列/背压/flow（`LsfQueueManager` 默认草案 4 MiB/流、16 MiB/总；`LsfBackpressureController` 75% 高水位；`LsfFlowController`；9 个单测）。已交付 Sequence/Dependency 纯核心（`LsfFrameRef` 依赖编码、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>`；17 个单测：序号校验/回绕、跨流依赖等待与级联、循环/非法目标/超时/上限、队列阻塞与 reset）。已交付安全 Coalescing 纯核心（`LsfPacketSemantics` 显式语义、deny-by-default 的 `LsfPacketSemanticRegistry`、`LsfCoalescingPolicy`、只替换未发送队尾的 `LsfPacketCoalescer<T>`；10 个单测）。**registry 目前无任何生产 Packet 注册，也尚未接入 MultiStreamRelay/QUIC IO**；发送端仍不写入非零 dependency，不能宣称调度、背压、依赖、合并或性能已在实机生效。
 
 ## 这一版做了什么
 
@@ -51,7 +51,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
 
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
-- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**123 个 JUnit 测试全部通过**（24 个测试类；Phase 2D 的 90 个 + Phase 3 WDRR 7 个 + 队列/背压/flow 9 个 + Sequence/Dependency/Ordering 17 个；纯状态机/编解码单测 + 真实本地 UDP 回环 transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
+- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**133 个 JUnit 测试全部通过**（27 个测试类；Phase 2D 的 90 个 + Phase 3 WDRR 7 个 + 队列/背压/flow 9 个 + Sequence/Dependency/Ordering 17 个 + Coalescing 10 个；纯状态机/编解码单测 + 真实本地 UDP 回环 transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
 ### 安装与配置 pin
