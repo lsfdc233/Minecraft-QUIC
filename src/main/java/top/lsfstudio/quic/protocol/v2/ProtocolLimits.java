@@ -23,6 +23,22 @@ public record ProtocolLimits(
             250L
     );
 
+    /**
+     * Limits used by the Phase 2C Packet-aware pipeline. A Minecraft wire packet is
+     * length-prefixed by a 21-bit VarInt, so its maximum encoded length is
+     * (1 &lt;&lt; 21) - 1. Packet-aware connections intentionally skip vanilla compression,
+     * so the frame layer must accept that complete vanilla range (still bounded!).
+     */
+    public static final int MAX_VARINT21_PACKET = (1 << 21) - 1;
+    public static final ProtocolLimits PACKET_TRANSPORT = new ProtocolLimits(
+            MAX_VARINT21_PACKET + FrameCodec.MAX_HEADER_BYTES,
+            MAX_VARINT21_PACKET,
+            DEFAULT.maxPendingFrames(),
+            DEFAULT.maxConnectionQueuedBytes(),
+            DEFAULT.maxStreamQueuedBytes(),
+            DEFAULT.maxDependencyWaitMs()
+    );
+
     public ProtocolLimits {
         if (maxFrameSize <= FrameCodec.MAX_HEADER_BYTES) {
             throw new IllegalArgumentException("maxFrameSize must be larger than the maximum frame header");

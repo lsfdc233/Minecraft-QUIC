@@ -32,7 +32,10 @@ public final class LsfPacketPipeline {
             return;
         }
         SocketAddress remote = channel.remoteAddress();
-        if (!(remote instanceof InetSocketAddress address)) {
+        if (!(remote instanceof InetSocketAddress address) || address.getAddress() == null
+                || !address.getAddress().isLoopbackAddress()) {
+            // Hand-offs are keyed only by an ephemeral port; never let a non-loopback
+            // connection claim one accidentally.
             return;
         }
         LsfConnectionContext context = connection.getDirection() == PacketFlow.CLIENTBOUND
@@ -54,6 +57,9 @@ public final class LsfPacketPipeline {
         if (!context.mode().isPacketAware()) {
             context.close();
             throw new IllegalStateException("Non-packet-aware context in hand-off registry: " + context.mode());
+        }
+        if (!context.isActive()) {
+            throw new IllegalStateException("Packet-aware context is not active: state=" + context.state());
         }
         if (channel.attr(CONTEXT_KEY).get() != null) {
             context.close();

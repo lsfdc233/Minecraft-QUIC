@@ -287,7 +287,7 @@ public final class QuicServerService {
                     TransportMode.QUIC_PACKET_V2,
                     backendAddress.getHostAddress(),
                     backendPort,
-                    ProtocolLimits.DEFAULT,
+                    ProtocolLimits.PACKET_TRANSPORT,
                     () -> abortStream(stream));
             context.markActive();
             backend = new Socket();

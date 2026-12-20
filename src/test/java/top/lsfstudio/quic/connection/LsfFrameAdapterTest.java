@@ -183,6 +183,14 @@ class LsfFrameAdapterTest {
     }
 
     @Test
+    void packetTransportLimitsCoverTheCompleteVarint21WireRange() {
+        assertEquals((1 << 21) - 1, ProtocolLimits.MAX_VARINT21_PACKET);
+        assertEquals(ProtocolLimits.MAX_VARINT21_PACKET, ProtocolLimits.PACKET_TRANSPORT.maxPacketSize());
+        assertEquals(ProtocolLimits.MAX_VARINT21_PACKET + FrameCodec.MAX_HEADER_BYTES, ProtocolLimits.PACKET_TRANSPORT.maxFrameSize());
+        assertTrue(ProtocolLimits.PACKET_TRANSPORT.maxFrameSize() > ProtocolLimits.DEFAULT.maxFrameSize());
+        assertEquals(ProtocolLimits.DEFAULT.maxPendingFrames(), ProtocolLimits.PACKET_TRANSPORT.maxPendingFrames());
+    }
+    @Test
     void prependerParserRejectsMalformedLengthAndPacketId() {
         assertThrows(IOException.class, () -> LsfFrameOutboundHandler.parsePacket(new byte[]{(byte) 0x80}));
         assertThrows(IOException.class, () -> LsfFrameOutboundHandler.parsePacket(new byte[]{0x05, 0x00, 0x01}));

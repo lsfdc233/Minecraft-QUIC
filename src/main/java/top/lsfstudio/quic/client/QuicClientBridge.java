@@ -151,7 +151,7 @@ public final class QuicClientBridge {
                     logicalPin,
                     Duration.ofMillis(QuicConfig.CLIENT_CONNECT_TIMEOUT_MS.get()),
                     Duration.ofMillis(QuicConfig.CLIENT_IDLE_TIMEOUT_MS.get()),
-                    ProtocolLimits.DEFAULT
+                    ProtocolLimits.PACKET_TRANSPORT
             );
         } catch (QuicSecurityException e) {
             LOGGER.error("LSF QUIC packet-aware security failure for {}:{}; refusing any fallback: {}",
@@ -167,11 +167,13 @@ public final class QuicClientBridge {
         }
 
         ServerSocket listener = null;
+        int registeredPort = -1;
         try {
             listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
             listener.setSoTimeout(LOOPBACK_ACCEPT_TIMEOUT_MS);
             long id = TUNNEL_SEQUENCE.incrementAndGet();
             int loopbackPort = listener.getLocalPort();
+            registeredPort = loopbackPort;
             LsfConnectionContextRegistry.registerClientLoopback(loopbackPort, negotiated.context());
             InetSocketAddress loopback = new InetSocketAddress(listener.getInetAddress(), loopbackPort);
             ServerSocket ownedListener = listener;
@@ -183,6 +185,10 @@ public final class QuicClientBridge {
                     target.host(), target.port(), loopback);
             return loopback;
         } catch (Throwable t) {
+            if (registeredPort >= 0) {
+                // Thread.start (or anything after registration) failed before servePacketAware ran.
+                LsfConnectionContextRegistry.takeClientLoopback(registeredPort);
+            }
             if (listener != null) {
                 try {
                     listener.close();
