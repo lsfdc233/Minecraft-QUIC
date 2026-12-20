@@ -1,0 +1,30 @@
+# Phase 2C Youer online-mode attempt — 2026-12-20 21:16-21:18 (Asia/Hong_Kong)
+# Isolated Youer 1.21.1-b85b26e0 server, server.properties: online-mode=true, prevent-proxy-connections=false, server-port=25570.
+# Client: normal NeoForge 21.1.264 dev client launched with default offline dev profile 'Dev' (no legitimate Microsoft session).
+# Result: BLOCKED by missing authenticated client account. The client failed at its own joinServer call before sending ServerboundKeyPacket.
+# The server-side cipher-skip path (Connection.setupEncryption) was therefore NOT exercised by this attempt.
+#
+# Client screenshot: docs/evidence/packet-aware-youer-online-blocked.png
+# Text: 'Failed to connect to the server' / 'Failed to log in: Invalid session (Try restarting your game and the launcher)'
+# Raw logs: .research/logs/client-2c-youer-online-1.log and .research/logs/youer-online-latest.log (ignored).
+
+== Normal NeoForge client (excerpt) ==
+[21:18:00] [Render thread/INFO] [minecraft/ConnectScreen]: Connecting to 127.0.0.1, 25570
+[21:18:02] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[21:18:02] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:39313 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:18:03] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+
+== Youer server (excerpt) ==
+[21:16:32] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true); TCP listener untouched, clients without the mod keep using TCP
+[21:18:02] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:39315 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:18:03] [Server thread/INFO]: Dev (/127.0.0.1:39315) lost connection: 连接中断
+
+== Why (source evidence) ==
+- Normal client ClientHandshakePacketListenerImpl.handleHello (client/multiplayer/ClientHandshakePacketListenerImpl.java:130-142): when shouldAuthenticate() is true it first calls authenticateServer(s) in the IO pool, and only calls setEncryption(serverboundkeypacket, ...) if authentication returns null.
+- authenticateServer -> getMinecraftSessionService().joinServer(profileId, accessToken, hash) (line 157); the offline 'Dev' profile's empty/invalid token throws InvalidCredentialsException, mapped to disconnect.loginFailedInfo.invalidSession (lines 161-162).
+- Therefore the client displayed 'Invalid session' and disconnected WITHOUT sending ServerboundKeyPacket, and neither side logged 'skipped Minecraft stream cipher setup' (the diagnostic added to the mixin).
+
+== Consequence ==
+- Cannot claim Phase 2C online-mode acceptance from this environment. A legitimate Microsoft/Minecraft account (with valid session) is required to continue the online-mode smoke.
+- Blockers for missing account: client joinServer/authenticateServer is client-side within vanilla ClientHandshakePacketListenerImpl; the mod does not bypass it and must not.
+- Static review found Youer setupEncryption(SecretKey) injection target exists and setupCompression injection was empirically confirmed to apply on Youer (Run B); setupEncryption path still needs the authenticated test.

@@ -1,0 +1,55 @@
+# Phase 2C Packet-aware smoke against real Youer b85b26e0 — 2026-12-20 (Asia/Hong_Kong)
+# Environment: normal NeoForge 21.1.264 dev client <-> isolated Youer 1.21.1-b85b26e0 dev server (NeoForge 21.1.264).
+# server.properties: online-mode=false, prevent-proxy-connections=false, server-ip=127.0.0.1, server-port=25570.
+# Isolated test dir: .research/youer-test (ignored); only lsf_quic mod installed, 0 plugins. Live Youer on 25565/PID 3688 was not touched.
+# Ignored client config: client.packet_aware=true; pin 127.0.0.1:25570=023a19080955f507e1b993b2e8bbaf8e3283c224b2126d32d4daf929fc1116c1.
+#
+# Run A (21:05-21:09, first smoke): login on Youer offline-mode, W movement, /help command, normal disconnect.
+#   Screenshots (Run A): docs/evidence/packet-aware-youer-f3-moved.png (F3: XYZ -4.5 / -60 / 4.54; "Youer server 10 tx 8 rx")
+#                        docs/evidence/packet-aware-youer-help.png (server /help page arrived)
+# Run B (21:12-21:15, hardened build): added diagnostic logs + loopback handoff guard + 2 MiB wire-range limits;
+#   logged in again; both client and Youer logged that vanilla compression setup was skipped. Excerpts below.
+# Raw logs: .research/logs/client-2c-youer-{1,2}.log and .research/logs/youer-offline-{latest,hardened-latest}.log (ignored).
+
+== RUN A — Youer (offline-mode) ==
+[21:05:40] [Server thread/INFO]: 此服务器正在运行 Youer 版本 1.21.1-b85b26e0 (2026-11-14T00:51:14+08:00) (实现 API 版本 1.21.1-R0.1-SNAPSHOT，NeoForge 版本 21.1.264)
+[21:05:47] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true); TCP listener untouched, clients without the mod keep using TCP
+[21:08:20] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:24652 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:08:23] [Server thread/INFO]: Dev加入了游戏
+[21:08:23] [Server thread/INFO]: Dev[/127.0.0.1:24652] logged in with entity id 1 at (-4.5, -60.0, -1.5)
+[21:08:45] [Server thread/INFO]: Dev issued server command: /list
+[21:08:52] [Server thread/INFO]: Dev issued server command: /help
+[21:09:17] [Server thread/INFO]: Dev lost connection: 连接中断
+[21:09:17] [Server thread/INFO]: Dev退出了游戏
+
+== RUN A — normal NeoForge client ==
+[21:08:19] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[21:08:19] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:24650 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:08:23] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[21:09:17] [Render thread/INFO] [minecraft/Minecraft]: Stopping!
+[21:09:17] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+
+== RUN B — hardened client (compression skip diagnostics) ==
+[21:14:52] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[21:14:52] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:53200 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:14:52] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[21:14:56] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[21:15:25] [Render thread/INFO] [minecraft/Minecraft]: Stopping!
+[21:15:25] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+
+== RUN B — hardened Youer server ==
+[21:13:24] [Server thread/INFO]: 此服务器正在运行 Youer 版本 1.21.1-b85b26e0 (2026-11-14T00:51:14+08:00) (实现 API 版本 1.21.1-R0.1-SNAPSHOT，NeoForge 版本 21.1.264)
+[21:13:32] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true); TCP listener untouched, clients without the mod keep using TCP
+[21:14:52] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:53206 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:14:52] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[21:14:55] [Server thread/INFO]: Dev加入了游戏
+[21:14:55] [Server thread/INFO]: Dev[/127.0.0.1:53206] logged in with entity id 1 at (-4.5, -60.0, 4.540298516894267)
+[21:15:25] [Server thread/INFO]: Dev lost connection: 连接中断
+[21:15:25] [Server thread/INFO]: Dev退出了游戏
+
+== Notes ==
+- Run A movement: held W ~1.2 s; F3 then showed XYZ -4.500 / -60.00000 / 4.540; F3 line also showed 'Youer server 10 tx 8 rx'.
+- /list and /minecraft:list on this Youer test server returned the vanilla-style 'Unknown or incomplete command' response for Dev, although the server log says the commands were issued; /help returned the help page normally. Not treated as a transport failure.
+- Compression skip diagnostic is emitted only by the hardened build (Run B); it confirms the common ConnectionIntegrationMixin matched Youer's setupCompression method.
+- '(relay error)' on client close is the pump observing QUIC closure when channelInactive closes the context; server logs clean disconnect and no exception.
+- online-mode=true attempt is documented separately: docs/evidence/packet-aware-online-blocked.log.

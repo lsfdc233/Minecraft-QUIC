@@ -87,6 +87,8 @@ maxDependencyWaitMs     = 250
 
 这是方案 §5.4 的开发测试起点，不是生产建议值。当前 codec 强制 maxFrameSize/maxPacketSize；后三项由后续队列/依赖跟踪器使用。限制值在构造 `ProtocolLimits` 时验证（例如 `maxStreamQueuedBytes <= maxConnectionQueuedBytes`）。
 
+**Phase 2C 运行值**：Packet-aware 连接改用 `ProtocolLimits.PACKET_TRANSPORT`：`maxPacketSize = (1<<21)-1 = 2,097,151`、`maxFrameSize = maxPacketSize + FrameCodec.MAX_HEADER_BYTES = 2,097,176`，覆盖完整 Minecraft Varint21 wire packet 区间（因 2C 首轮不安装 vanilla compression，不能用 1 MiB 的开发起点）。`ProtocolLimits.DEFAULT` 保持为 1 MiB 的协议测试/默认值不变。
+
 ## 5. Java API（当前实现）
 
 ```java

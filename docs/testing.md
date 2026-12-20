@@ -84,9 +84,9 @@ PONG_MATCH=true
 
 ## 4. 产物与证据清单
 
-- 模组 JAR（最新，含 Phase 2C）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,618,777 bytes，SHA-256 `3CFF23E1F5430F83AD4A6835E8BDC4A8388D87C8CFBD9537B190469086B29BF3`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
-- 测试 XML：`build/test-results/test/TEST-*.xml`（当前 48 tests / 0 failures，见 §7）。
-- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`。
+- 模组 JAR（最新，含 Phase 2C 硬化与 Youer 验证）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
+- 测试 XML：`build/test-results/test/TEST-*.xml`（当前 49 tests / 0 failures，见 §7.2 与 §8.4）。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`。
 
 ## 5. 下一阶段增量（2026-12-20）
 
@@ -120,12 +120,12 @@ PONG_MATCH=true
 
 ### 7.2 自动化测试
 
-`gradlew build --no-daemon --console=plain`：`BUILD SUCCESSFUL`，**48 个测试，0 失败，0 错误**：
+`gradlew build --no-daemon --console=plain`：`BUILD SUCCESSFUL`，**49 个测试，0 失败，0 错误**（含 §8.4 的硬化测试）：
 
 - Phase 1 基线 13（CertificatePinAndTlsTest 6 + QuicTransportIntegrationTest 7）；
 - Frame v2 codec 20（FrameCodecTest 11 + FrameDecoderTest 9）；
 - Phase 2C foundation 10（LsfConnectionContextTest 7 + QuicConnectionNegotiatorTest 3）；
-- Frame adapters 5（LsfFrameAdapterTest，EmbeddedChannel：outbound/inbound 字节往返、分片、packetId/sequence/type 拒绝、prepender 解析异常）。
+- Frame adapters 6（LsfFrameAdapterTest，EmbeddedChannel：outbound/inbound 字节往返、分片、packetId/sequence/type 拒绝、prepender 解析异常、packet-transport 限制覆盖完整 Varint21 wire range）。
 
 发现并修复：inbound adapter 原本先提交 sequence 再校验 packetId，导致被拒绝帧推进期望序列；已改为所有字段通过后才提交，并由测试锁定。
 
@@ -149,10 +149,47 @@ PONG_MATCH=true
 
 ### 7.4 已知限制 / 尚未验证
 
-- **没有在 Youer b85b26e0 实服上运行**；本次只验证普通 NeoForge 服务端。Youer 的 `setupEncryption(SecretKey)` optional 注入、Paper 插件 handler 与 `legacy_query` 等需要单独实测。
-- **online-mode=true 未测试**：没有正版账号可用；`hasJoinedServer`/`ServerboundKeyPacket`、`encrypted=true` 对 ProfileKeyPair/安全聊天的实际效果未验证。`setupEncryption` 跳过只在 offline-mode 下未触发；`setEncryptionKey` 跳过同样只在正常客户端的 online-mode 才会走到（本次未走到）。
+- §7.3 只验证普通 NeoForge 服务端；**Youer b85b26e0 实服 offline-mode 已另行验证通过（见 §8）**，但 Youer online-mode 未通过。
+- **online-mode=true 未通过验收**：尝试见 §8.3。没有正版账号可用，客户端在 `joinServer` 就被拒绝，未走到 `ServerboundKeyPacket`/`setupEncryption`；`setEncryptionKey` 与 `setupEncryption` 的跳过都未被实机执行。
 - 尚未系统验证：正版在线登录、secure chat / ProfileKeyPair、ServerTransfer、自定义 payload 通道的专项、玩家交互（攻击/放置/使用物品）、区块传输/传送、多个玩家、pin 错误实机回退、UDP 不可用实机回退、中途异常断开、性能。
-- `client.packet_aware`/`server.packet_aware` 默认 false；未默认开启。`ProtocolLimits.DEFAULT.maxFrameSize/maxPacketSize=1MiB`，无压缩大区块/大 payload 是否超限未验证。
-- 未测试 Youer server JAR 或独立生产 JAR 实机（本次为 Gradle dev run）。
+- `client.packet_aware`/`server.packet_aware` 默认 false；未默认开启。Phase 2C 现在使用 `ProtocolLimits.PACKET_TRANSPORT`：`maxPacketSize=(1<<21)-1=2,097,151`、`maxFrameSize=2,097,176`，覆盖完整 Varint21 wire packet；无压缩上限从 1MiB 提升到 2MiB 后仍未专门做大区块/传送测试。
+- 未测试带实际全部 mod/plugin 的生产部署或独立 NeoForge 服务端 JAR；本次是 Gradle dev 客户端 + 隔离 Youer b85b26e0 server jar。
+- 已知架构限制（review 记录）：经回环桥接后服务端看到的玩家远端地址均为 127.0.0.1，`prevent-proxy-connections` 必须保持 false；否则正版 `hasJoinedServer` 可能失败且 IP 封禁/日志语义不准确。
 - 多 Stream、优先级、WDRR、依赖、诊断 UI 均未实现（属于后续 Phase）。
 - 在收尾时通过停止 Java 进程结束 dev 服务端（不是 ServerStoppingEvent 路径），与 Phase 1 相同；客户端断开清理已验证。
+## 8. Youer b85b26e0 实服验证（2026-12-20）
+
+### 8.1 环境
+
+- 隔离测试目录：`.research/youer-test`（ignored）；启动真实 `youer-1.21.1-b85b26e0-server.jar`（Youer 1.21.1-b85b26e0 / NeoForge 21.1.264 / MC 1.21.1），JDK 21；`127.0.0.1:25570`。
+- 只加载 `lsf_quic-0.1.0-alpha.1.jar`，0 个插件；初始 `online-mode=false`、`prevent-proxy-connections=false`；证书/pin 复用测试自签证书（`023a1908…1116c1`）。
+- **线上 Youer 服务端 PID 3688（TCP 25565）未触碰**；测试结束后 25570 已关闭，测试配置恢复 `online-mode=false`。
+- 客户端：普通 NeoForge 21.1.264 dev 客户端（`runClientJoinTest`，quickPlay 127.0.0.1:25570），`client.packet_aware=true`。
+
+### 8.2 Offline-mode 结果（通过）
+
+- 日志版本行：`此服务器正在运行 Youer 版本 1.21.1-b85b26e0 ... NeoForge 版本 21.1.264`；`LSF QUIC listening ...:25570 (alpn=lsf-quic/1, packet_aware=true)`。
+- 客户端 `ALPN lsf-quic/2 (stream 0)` → 两端 `packet-aware pipeline attached context=1`；Youer 的 handler 列表为 `[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler]`，`lsf_frame_in` 紧邻 splitter、`lsf_frame_out` 紧邻 prepender。
+- Dev 登录成功（`Dev /127.0.0.1:24652 logged in with entity id 1`），进入世界；Run A 中按住 W 后 F3 显示 XYZ -4.5 / -60 / 4.54，且显示 `Youer server 10 tx 8 rx`；`/help` 返回了帮助页（`docs/evidence/packet-aware-youer-f3-moved.png`、`packet-aware-youer-help.png`）。
+- 在 Youer 测试服上 `/list`/`/minecraft:list` 对 Dev 返回 `Unknown or incomplete command`（服务器日志称命令已 issued）；`/help` 正常。这是该 Youer 实例的命令注册/权限差异，不是传输层断线；命令往返证据采用 `/help`。
+- 关闭客户端后正常断开（Youer：`Dev lost connection: 连接中断`、`Dev退出了游戏`；客户端 `BUILD SUCCESSFUL`）。
+- **Run B（硬化后 JAR）再次登录成功**，并新增关键诊断：
+  - 客户端：`LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)`
+  - Youer：`LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)`
+  - 这证明 common `ConnectionIntegrationMixin` 的 `setupCompression(IZ)V` 注入在 Youer 运行时确实命中；也解释了若两端一端安装压缩一端跳过会断线的风险已被正确处理。
+- 摘录：`docs/evidence/packet-aware-youer-smoke.log`。
+
+### 8.3 Online-mode 尝试（阻塞，未通过）
+
+- 把隔离测试服改为 `online-mode=true`（`prevent-proxy-connections=false`）后，普通 NeoForge 客户端仍成功建立 `lsf-quic/2` 并挂上 Packet-aware pipeline，但随后在客户端界面显示：`Failed to connect to the server` / `Failed to log in: Invalid session (Try restarting your game and the launcher)`。
+- 原因（源码确认）：普通客户端 `ClientHandshakePacketListenerImpl.handleHello`（`ClientHandshakePacketListenerImpl.java:130-142`）在 `shouldAuthenticate()` 为 true 时，先在 IO 线程执行 `authenticateServer(s)` → `MinecraftSessionService.joinServer(profileId, accessToken, hash)`（:157）。dev 用户名 `Dev` 没有正版 access token，抛 `InvalidCredentialsException` → 映射为 `disconnect.loginFailedInfo.invalidSession`（:161-162），**在发送 `ServerboundKeyPacket` 和调用 `setEncryption` 之前就断开**。
+- 因而这次尝试没有到达 `handleKey`/`setupEncryption`：客户端与 Youer 日志均没有 `skipped Minecraft stream cipher setup via setEncryptionKey/setupEncryption` 诊断行。`docs/evidence/packet-aware-online-blocked.log`、截图 `docs/evidence/packet-aware-youer-online-blocked.png`。
+- **结论：online-mode 正版登录未验证。** 下一步需要一个有效的正版 Microsoft/Minecraft 会话（不能靠 mod 绕过客户端验证）来重跑；仅靠静态审查不能宣称验收通过。`setupEncryption(SecretKey)` 注入目标存在（Youer Connection.java:736），且同 Mixin 的 setupCompression 已实测命中，但仍应趁有正版账号时验证 cipher 跳过。
+
+### 8.4 审查后的硬化与最终自动化结果
+
+- `LsfPacketPipeline.onChannelActive` 增加了 loopback 地址检查，`install` 要求 context 处于 ACTIVE；`QuicClientBridge` 在 thread start 失败时移除已登记的 loopback handoff；这些对应 review 的 context handoff 风险。
+- Phase 2C 改用 `ProtocolLimits.PACKET_TRANSPORT`（`maxPacketSize=2,097,151`，`maxFrameSize=2,097,176`），覆盖完整 Varint21 wire packet 长度，避免无压缩下超过旧的 1MiB 硬上限（review H3）。
+- 新增诊断日志：`skipped vanilla compression setup`、`skipped Minecraft stream cipher setup via setEncryptionKey/setupEncryption`；并增加 protocol limits 单测（+1）。
+- 最终：`gradlew build` 成功；**49 tests，0 failures/0 errors**。JAR：9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`。
+- 仍未处理/需排期：`setupCompression` 取消也跳过 Paper 的 COMPRESSION_THRESHOLD_SET/COMPRESSION_DISABLED 事件；插件可在 splitter 前插 handler（`ChannelInitializeListener`）可能与 `lsf_frame_in` 次序冲突；服务端 stop 与 register handoff 的竞态；`prevent-proxy-connections` 必须 false 与真实 IP 语义；带宽/内存/性能与多玩家。

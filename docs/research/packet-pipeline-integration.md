@@ -139,37 +139,44 @@ UDP QUIC stream → server bridge → loopback TCP → Netty channel
 - ALPN 不匹配（服务器只支持 v1/TCP）属于能力不匹配，可按配置切换；不要在不确认 policy 的情况下一律把任何 handshake 失败当安全失败。
 - 帧大小/长度/序列任何异常不可跳过继续；`FrameFormatException` 是协议错误。
 
-## 6. 2C 第一轮实施清单（状态更新于 2026-12-20）
+## 6. 2C 验收清单（状态更新于 2026-12-20 晚间）
 
 - [x] `TransportMode`、`LsfConnectionContext`（含独立进出站 sequence、状态机、close action）与 `LsfConnectionContextRegistry`；
 - [x] pre-connect v2 negotiation + 多 ALPN server support（ALPN `lsf-quic/2`；未定义 HANDSHAKE payload）；
-- [x] channelActive context handoff + `lsf_frame_out`/`lsf_frame_in` Adapter 安装；
-- [x] Frame v2 + PacketId/sequence 校验（序列在全部字段校验通过后才提交）；`LsfFrameAdapterTest` 5 个 EmbeddedChannel 测试；
-- [x] `setEncryptionKey`/`setupEncryption` 条件跳过，`encrypted=true`；`setupCompression` 条件跳过（代码已实现；online-mode 下的跳过尚未实机验证）；
-- [ ] 完整验收矩阵：Login/Configuration/Play **已通过 offline dev smoke**；移动、`/list` 已过；NeoForge payload 专项、玩家交互、区块/传送、pin 错实机回退、UDP 不可用实机回退、中途异常断开**仍未做**；
-- [ ] 普通 NeoForge 客户端 × **Youer online-mode 实服**测试（未通过前不宣称支持）；
-- [x] 全量回归：48 个测试全部通过（Phase 1 13 + Frame v2 20 + Phase 2C 15）；
+- [x] channelActive context handoff + `lsf_frame_out`/`lsf_frame_in` Adapter 安装；加入 loopback/ACTIVE 校验与 thread-start 失败清理；
+- [x] Frame v2 + PacketId/sequence 校验（序列在全部字段校验通过后才提交）；`LsfFrameAdapterTest` 6 个 EmbeddedChannel 测试；
+- [x] `setEncryptionKey`/`setupEncryption` 条件跳过，`encrypted=true`；`setupCompression` 条件跳过——**Youer 实服的 setupCompression 跳过已从两端日志确认**；online-mode 的 cipher 跳过尚未实机执行；
+- [ ] 完整验收矩阵：Login/Configuration/Play 在普通 NeoForge 服务端与 **Youer b85b26e0 offline-mode 实服** 均通过；移动、`/help` 已过；NeoForge payload 专项、玩家交互、区块/传送、pin 错实机回退、UDP 不可用实机回退、中途异常断开**仍未做**；
+- [ ] 普通 NeoForge 客户端 × **Youer online-mode 实服**测试（未通过前不宣称支持；尝试被客户端 `Invalid session` 阻塞，见 §9）；
+- [x] 全量回归：49 个测试全部通过（Phase 1 13 + Frame v2 20 + Phase 2C 16）；
 
 ## 7. 已确认与未确认（设计时记录 + 实施后更新）
 
 设计时已确认（源码证据）：上面的顺序/安装点/取消时机均来自源码；`splitter`/`prepender` 的生命周期与 `encoder`/`decoder` 不同；`encrypted` 标志的使用点已列出。
 
-实施后新确认（2026-12-20，普通 NeoForge dev 客户端 ↔ 普通 NeoForge dev 服务端，offline-mode）：
+实施后新确认：
 
-- `channelActive` 时 runtime handler 列表显示 `lsf_frame_in` 紧跟 `splitter`、`lsf_frame_out` 紧跟 `prepender`：客户端 `[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler]`；服务端同类（在协议 setup 前，`outbound_config` 尚未换成 encoder）。完整列表见 `docs/evidence/packet-aware-smoke.log`。
-- offline-mode 下 Login → Configuration → Play 成功进入世界，**`setupCompression` 在两端都没有造成不一致**（若一端安装、一端不安装，Login 后的压缩切换会断开）；但这不等价于实测 online-mode cipher 路径。
-- 进服后 F3 坐标移动与 `/list` 返回证明 serverbound/clientbound Play 包都能通过 Frame v2。
+- 普通 NeoForge dev 客户端 ↔ 普通 NeoForge dev 服务端（offline-mode）：runtime handler 列表与 §1.1 一致；Login → Configuration → Play，W 移动与 `/list` 往返；证据 `docs/evidence/packet-aware-smoke.log`。
+- 普通 NeoForge dev 客户端 ↔ **隔离 Youer 1.21.1-b85b26e0（NeoForge 21.1.264，offline-mode）**：ALPN `lsf-quic/2`、Youer pipeline 含 `legacy_query` 仍能正确插入/工作；登录、移动、`/help`、断开通过；证据 `docs/evidence/packet-aware-youer-smoke.log`。
+- 新增诊断日志在 hardened Youer run 中显示：客户端 `skipped vanilla compression setup (threshold=256, validate=false)`，Youer `skipped vanilla compression setup (threshold=256, validate=true)`。这证明 common Mixin 在 Youer 运行时确实匹配了 `setupCompression(IZ)V`。
 
 仍未确认（必须靠后续测试）：
 
-- 普通客户端/Youer 服务端走 skip-cipher 后，online-mode 的全部登录、ProfileKeyPair/安全聊天、ServerTransfer、PlayerTabOverlay 是否完全正常；Youer 的 `setupEncryption(SecretKey)` 注入分支是否与普通 NeoForge 的 `setEncryptionKey` 一样生效。
-- Youer 实服 JAR、Paper 插件 `ChannelInitializeListener`、`legacy_query` 等与 adapter 插点是否兼容。
-- 大量区块包在无压缩 1MiB 上限下是否需要调高 limits；本次仅进入已有世界，没有专门测试从远处传送/大区块传输。
-- NeoForge `NetworkFilters` 专项（generic splitter / custom payload）与更多 Play 包类别的覆盖。
+- online-mode 的 cipher 跳过与正版登录：`setEncryptionKey`/`setupEncryption(SecretKey)` 分支，以及 ProfileKeyPair/安全聊天、ServerTransfer、PlayerTabOverlay。一次 online-mode=true 尝试在客户端 `joinServer` 被 `Invalid session` 拒绝，未发送 `ServerboundKeyPacket`——见 §9。
+- Youer 实服上的第三方插件 `ChannelInitializeListener`（在 splitter 前插入 handler，会先于 `lsf_frame_in` 看到 LSF 字节）；大型 modpack 的 NeoForge payload/大包（新区间 2 MiB 的验证仍有限）；`prevent-proxy-connections=true` 时的正版校验（应保持 false，且所有玩家 IP 显示为 127.0.0.1）。
+- 大量区块包/远距离传送；`ProtocolLimits.PACKET_TRANSPORT` 现在覆盖 Varint21 最大 2,097,151 字节 payload（maxFrameSize 2,097,176），但未专门做超大区块传输测试。
+- 本轮 review 的其余 Medium/Low：取消 setupCompression 会跳过 Paper 的 COMPRESSION_THRESHOLD_SET/COMPRESSION_DISABLED 事件；服务端停服与 register handoff 的竞态；部分插件/生命周期边界。
 
 ## 8. 实施记录（2026-12-20）
 
 - 代码：`LsfFrameOutboundHandler`、`LsfFrameInboundHandler`、`LsfPacketPipeline`、`VarInts`（`top.lsfstudio.quic.connection`）；`ConnectionIntegrationMixin`（common mixin）；`QuicClientBridge` 的 `tryPacketAwarePreflight`/`servePacketAware`；`QuicServerService.handlePacketAwareStream`；`QuicConfig.CLIENT_PACKET_AWARE`/`SERVER_PACKET_AWARE`（默认 false）；`QuicServerTransport.Builder.additionalProtocol`；`LsfQuic` 启动日志。
-- 测试：`LsfFrameAdapterTest` 5、`LsfConnectionContextTest` 7、`QuicConnectionNegotiatorTest` 3，全量 48 个测试 0 失败。测试暴露并修复了“inbound sequence 在 packetId 校验前被提交”的状态推进 bug。
-- 实测：见 `docs/testing.md` §7.3、`docs/evidence/packet-aware-smoke.log`、截图 `docs/evidence/packet-aware-f3-moved.png` / `packet-aware-play-list.png`。
-- 边界：本次是普通 NeoForge dev server（非 Youer），`online-mode=false`；没有正版账号，也没有测生产 JAR、性能、多 Stream/WDRR。完整限制清单见 `docs/testing.md` §7.4。
+- 测试：`LsfFrameAdapterTest` 6、`LsfConnectionContextTest` 7、`QuicConnectionNegotiatorTest` 3；全量 49 个测试 0 失败。测试暴露并修复了“inbound sequence 在 packetId 校验前被提交”的状态推进 bug；review 后补上 loopback/ACTIVE 检查和 thread-start handoff 清理。
+- 限制：Phase 2C 使用 `ProtocolLimits.PACKET_TRANSPORT`（maxPacketSize=2,097,151；maxFrameSize=2,097,176），替代原 1 MiB 硬上限；仍未做专门的超大区块传输测试。
+- 实测：见 `docs/testing.md` §7–§8 与 `docs/evidence/packet-aware-{smoke,youer-smoke,online-blocked}.log`。
+
+## 9. Youer b85b26e0 实服与 online-mode 阻塞（2026-12-20）
+
+- 隔离实例：`.research/youer-test`，真实 Youer 1.21.1-b85b26e0 server jar，127.0.0.1:25570，仅 lsf_quic 模组、0 插件；线上 PID 3688/25565 未动，测试后 25570 已停止、测试配置恢复 online-mode=false。
+- offline-mode：普通 NeoForge 客户端经 ALPN `lsf-quic/2` 登录成功；Youer handler 列表含 `legacy_query`，`lsf_frame_in` 在 splitter 前，`lsf_frame_out` 在 prepender 前；Run A 移动 F3 显示 `Youer server` 且坐标改变；`/help` 返回帮助页；两端 `setupCompression` skip 日志出现。见 `docs/testing.md` §8.2 与 `docs/evidence/packet-aware-youer-smoke.log`。
+- online-mode 尝试：server.properties 改 `online-mode=true`、`prevent-proxy-connections=false` 后，普通客户端仍完成 QUIC v2 握手并安装 pipeline，但界面报 `Failed to log in: Invalid session (Try restarting your game and the launcher)`。源码：`ClientHandshakePacketListenerImpl.handleHello` 先在 `authenticateServer → joinServer` 校验正版会话，dev 账号 `Dev` 无有效 token，在 `setEncryption(serverboundkeypacket…)` 之前就被断开；因此两端都没有 cipher skip 诊断，`setupEncryption(SecretKey)` 未被实机执行。证据 `docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`。
+- 结论：**online-mode 正版登录仍未验证**；需要在具备有效 Microsoft/Minecraft 会话的客户端上重跑，不能通过绕过客户端验证来替代。`setupCompression` 注入命中已由运行日志证实；`setupEncryption` 注入目标存在（Youer Connection.java:736），但需正版账号验证。

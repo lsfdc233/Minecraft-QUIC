@@ -7,7 +7,7 @@ Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务
 >
 > **Phase 2A/2B（2026-12-20）**：`git init` + Phase 1 初始提交；网络栈审计 `docs/research/minecraft-network-pipeline.md`；Frame v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个单元测试）。
 >
-> **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已用普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）实测登录、Configuration、Play、移动与 `/list` 往返；**Youer 实服、online-mode/正版登录尚未验证**，仍属实验功能。详见 `docs/testing.md` §7 和 `docs/research/packet-pipeline-integration.md`。
+> **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已实测普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）与 **Youer 1.21.1-b85b26e0 实服（offline-mode，隔离 25570 测试实例）** 的登录、Configuration、Play、移动；两端日志确认跳过原版压缩，运行时 handler 顺序符合设计。**online-mode 正版登录尚未通过**：一次 online-mode=true 尝试被客户端 `Invalid session` 阻塞（没有正版测试账号，未走到 cipher 跳过路径），因此仍属实验功能。详见 `docs/testing.md` §7–§8 与 `docs/research/packet-pipeline-integration.md`。
 
 ## 这一版做了什么
 
@@ -45,7 +45,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
 
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
-- 完整测试命令：`.\gradlew.bat test`。测试使用真实本地 UDP 回环，不是 mock。最新 `build`：**48 个 JUnit 测试全部通过**（Phase 1 基线 13 + Frame v2 20 + Phase 2C 15）。另有开发环境真实客户端登录、状态探针与 Phase 2C Packet-aware smoke 证据，见 [docs/testing.md](docs/testing.md)。
+- 完整测试命令：`.\gradlew.bat test`。测试使用真实本地 UDP 回环，不是 mock。最新 `build`：**49 个 JUnit 测试全部通过**（Phase 1 基线 13 + Frame v2 20 + Phase 2C 16）。另有开发环境真实客户端登录、状态探针、Packet-aware 与 Youer 实服 smoke 证据，见 [docs/testing.md](docs/testing.md)。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
 ### 安装与配置 pin
@@ -77,7 +77,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 5. 连接后看客户端日志：成功时 `LSF QUIC connected to <host>:<port> via QUIC ...`；回退时 `LSF QUIC unavailable ... falling back to TCP`，之后出现 `LSF TCP fallback connected ...`。
 6. **没有对应 pin 时不会尝试 QUIC**，直接走原版 TCP；pin 错误/证书无效则拒绝连接，不会悄悄回退。
 
-> **Packet-aware（实验，默认关闭）**：客户端 `[client]` 与服务端 `[server]` 同时设 `packet_aware = true` 才会使用 `lsf-quic/2`；改配置后需重启。目前只验证到 offline-mode 的普通 NeoForge 开发服，不要用于生产；已知限制见 [docs/testing.md](docs/testing.md) §7.4。
+> **Packet-aware（实验，默认关闭）**：客户端 `[client]` 与服务端 `[server]` 同时设 `packet_aware = true` 才会使用 `lsf-quic/2`；改配置后需重启。目前只验证到 offline-mode 的普通 NeoForge 开发服与隔离 Youer b85b26e0；online-mode 未通过，不要用于生产；已知限制见 [docs/testing.md](docs/testing.md) §7.4 与 §8。
 
 ### 服务端配置要点
 
