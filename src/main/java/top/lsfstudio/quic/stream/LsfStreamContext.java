@@ -22,6 +22,10 @@ public final class LsfStreamContext {
     private final AtomicReference<State> state = new AtomicReference<>(State.NEW);
     private final AtomicLong nextOutboundSequence = new AtomicLong(1L);
     private final AtomicLong expectedInboundSequence = new AtomicLong(1L);
+    private final AtomicLong outboundDataFrames = new AtomicLong();
+    private final AtomicLong inboundDataFrames = new AtomicLong();
+    private final AtomicLong outboundDataBytes = new AtomicLong();
+    private final AtomicLong inboundDataBytes = new AtomicLong();
 
     LsfStreamContext(StreamType streamType) {
         this.streamType = Objects.requireNonNull(streamType, "streamType");
@@ -79,6 +83,33 @@ public final class LsfStreamContext {
 
     public long expectedInboundSequence() {
         return expectedInboundSequence.get();
+    }
+
+    /** Diagnostic counters: data frames after the StreamInit handshake only. */
+    public void recordOutboundDataFrame(int payloadBytes) {
+        outboundDataFrames.incrementAndGet();
+        outboundDataBytes.addAndGet(Math.max(0, payloadBytes));
+    }
+
+    public void recordInboundDataFrame(int payloadBytes) {
+        inboundDataFrames.incrementAndGet();
+        inboundDataBytes.addAndGet(Math.max(0, payloadBytes));
+    }
+
+    public long outboundDataFrames() {
+        return outboundDataFrames.get();
+    }
+
+    public long inboundDataFrames() {
+        return inboundDataFrames.get();
+    }
+
+    public long outboundDataBytes() {
+        return outboundDataBytes.get();
+    }
+
+    public long inboundDataBytes() {
+        return inboundDataBytes.get();
     }
 
     private void ensureSequenceUsable() {

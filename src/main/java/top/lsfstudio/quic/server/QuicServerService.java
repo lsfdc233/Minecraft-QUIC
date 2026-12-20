@@ -6,24 +6,30 @@ import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import tech.kwik.core.QuicConnection;
 import tech.kwik.core.QuicStream;
 import top.lsfstudio.quic.QuicConfig;
+import top.lsfstudio.quic.bridge.MultiStreamRelay;
 import top.lsfstudio.quic.bridge.StreamRelay;
 import top.lsfstudio.quic.connection.LsfConnectionContext;
 import top.lsfstudio.quic.connection.LsfConnectionContextRegistry;
 import top.lsfstudio.quic.connection.TransportMode;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
+import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.stream.LsfServerStreamGroup;
 import top.lsfstudio.quic.transport.QuicServerTransport;
 import top.lsfstudio.quic.transport.QuicTls;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,8 +49,14 @@ public final class QuicServerService {
     private static final Object LOCK = new Object();
     private static final int BACKEND_CONNECT_TIMEOUT_MS = 5_000;
     private static final long PROTOCOL_ERROR = 0x51L;
+    private static final long RELAY_ERROR = 0x50L;
+    private static final int MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT = 8;
+    private static final long MULTI_STREAM_EFFECTIVE_MIN_CONNECTION_BUFFER = 8L * 1024L * 1024L;
+    private static final long MAX_EFFECTIVE_CONNECTION_BUFFER = 64L * 1024L * 1024L;
 
     private static final Set<Socket> BACKEND_SOCKETS = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<QuicConnection, LsfServerStreamGroup> MULTI_GROUPS = new ConcurrentHashMap<>();
+    private static final Set<LsfServerStreamGroup> MULTI_GROUP_SLOTS = ConcurrentHashMap.newKeySet();
     private static final AtomicInteger TUNNEL_IDS = new AtomicInteger();
     private static volatile boolean stopping;
     private static volatile boolean shutdownHookInstalled;
@@ -110,6 +122,27 @@ public final class QuicServerService {
                 stopping = false;
 
                 InetAddress bindAddress = InetAddress.getByName(QuicConfig.SERVER_BIND_ADDRESS.get());
+                boolean packetAware = QuicConfig.SERVER_PACKET_AWARE.get();
+                boolean multiStream = packetAware && QuicConfig.SERVER_MULTI_STREAM.get();
+                int maxBidirectionalStreams = QuicConfig.SERVER_MAX_BIDIRECTIONAL_STREAMS.get();
+                long streamBufferBytes = QuicConfig.SERVER_STREAM_BUFFER_BYTES.get();
+                long connectionBufferBytes = QuicConfig.SERVER_CONNECTION_BUFFER_BYTES.get();
+                if (multiStream) {
+                    if (maxBidirectionalStreams < MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT) {
+                        LOGGER.warn("LSF QUIC Phase 2D: server.max_bidirectional_streams={} is below the five-stream requirement; using effective {}",
+                                maxBidirectionalStreams, MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT);
+                        maxBidirectionalStreams = MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT;
+                    }
+                    long requiredBuffer = Math.max(MULTI_STREAM_EFFECTIVE_MIN_CONNECTION_BUFFER, streamBufferBytes * 5L);
+                    if (requiredBuffer > MAX_EFFECTIVE_CONNECTION_BUFFER) {
+                        requiredBuffer = MAX_EFFECTIVE_CONNECTION_BUFFER;
+                    }
+                    if (connectionBufferBytes < requiredBuffer) {
+                        LOGGER.warn("LSF QUIC Phase 2D: server.connection_buffer_bytes={} is below the five-stream safe budget; using effective {}",
+                                connectionBufferBytes, requiredBuffer);
+                        connectionBufferBytes = requiredBuffer;
+                    }
+                }
                 QuicServerTransport.Builder endpointBuilder = QuicServerTransport.builder()
                         .port(port)
                         .bindAddress(bindAddress)
@@ -117,21 +150,26 @@ public final class QuicServerService {
                         .keyMaterial(material)
                         .executor(streamExecutor)
                         .streamHandler(QuicServerService::handleStream)
-                        .maxBidirectionalStreams(QuicConfig.SERVER_MAX_BIDIRECTIONAL_STREAMS.get())
-                        .maxTotalBidirectionalStreams(QuicConfig.SERVER_MAX_BIDIRECTIONAL_STREAMS.get())
-                        .maxBidirectionalStreamBufferSize(QuicConfig.SERVER_STREAM_BUFFER_BYTES.get())
-                        .maxConnectionBufferSize(QuicConfig.SERVER_CONNECTION_BUFFER_BYTES.get())
+                        .maxBidirectionalStreams(maxBidirectionalStreams)
+                        .maxTotalBidirectionalStreams(maxBidirectionalStreams)
+                        .maxBidirectionalStreamBufferSize(streamBufferBytes)
+                        .maxConnectionBufferSize(connectionBufferBytes)
                         .handshakeTimeout(Duration.ofMillis(QuicConfig.SERVER_HANDSHAKE_TIMEOUT_MS.get()))
                         .idleTimeout(Duration.ofMillis(QuicConfig.SERVER_IDLE_TIMEOUT_MS.get()));
-                boolean packetAware = QuicConfig.SERVER_PACKET_AWARE.get();
                 if (packetAware) {
                     endpointBuilder.additionalProtocol(QuicProtocol.ALPN_PACKET_V2, QuicServerService::handlePacketAwareStream);
+                }
+                if (multiStream) {
+                    endpointBuilder.additionalProtocol(QuicProtocol.ALPN_MULTI_STREAM_V2,
+                            (QuicConnection connection, QuicStream stream) -> handleMultiStream(connection, stream));
+                    LOGGER.info("LSF QUIC Phase 2D multi-stream enabled: alpn={}, effective max_bidirectional_streams={}, connection_buffer_bytes={}",
+                            QuicProtocol.ALPN_MULTI_STREAM_V2, maxBidirectionalStreams, connectionBufferBytes);
                 }
                 QuicServerTransport candidate = endpointBuilder.start();
                 transport = candidate;
                 installShutdownHook();
-                LOGGER.info("LSF QUIC listening on udp://{} (alpn={}, packet_aware={}); TCP listener untouched, clients without the mod keep using TCP",
-                        candidate.localAddress(), candidate.alpn(), packetAware);
+                LOGGER.info("LSF QUIC listening on udp://{} (alpn={}, packet_aware={}, multi_stream={}); TCP listener untouched, clients without the mod keep using TCP",
+                        candidate.localAddress(), candidate.alpn(), packetAware, multiStream);
             } catch (Throwable t) {
                 LOGGER.error("LSF QUIC failed to start; the server keeps running with vanilla TCP only", t);
                 cleanupResources();
@@ -196,6 +234,14 @@ public final class QuicServerService {
                 LOGGER.warn("LSF QUIC: error while closing endpoint", t);
             }
         }
+        for (LsfServerStreamGroup group : MULTI_GROUPS.values()) {
+            try {
+                group.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        MULTI_GROUPS.clear();
+        MULTI_GROUP_SLOTS.clear();
         for (Socket socket : BACKEND_SOCKETS) {
             try {
                 socket.close();
@@ -342,6 +388,121 @@ public final class QuicServerService {
             streamSlots.release();
         }
     }
+    /** Phase 2D: connection-aware entry; one group and one backend per QUIC connection. */
+    private static void handleMultiStream(QuicConnection connection, QuicStream stream) {
+        if (stopping || streamExecutor == null) {
+            abortStream(stream);
+            return;
+        }
+        LsfServerStreamGroup group;
+        try {
+            group = MULTI_GROUPS.computeIfAbsent(connection, c -> {
+                if (!streamSlots.tryAcquire()) {
+                    LOGGER.warn("LSF QUIC multi-stream connection limit reached; rejecting a stream");
+                    return null;
+                }
+                LsfServerStreamGroup candidate = new LsfServerStreamGroup(c, ProtocolLimits.PACKET_TRANSPORT);
+                MULTI_GROUP_SLOTS.add(candidate);
+                candidate.readyFuture().whenComplete((ignored, error) -> {
+                    if (error == null) {
+                        try {
+                            streamExecutor.execute(() -> startMultiSession(candidate));
+                        } catch (RuntimeException rejected) {
+                            candidate.close(RELAY_ERROR, "multi-stream executor rejected session");
+                        }
+                    } else {
+                        cleanupMultiGroup(c, candidate);
+                    }
+                });
+                return candidate;
+            });
+        } catch (RuntimeException e) {
+            LOGGER.warn("LSF QUIC multi-stream group setup failed: {}", e.toString());
+            abortStream(stream);
+            return;
+        }
+        if (group == null) {
+            abortStream(stream);
+            return;
+        }
+        group.acceptStream(stream);
+    }
+
+    private static void cleanupMultiGroup(QuicConnection connection, LsfServerStreamGroup group) {
+        MULTI_GROUPS.remove(connection, group);
+        if (MULTI_GROUP_SLOTS.remove(group)) {
+            streamSlots.release();
+        }
+    }
+
+    /** Starts the single loopback backend and frame-aware five-stream pump for a ready group. */
+    private static void startMultiSession(LsfServerStreamGroup group) {
+        if (stopping) {
+            group.close(RELAY_ERROR, "server stopping");
+            cleanupMultiGroup(group.connection(), group);
+            return;
+        }
+        int id = TUNNEL_IDS.incrementAndGet();
+        Socket backend = null;
+        InetSocketAddress sourceEndpoint = null;
+        LsfConnectionContext context = null;
+        try {
+            context = LsfConnectionContext.negotiatingMultiStream(
+                    backendAddress.getHostAddress(), backendPort, ProtocolLimits.PACKET_TRANSPORT,
+                    group.router(), group::close);
+            context.markActive();
+            backend = new Socket();
+            backend.setTcpNoDelay(true);
+            backend.bind(new InetSocketAddress(backendAddress, 0));
+            sourceEndpoint = (InetSocketAddress) backend.getLocalSocketAddress();
+            LsfConnectionContextRegistry.registerServerBackend(sourceEndpoint, context);
+            backend.connect(new InetSocketAddress(backendAddress, backendPort), BACKEND_CONNECT_TIMEOUT_MS);
+            BACKEND_SOCKETS.add(backend);
+            LOGGER.info("LSF QUIC multi-stream group {} accepted (context {}, source port {}); streams={}",
+                    id, context.id(), sourceEndpoint.getPort(), group.streams().size());
+            EnumMap<StreamType, OutputStream> outputs = new EnumMap<>(StreamType.class);
+            for (StreamType type : StreamType.values()) {
+                QuicStream quicStream = group.stream(type);
+                if (quicStream == null) {
+                    throw new IOException("Multi-stream group is missing logical stream " + type);
+                }
+                outputs.put(type, quicStream.getOutputStream());
+            }
+            boolean failed = MultiStreamRelay.pump(
+                    backend,
+                    group.inputs(),
+                    outputs,
+                    ProtocolLimits.PACKET_TRANSPORT,
+                    () -> group.close(RELAY_ERROR, "server multi-stream relay failed"),
+                    "lsf-quic-multi-server-" + id
+            );
+            LOGGER.info("LSF QUIC multi-stream group {} ended ({}); frames: {}", id, failed ? "relay error" : "closed", group.manager().summary());
+        } catch (Throwable t) {
+            if (!stopping) {
+                LOGGER.warn("LSF QUIC multi-stream group {} could not be bridged to the local Minecraft listener: {}",
+                        id, t.toString());
+            }
+            group.close(RELAY_ERROR, "multi-stream server bridge failed");
+        } finally {
+            if (sourceEndpoint != null) {
+                LsfConnectionContextRegistry.takeServerBackend(sourceEndpoint);
+            }
+            if (context != null) {
+                context.close();
+            } else {
+                group.close();
+            }
+            cleanupMultiGroup(group.connection(), group);
+            if (backend != null) {
+                BACKEND_SOCKETS.remove(backend);
+                try {
+                    backend.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
     private static void abortStream(QuicStream stream) {
         try {
             stream.abortReading(PROTOCOL_ERROR);

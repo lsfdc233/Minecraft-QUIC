@@ -53,6 +53,7 @@ public final class LsfStreamRouter {
             throw new IllegalStateException("Stream " + target + " is " + context.state());
         }
         long sequence = context.allocateOutboundSequence();
+        context.recordOutboundDataFrame(encodedPacket.length);
         return new Frame(FrameType.MINECRAFT_PACKET, 0, target, target.defaultPriority(),
                 sequence, Frame.DEPENDENCY_NONE, packetId, encodedPacket);
     }

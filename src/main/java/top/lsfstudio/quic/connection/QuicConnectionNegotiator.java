@@ -6,6 +6,7 @@ import top.lsfstudio.quic.transport.CertificatePin;
 import top.lsfstudio.quic.transport.QuicClientOptions;
 import top.lsfstudio.quic.transport.QuicClientSession;
 import top.lsfstudio.quic.transport.QuicClientTransport;
+import top.lsfstudio.quic.transport.QuicMultiStreamSession;
 import top.lsfstudio.quic.transport.QuicTransportException;
 
 import java.time.Duration;
@@ -41,6 +42,19 @@ public final class QuicConnectionNegotiator {
         }
     }
 
+    /** Result of a successful Phase 2D preflight. Closing it closes the multi-stream session. */
+    public record NegotiatedMulti(QuicMultiStreamSession session, LsfConnectionContext context) implements AutoCloseable {
+        public NegotiatedMulti {
+            Objects.requireNonNull(session, "session");
+            Objects.requireNonNull(context, "context");
+        }
+
+        @Override
+        public void close() {
+            context.close();
+        }
+    }
+
     /**
      * Opens QUIC with ALPN {@code lsf-quic/2}, creates the initial bidirectional stream and
      * returns an active packet-aware context.
@@ -51,6 +65,51 @@ public final class QuicConnectionNegotiator {
      * @param dialPort    actually dialled port
      * @param logicalPin  pin selected for logicalHost:logicalPort; its fingerprint authenticates dialHost:dialPort
      */
+    /**
+     * Phase 2D: opens ALPN {@code lsf-quic/3}, explicitly initializes all five logical
+     * streams (each has its own StreamInit handshake), and returns an active multi-stream
+     * context. Callers must not start Minecraft Login until this returns.
+     */
+    public static NegotiatedMulti negotiateMultiStreamV2(
+            String logicalHost,
+            int logicalPort,
+            String dialHost,
+            int dialPort,
+            CertificatePin logicalPin,
+            Duration connectTimeout,
+            Duration idleTimeout,
+            ProtocolLimits limits
+    ) throws QuicTransportException {
+        Objects.requireNonNull(logicalHost, "logicalHost");
+        Objects.requireNonNull(dialHost, "dialHost");
+        Objects.requireNonNull(logicalPin, "logicalPin");
+        Objects.requireNonNull(connectTimeout, "connectTimeout");
+        Objects.requireNonNull(idleTimeout, "idleTimeout");
+        Objects.requireNonNull(limits, "limits");
+        if (logicalPort < 1 || logicalPort > 65535 || dialPort < 1 || dialPort > 65535) {
+            throw new IllegalArgumentException("ports must be in 1..65535");
+        }
+        Duration initTimeout = connectTimeout.compareTo(Duration.ofSeconds(5)) < 0
+                ? Duration.ofSeconds(5) : connectTimeout;
+        QuicClientOptions options = QuicClientOptions.builder()
+                .alpn(QuicProtocol.ALPN_MULTI_STREAM_V2)
+                .connectTimeout(connectTimeout)
+                .idleTimeout(idleTimeout)
+                .build();
+        CertificatePin dialPin = CertificatePin.ofHex(logicalPin.hex());
+        QuicMultiStreamSession session = QuicClientTransport.connectMultiStream(
+                dialHost, dialPort, dialPin, options, limits, initTimeout);
+        try {
+            LsfConnectionContext context = LsfConnectionContext.negotiatingMultiStream(
+                    logicalHost, logicalPort, limits, session.router(), session::close);
+            context.markActive();
+            return new NegotiatedMulti(session, context);
+        } catch (RuntimeException e) {
+            session.close();
+            throw e;
+        }
+    }
+
     public static Negotiated negotiatePacketV2(
             String logicalHost,
             int logicalPort,

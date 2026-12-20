@@ -59,6 +59,7 @@ public final class MultiStreamRelay {
         Runnable abort = remoteAbort == null ? () -> { } : remoteAbort;
         AtomicBoolean failed = new AtomicBoolean(false);
         AtomicBoolean localEof = new AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger remoteEofCount = new java.util.concurrent.atomic.AtomicInteger();
         CountDownLatch finished = new CountDownLatch(1 + StreamType.values().length);
         OutputStream localOut;
         try {
@@ -117,11 +118,17 @@ public final class MultiStreamRelay {
                             while (true) {
                                 Frame frame = reader.readFrame();
                                 if (frame == null) {
-                                    if (localEof.get()) {
-                                        return; // clean half-close after local EOF
+                                    // Five stream FINs are the normal remote half-close. Do not fail on
+                                    // the first EOF; once all five ended, propagate EOF to the local TCP
+                                    // peer so it closes cleanly. A single-ended stream would instead
+                                    // leave the session until idle timeout/abort, which is reported as failure.
+                                    if (remoteEofCount.incrementAndGet() == StreamType.values().length) {
+                                        try {
+                                            local.shutdownOutput();
+                                        } catch (IOException ignored) {
+                                        }
                                     }
-                                    throw new IOException("Peer closed its " + type
-                                            + " stream while the local Minecraft connection is still active");
+                                    return;
                                 }
                                 if (frame.frameType() != FrameType.MINECRAFT_PACKET) {
                                     throw new IOException("Peer sent non-MINECRAFT_PACKET on " + type + ": "

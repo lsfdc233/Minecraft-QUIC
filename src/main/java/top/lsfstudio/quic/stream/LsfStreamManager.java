@@ -70,6 +70,20 @@ public final class LsfStreamManager implements AutoCloseable {
         return state.get() == State.READY && allOpen();
     }
 
+    /** One-line per-stream data counters for end-of-session diagnostics. */
+    public String summary() {
+        StringBuilder builder = new StringBuilder();
+        for (StreamType type : StreamType.values()) {
+            LsfStreamContext context = streams.get(type);
+            if (builder.length() > 0) {
+                builder.append("; ");
+            }
+            builder.append(type.name()).append(" outFrames=").append(context.outboundDataFrames())
+                    .append(" inFrames=").append(context.inboundDataFrames());
+        }
+        return builder.toString();
+    }
+
     public LsfStreamContext context(StreamType type) {
         LsfStreamContext context = streams.get(Objects.requireNonNull(type, "type"));
         if (context == null) {

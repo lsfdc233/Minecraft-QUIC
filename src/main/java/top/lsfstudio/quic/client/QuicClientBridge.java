@@ -3,25 +3,31 @@ package top.lsfstudio.quic.client;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import top.lsfstudio.quic.QuicConfig;
+import top.lsfstudio.quic.bridge.MultiStreamRelay;
 import top.lsfstudio.quic.bridge.StreamRelay;
 import top.lsfstudio.quic.connection.LsfConnectionContextRegistry;
 import top.lsfstudio.quic.connection.QuicConnectionNegotiator;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
+import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.stream.FrameInputStream;
 import top.lsfstudio.quic.transport.CertificatePin;
 import top.lsfstudio.quic.transport.QuicClientOptions;
 import top.lsfstudio.quic.transport.QuicClientSession;
 import top.lsfstudio.quic.transport.QuicClientTransport;
+import top.lsfstudio.quic.transport.QuicMultiStreamSession;
 import top.lsfstudio.quic.transport.QuicSecurityException;
 import top.lsfstudio.quic.transport.QuicTransportException;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -97,7 +103,17 @@ public final class QuicClientBridge {
             }
             InetSocketAddress dialTarget = new InetSocketAddress(resolved.getAddress(), resolved.getPort());
             if (QuicConfig.CLIENT_PACKET_AWARE.get()) {
-                InetSocketAddress packetAware = tryPacketAwarePreflight(target, dialTarget, pin);
+                InetSocketAddress packetAware = null;
+                if (QuicConfig.CLIENT_MULTI_STREAM.get()) {
+                    packetAware = tryMultiStreamPreflight(target, dialTarget, pin);
+                    if (packetAware == null) {
+                        LOGGER.info("LSF QUIC Phase 2D multi-stream unavailable for {}:{}; trying Phase 2C single-stream preflight",
+                                target.host(), target.port());
+                    }
+                }
+                if (packetAware == null) {
+                    packetAware = tryPacketAwarePreflight(target, dialTarget, pin);
+                }
                 if (packetAware != null) {
                     return packetAware;
                 }
@@ -198,6 +214,127 @@ public final class QuicClientBridge {
             negotiated.close();
             LOGGER.error("LSF QUIC packet-aware: could not prepare the loopback bridge for {}:{}", target.host(), target.port(), t);
             throw new IllegalStateException("LSF QUIC packet-aware loopback setup failed for " + target.host() + ":" + target.port(), t);
+        }
+    }
+
+    /**
+     * Phase 2D pre-connect: complete ALPN lsf-quic/3 and the five explicit StreamInit
+     * handshakes before a loopback listener is created (Minecraft Login has not started).
+     * Ordinary unavailability returns null so the caller can try Phase 2C single-stream
+     * and then the existing tunnel/TCP path; security failures never return null.
+     */
+    private static InetSocketAddress tryMultiStreamPreflight(
+            PendingTarget target,
+            InetSocketAddress dialTarget,
+            CertificatePin logicalPin
+    ) {
+        QuicConnectionNegotiator.NegotiatedMulti negotiated;
+        try {
+            negotiated = QuicConnectionNegotiator.negotiateMultiStreamV2(
+                    target.host(),
+                    target.port(),
+                    dialTarget.getAddress().getHostAddress(),
+                    dialTarget.getPort(),
+                    logicalPin,
+                    Duration.ofMillis(QuicConfig.CLIENT_CONNECT_TIMEOUT_MS.get()),
+                    Duration.ofMillis(QuicConfig.CLIENT_IDLE_TIMEOUT_MS.get()),
+                    ProtocolLimits.PACKET_TRANSPORT
+            );
+        } catch (QuicSecurityException e) {
+            LOGGER.error("LSF QUIC multi-stream security failure for {}:{}; refusing any fallback: {}",
+                    target.host(), target.port(), e.getMessage());
+            throw new IllegalStateException("LSF QUIC multi-stream security failure for " + target.host() + ":" + target.port(), e);
+        } catch (QuicTransportException e) {
+            if (!e.fallbackAllowed()) {
+                throw new IllegalStateException("LSF QUIC multi-stream negotiation failed for " + target.host() + ":" + target.port(), e);
+            }
+            LOGGER.info("LSF QUIC multi-stream negotiation unavailable for {}:{} ({}); falling back to Phase 2C/TCP selection",
+                    target.host(), target.port(), e.getMessage());
+            return null;
+        }
+
+        ServerSocket listener = null;
+        InetSocketAddress registeredEndpoint = null;
+        try {
+            listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+            listener.setSoTimeout(LOOPBACK_ACCEPT_TIMEOUT_MS);
+            long id = TUNNEL_SEQUENCE.incrementAndGet();
+            int loopbackPort = listener.getLocalPort();
+            InetSocketAddress loopback = new InetSocketAddress(listener.getInetAddress(), loopbackPort);
+            registeredEndpoint = loopback;
+            LsfConnectionContextRegistry.registerClientLoopback(loopback, negotiated.context());
+            ServerSocket ownedListener = listener;
+            Thread.ofPlatform()
+                    .daemon()
+                    .name("lsf-quic-multi-client-" + id)
+                    .start(() -> serveMultiStream(ownedListener, target, negotiated, id));
+            LOGGER.info("LSF QUIC multi-stream preflight ready for {}:{} via ALPN {}; streams={}",
+                    target.host(), target.port(), QuicProtocol.ALPN_MULTI_STREAM_V2, negotiated.session().streamIds());
+            return loopback;
+        } catch (Throwable t) {
+            if (registeredEndpoint != null) {
+                LsfConnectionContextRegistry.takeClientLoopback(registeredEndpoint);
+            }
+            if (listener != null) {
+                try {
+                    listener.close();
+                } catch (IOException ignored) {
+                }
+            }
+            negotiated.close();
+            LOGGER.error("LSF QUIC multi-stream: could not prepare the loopback bridge for {}:{}", target.host(), target.port(), t);
+            throw new IllegalStateException("LSF QUIC multi-stream loopback setup failed for " + target.host() + ":" + target.port(), t);
+        }
+    }
+
+    private static void serveMultiStream(
+            ServerSocket listener,
+            PendingTarget target,
+            QuicConnectionNegotiator.NegotiatedMulti negotiated,
+            long id
+    ) {
+        int loopbackPort = listener.getLocalPort();
+        InetSocketAddress loopbackEndpoint = new InetSocketAddress(listener.getInetAddress(), loopbackPort);
+        try (listener) {
+            Socket local;
+            try {
+                local = listener.accept();
+            } catch (SocketTimeoutException e) {
+                LOGGER.warn("LSF QUIC multi-stream: Minecraft did not connect to loopback for {}:{} within {} ms; closing negotiated session",
+                        target.host(), target.port(), LOOPBACK_ACCEPT_TIMEOUT_MS);
+                return;
+            }
+            try {
+                listener.close();
+            } catch (IOException ignored) {
+            }
+            try (Socket managed = local) {
+                managed.setTcpNoDelay(true);
+                QuicMultiStreamSession active = negotiated.session();
+                LOGGER.info("LSF QUIC multi-stream connected to {}:{} via ALPN {} (streams={}); transport is now immutable for this session",
+                        target.host(), target.port(), QuicProtocol.ALPN_MULTI_STREAM_V2, active.streamIds());
+                EnumMap<StreamType, FrameInputStream> readers = new EnumMap<>(StreamType.class);
+                EnumMap<StreamType, OutputStream> outputs = new EnumMap<>(StreamType.class);
+                for (StreamType type : StreamType.values()) {
+                    readers.put(type, active.input(type));
+                    outputs.put(type, active.stream(type).getOutputStream());
+                }
+                boolean failed = MultiStreamRelay.pump(
+                        managed,
+                        readers,
+                        outputs,
+                        active.limits(),
+                        () -> active.close(RELAY_ERROR, "client multi-stream relay failed"),
+                        "lsf-quic-multi-client-" + id
+                );
+                LOGGER.info("LSF QUIC multi-stream session {} for {}:{} ended ({}); frames: {}", id, target.host(), target.port(),
+                        failed ? "relay error" : "closed", active.manager().summary());
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("LSF QUIC multi-stream loopback tunnel {} for {}:{} failed: {}", id, target.host(), target.port(), t.toString());
+        } finally {
+            LsfConnectionContextRegistry.takeClientLoopback(loopbackEndpoint);
+            negotiated.close();
         }
     }
 

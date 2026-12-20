@@ -100,6 +100,9 @@ public final class LsfFrameInboundHandler extends ByteToMessageDecoder {
                     "Expected sequence " + expected + " for " + frame.streamType() + " context " + context.id()
                             + ", got " + frame.sequence());
         }
+        if (streamContext != null) {
+            streamContext.recordInboundDataFrame(payload.length);
+        }
         ByteBuf buffer = ctx.alloc().buffer(payload.length + 5);
         VarInts.write(buffer, payload.length);
         buffer.writeBytes(payload);

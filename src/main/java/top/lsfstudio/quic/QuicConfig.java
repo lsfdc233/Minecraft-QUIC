@@ -19,6 +19,7 @@ public final class QuicConfig {
     public static final ModConfigSpec.BooleanValue CLIENT_ENABLED;
     public static final ModConfigSpec.BooleanValue CLIENT_PREFER_QUIC;
     public static final ModConfigSpec.BooleanValue CLIENT_PACKET_AWARE;
+    public static final ModConfigSpec.BooleanValue CLIENT_MULTI_STREAM;
     public static final ModConfigSpec.BooleanValue CLIENT_FALLBACK_TCP;
     public static final ModConfigSpec.IntValue CLIENT_CONNECT_TIMEOUT_MS;
     public static final ModConfigSpec.IntValue CLIENT_IDLE_TIMEOUT_MS;
@@ -26,6 +27,7 @@ public final class QuicConfig {
 
     public static final ModConfigSpec.BooleanValue SERVER_ENABLED;
     public static final ModConfigSpec.BooleanValue SERVER_PACKET_AWARE;
+    public static final ModConfigSpec.BooleanValue SERVER_MULTI_STREAM;
     public static final ModConfigSpec.BooleanValue SERVER_INTEGRATED_ENABLED;
     public static final ModConfigSpec.ConfigValue<String> SERVER_BIND_ADDRESS;
     public static final ModConfigSpec.ConfigValue<String> SERVER_BACKEND_ADDRESS;
@@ -53,6 +55,9 @@ public final class QuicConfig {
         CLIENT_PACKET_AWARE = builder
                 .comment("Phase 2C experimental: negotiate the Packet-aware Frame v2 ALPN (lsf-quic/2) before Minecraft Login. Requires a server with server.packet_aware=true. Default false keeps the Phase 1 behavior.")
                 .define("packet_aware", false);
+        CLIENT_MULTI_STREAM = builder
+                .comment("Phase 2D experimental: prefer the five-stream ALPN lsf-quic/3 (requires client.packet_aware, server.packet_aware and server.multi_stream). If multi-stream negotiation is unavailable, the normal Phase 2C/TCP selection path is tried. Default false keeps Phase 2C single-stream behavior.")
+                .define("multi_stream", false);
         CLIENT_FALLBACK_TCP = builder
                 .comment("Use plain TCP when QUIC is unavailable or fails for a non-security reason. Certificate pin failures never fall back.")
                 .define("fallback_tcp", true);
@@ -75,6 +80,9 @@ public final class QuicConfig {
         SERVER_PACKET_AWARE = builder
                 .comment("Phase 2C experimental: additionally register the Packet-aware Frame v2 ALPN (lsf-quic/2) on the QUIC listener. Default false keeps the Phase 1 raw tunnel only.")
                 .define("packet_aware", false);
+        SERVER_MULTI_STREAM = builder
+                .comment("Phase 2D experimental: additionally register the five-stream ALPN lsf-quic/3 when server.packet_aware=true. Multi-stream needs effective max_bidirectional_streams>=8 and connection_buffer_bytes>=8 MiB (raised at startup when configured lower). Default false keeps Phase 2C single-stream behavior.")
+                .define("multi_stream", false);
         SERVER_INTEGRATED_ENABLED = builder
                 .comment("Also start the listener for the integrated single-player/LAN server. Experimental; disabled by default.")
                 .define("integrated_enabled", false);
@@ -100,8 +108,8 @@ public final class QuicConfig {
                 .comment("QUIC idle timeout in milliseconds.")
                 .defineInRange("idle_timeout_ms", 30000, 5000, 300000);
         SERVER_MAX_BIDIRECTIONAL_STREAMS = builder
-                .comment("Maximum concurrent client-initiated bidirectional streams per QUIC connection. Phase 1 carries the Minecraft byte stream on one bidirectional stream; it is deliberately 1.")
-                .defineInRange("max_bidirectional_streams", 1, 1, 64);
+                .comment("Maximum concurrent client-initiated bidirectional streams per QUIC connection. Phase 1/2C use one stream; Phase 2D needs at least 5 and uses 8 by default to leave one stream for an application-level REJECT.")
+                .defineInRange("max_bidirectional_streams", 8, 1, 64);
         SERVER_MAX_CONNECTIONS = builder
                 .comment("Maximum simultaneously bridged QUIC streams/connections. Further streams are refused without affecting TCP.")
                 .defineInRange("max_connections", 256, 1, 10000);
@@ -109,8 +117,8 @@ public final class QuicConfig {
                 .comment("Per-stream receive buffer in bytes. Larger values allow more in-flight data per stream.")
                 .defineInRange("stream_buffer_bytes", 1048576, 65536, 16777216);
         SERVER_CONNECTION_BUFFER_BYTES = builder
-                .comment("Per-connection total receive buffer in bytes.")
-                .defineInRange("connection_buffer_bytes", 4194304, 131072, 67108864);
+                .comment("Per-connection total receive buffer in bytes. Phase 2D's five streams share this budget; default 8 MiB covers five 1 MiB stream buffers with margin.")
+                .defineInRange("connection_buffer_bytes", 8388608, 131072, 67108864);
         builder.pop();
 
         SPEC = builder.build();
