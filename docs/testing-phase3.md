@@ -2,7 +2,7 @@
 
 > 状态：Phase 3 四块核心（WDRR、队列/背压/flow、Sequence/Dependency/Ordering、安全 Coalescing 白名单）与 WDRR/背压的 relay upload 接入已交付并合并 main；**接收端 ordering/dependency、pre-chain coalescing 接线仍未启用**（packet 语义分析见 §7），高负载/多玩家/长时/性能验收未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
 
-- 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，已合并 `main`（fast-forward 到 `46b5bd8`；此后仅文档状态更新）。
+- 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，已合并 `main`（fast-forward 到 `46b5bd8`）；其后 writer stall watchdog 收尾提交 `a6408a7` 也已合并 main。
 - **最终 clean build（2026-12-21 00:54）**：`gradlew clean build --no-build-cache`，**162 tests / 31 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,730,944 bytes**，SHA-256 `C005367CC8B2D60E90897964D7E5EFDF8F1655FB6CF647CD83F35BF28D64AD1A`。
 - 历史构建：c87a8be build 9,729,698 / `CAE0AC79…E0440` 用于 online smoke；teardown 修复 28b7159 JAR 9,727,718 / `1BD0F6E8…24FA`；da6813e 9,727,238 / `97A2…0A3`。
 - 说明：此 JAR 包含 WDRR/队列/flow 已接入 `MultiStreamRelay` upload 路径，以及尚未接线的 ordering/coalescing 纯核心；不包含任何真实 Packet 合并注册、非零 dependency 或接收端 ordering 接线。
@@ -107,3 +107,4 @@
 
 - `MultiStreamRelay` 为每条流的 blocking writer 记录 write/flush 开始时间；新增 watchdog 线程，writer 超过默认 **30s**（常量，无配置；package-private 重载可注入 Duration 供测试）即 WARN + `fail()`→`remoteAbort`+关闭本地 socket，避免永远 `finished.await()`。前提是 `remoteAbort` 能解除该 writer 阻塞（真实 Kwik 关连接应解除；测试用 abort 释放 latch）。
 - 新回归 `stalledWriterTimesOutFailsSessionAndInvokesRemoteAbort` 用 250ms 超时验证 true 返回+abort；全量 **162 tests**。H1 高水位“超时前停读所有流”仍成立，未升级为严格非 HOL。
+
