@@ -46,3 +46,10 @@
 - 修复后 clean build 成功，**190 tests / 35 suites / 0 failures**；JAR 9,758,102 bytes SHA-256 6E289F0B46A3CDC6C80371D3D11A36D1C2B3D99235E8BDDB96D5C7973AFBE65D。
 - 未做：真实 spill 高负载/多人/长时；spill 启用后由复审 Medium 列出的锁内磁盘 IO、无跨 session 配额、启动 per>total 校验等仍未处理。默认 off 的 H1 原样（先判后放修复除外）。
 
+
+## Spill enabled 隔离 dev smoke（2026-12-21 07:16–07:18，通过配置接线验证）
+
+- 用 main f930a5b JAR，在隔离 Youer offline 25570 与 dev client 的 common config 临时追加 [multi_stream_spill] enabled=true, directory=lsf_quic/spool, per_stream_bytes=8388608, total_bytes=16777216；quick-join → W ~0.8s + left click → pause-menu Disconnect。
+- 双方日志均有 spill valve enabled: dir=... perStreamBytes=8388608, totalBytes=16777216；server/client relay clean：server inboundOrderedFrames=124/inboundDependencyFrames=4, client 680/4；双方 spill summary: appendedFrames=0, deliveredFrames=0, pendingBytes=0；退出 clean，无 relay error。
+- 证据 docs/evidence/phase4-spill-enabled-smoke.log + .png。**仅验证配置/wiring 在启用态不回归；本会话没有实际 spill（appended=0），真实 spill/高负载/多玩家/长时仍未验证**。配置已恢复备份，25570 已停，25565 PID21700 仍监听。
+

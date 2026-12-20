@@ -1,0 +1,18 @@
+=== Phase4 P1 spill valve enabled smoke (isolated Youer offline 25570; dev client) 2026-12-21 07:16–07:18 ===
+Build: main f930a5b, JAR 9,758,102 SHA 6E289F0B46A3CDC6C80371D3D11A36D1C2B3D99235E8BDDB96D5C7973AFBE65D
+Config: [multi_stream_spill] enabled=true, directory=lsf_quic/spool, per_stream_bytes=8388608, total_bytes=16777216 (temporary, restored after test).
+Actions: quick-join dev client; W ~0.8s + left click; pause-menu Disconnect.
+
+[07:17:47] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream relay lsf-quic-multi-server-1 spill valve enabled: dir=D:\lsfdc\Projects\Minecraft-QUIC\.research\youer-test\config\lsf_quic\spool\lsf-quic-spool-5771265316510356512, perStreamBytes=8388608, totalBytes=16777216
+[07:18:05] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream relay lsf-quic-multi-server-1 ended (clean): inboundOrderedFrames=124, inboundDependencyFrames=4
+[07:18:05] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream relay lsf-quic-multi-server-1 spill summary: appendedFrames=0, deliveredFrames=0, pendingBytes=0
+[07:18:05] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=592 inFrames=17; REALTIME outFrames=3 inFrames=74; INTERACTION outFrames=0 inFrames=1; ENTITY outFrames=10 inFrames=0; BULK outFrames=75 inFrames=32
+
+=== client log ===
+
+[07:17:47] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 spill valve enabled: dir=D:\lsfdc\Projects\Minecraft-QUIC\run\config\lsf_quic\spool\lsf-quic-spool-14384837334729313984, perStreamBytes=8388608, totalBytes=16777216
+[07:18:05] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 ended (clean): inboundOrderedFrames=680, inboundDependencyFrames=4
+[07:18:05] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 spill summary: appendedFrames=0, deliveredFrames=0, pendingBytes=0
+[07:18:05] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream session 1 for 127.0.0.1:25570 ended (closed); frames: CONTROL outFrames=17 inFrames=592; REALTIME outFrames=74 inFrames=3; INTERACTION outFrames=1 inFrames=0; ENTITY outFrames=0 inFrames=10; BULK outFrames=32 inFrames=75
+
+Result: both server and client relay started with spill valve enabled at the configured dir/quotas; clean session teardown with appendedFrames=0, deliveredFrames=0, pendingBytes=0, inbound dependency frames (server4/client4) and clean close. This verifies config/wiring and default-quota no-regression only; no actual spill occurred, so real spill/high-load/multiplayer/long-run not proven.
