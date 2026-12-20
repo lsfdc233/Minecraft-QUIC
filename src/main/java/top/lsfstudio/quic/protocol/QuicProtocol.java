@@ -13,6 +13,10 @@ public final class QuicProtocol {
      * Minecraft bytes (and vice versa).
      */
     public static final String ALPN_PACKET_V2 = "lsf-quic/2";
+    /** Phase 2D: same Frame v2 transport with five explicitly initialized logical streams. */
+    public static final String ALPN_MULTI_STREAM_V2 = "lsf-quic/3";
+    /** StreamInit (HANDSHAKE payload) version for Phase 2D. */
+    public static final int STREAM_INIT_VERSION = 1;
 
     private QuicProtocol() {
     }
