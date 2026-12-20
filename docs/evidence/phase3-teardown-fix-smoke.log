@@ -1,0 +1,32 @@
+=== Phase 3 teardown fix — clean Disconnect smoke (2D /3 and 2C /2) ===
+Build: code with ChannelInactive relay-deferral fix (uncommitted at smoke time); JAR 9,727,718 bytes SHA-256 1BD0F6E829A78F2A49271706B089E54C37A623C24BCEDB69F471B057097924FA
+Environment: isolated Youer 1.21.1-b85b26e0 127.0.0.1:25570 offline, 0 plugins; dev client runClientJoinTest; same server, config switched for 2C then restored to true/true.
+
+=== 2D multi-stream client (source .research/logs/client-phase3-teardownfix-2d.log) ===
+
+[00:23:37] [Server Connector #1/INFO] [lsf_quic/]: LSF QUIC multi-stream preflight ready for 127.0.0.1:25570 via ALPN lsf-quic/3; streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}
+[00:23:37] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream connected to 127.0.0.1:25570 via ALPN lsf-quic/3 (streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}); transport is now immutable for this session
+[00:23:42] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[00:24:08] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream session 1 for 127.0.0.1:25570 ended (closed); frames: CONTROL outFrames=17 inFrames=557; REALTIME outFrames=91 inFrames=4; INTERACTION outFrames=0 inFrames=0; ENTITY outFrames=0 inFrames=13; BULK outFrames=47 inFrames=94
+
+=== 2C packet-aware client (source .research/logs/client-phase3-teardownfix-2c.log) ===
+
+[00:25:32] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[00:25:35] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[00:25:56] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (closed)
+
+=== Server (source .research/youer-test/logs/latest.log; 2D session then 2C session) ===
+
+[00:23:38] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[00:23:41] [Server thread/INFO]: Dev加入了游戏
+[00:23:41] [Server thread/INFO]: Dev[/127.0.0.1:14577] logged in with entity id 1 at (5037.535076450244, -60.0, 5039.051049978781)
+[00:24:08] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=557 inFrames=17; REALTIME outFrames=4 inFrames=91; INTERACTION outFrames=0 inFrames=0; ENTITY outFrames=13 inFrames=0; BULK outFrames=94 inFrames=47
+[00:24:08] [Server thread/INFO]: Dev lost connection: 连接中断
+[00:24:08] [Server thread/INFO]: Dev退出了游戏
+[00:25:32] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[00:25:34] [Server thread/INFO]: Dev加入了游戏
+[00:25:34] [Server thread/INFO]: Dev[/127.0.0.1:47824] logged in with entity id 3 at (5037.535076450244, -60.0, 5039.051049978781)
+[00:25:56] [Server thread/INFO]: Dev lost connection: 连接中断
+[00:25:56] [Server thread/INFO]: Dev退出了游戏
+
+Result: 2D client session ended (closed) with NO download stream WARN and NO relay error; 2C client session ended (closed) — the old relay error label is gone for both. Screenshot verified return to Play Multiplayer after each Disconnect. Server group/player exit normal; 25565 PID 3688 untouched, 25570 stopped and test env restored.
