@@ -126,5 +126,15 @@
 - **promises**：被替换的旧写 promise 与新写 promise 在最终聚合帧完成后一起成功/失败；排空在 ctx executor 的下一turn执行（一遍 writeAndFlush 后事件循环批量内合并）；channel 关闭时失败 pending，不会挂 promise。
 - **容量**：`LsfPacketCoalescer` 默认 maxPendingFrames=1024（可构造覆写）；满时新 append 抛 IllegalStateException，但同 tail 替换仍允许。handler 容量32，满时先 flush 再重试，故不会无界。
 - **测试**：coalescer capacity 1；runtime registry shape 2；`LsfOutboundCoalescingTest` 3（同槽 seq2 合并且 seq3 接续；不同 entity/onGround 及 intervening S3 不合并保序；onGround 分槽）。全量 **174 tests / 33 suites / 0 failures**。
-- **边界**：登记只对 exact class；staging flush 在事件循环下一turn，只有同一turn内连续同槽 Rot 才可合并，真实游戏频率下收益小/未测得；**尚未有真实 Rot 合并实机证据（registry 初始化与 smoke 待最终 online 复跑）**；coalescing 不覆盖 epoch/重连清空（每 channel handler 独立，channel 结束自然失效；跨 reconnect 不会复用）。
+- **边界**：登记只对 exact class；staging flush 在事件循环下一turn，只有同一turn内连续同槽 Rot 才可合并，真实游戏频率下收益小/未测得；**§11 online smoke 的 solo superflat 未观察到任何 Rot staged/replaced 日志，真实合并收益未证**；coalescing 不覆盖 epoch/重连清空（每 channel handler 独立，channel 结束自然失效；跨 reconnect 不会复用）。
 - build：JAR 9,742,738 bytes SHA-256 F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6（未 clean，174 tests）。
+
+## 11. Phase 3.7 最新构建 online 正版 smoke（2026-12-21 01:56–01:59，通过）
+
+- 构建：`feature/phase-3.7-semantic-wiring` @ `8086977`（hot 链 + Rot pre-sequence staging），JAR 9,742,738 / SHA F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6；未 clean（最终 clean 待 §12/merge）。
+- 环境：非提权 PCL-CE `D:\minecraft\PCL2_CE_Release_x64 - 副本.exe`，正版 LiSFeDCo_，1.21.1-NeoForge_21.1.264；隔离 Youer b85b26e0 online-mode=true 25570，0 plugins，同 pin。
+- 操作：PCL 系统点击启动（shell AppActivate）→ 多人→服务器→加入；W ~0.9s + 左键（ServerboundSwingPacket → INTERACTION）→ pause-menu Disconnect → 退出游戏。
+- 结果：ALPN /3 五流；双方 cipher/compression skip；UUID 认证加入。server relay `ended (clean): inboundOrderedFrames=156, inboundDependencyFrames=4`；client relay `ended (clean): inboundOrderedFrames=697, inboundDependencyFrames=8`；client session `ended (closed)`，无 relay error。证明确实双向存在非零 dependency 且 clean teardown。
+- 双方均日志 `LSF QUIC coalescing registry: 1 production registration (net.minecraft...ClientboundMoveEntityPacket$Rot, CLIENTBOUND PLAY -> ENTITY_ROTATION_SNAPSHOT)`；但本 solo superflat 会话没有 `coalescing: staged/replaced` 日志 = 没有纯 Rot 快照经 staging，**未证明真实合并次数/收益**。
+- 25565 状态：本轮前 21700 在监听，测试结束清理后 21700 仍在监听（此轮未再次重启）。上一轮 01:38 的 3688→21700 自动重启事件见 §9。
+- 证据：`docs/evidence/phase3.7-online-final-smoke.log`、`phase3.7-online-final-smoke.png`。

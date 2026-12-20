@@ -1,0 +1,36 @@
+=== Phase 3.7 online-mode smoke — final dependency+coalescing build, 2026-12-21 01:56–01:59 ===
+Build: feature/phase-3.7-semantic-wiring @ 8086977, JAR 9,742,738 bytes SHA-256 F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6
+Client: non-elevated PCL-CE, account LiSFeDCo_ verified online, NeoForge 21.1.264 / Minecraft 1.21.1, 3 mods.
+Server: isolated Youer b85b26e0 online-mode=true 127.0.0.1:25570, 0 plugins, same pin.
+Action: quick PCL launch (system click after shell AppActivate), join selected server, W ~0.9s, left click (ServerboundSwingPacket -> INTERACTION), pause-menu Disconnect, quit game.
+
+=== PCL-launched client (latest.log), key lines ===
+
+[2112��2026 01:58:28.214] [Server Connector #1/INFO] [lsf_quic/]: LSF QUIC multi-stream preflight ready for 127.0.0.1:25570 via ALPN lsf-quic/3; streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}
+[2112��2026 01:58:28.218] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream connected to 127.0.0.1:25570 via ALPN lsf-quic/3 (streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}); transport is now immutable for this session
+[2112��2026 01:58:28.230] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC coalescing registry: 1 production registration (net.minecraft.network.protocol.game.ClientboundMoveEntityPacket$Rot, CLIENTBOUND PLAY -> ENTITY_ROTATION_SNAPSHOT)
+[2112��2026 01:58:29.451] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true (QUIC TLS supplies encryption)
+[2112��2026 01:58:30.866] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[2112��2026 01:58:54.361] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 ended (clean): inboundOrderedFrames=697, inboundDependencyFrames=8
+[2112��2026 01:58:54.362] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream session 1 for 127.0.0.1:25570 ended (closed); frames: CONTROL outFrames=20 inFrames=596; REALTIME outFrames=94 inFrames=5; INTERACTION outFrames=1 inFrames=0; ENTITY outFrames=0 inFrames=3; BULK outFrames=41 inFrames=93
+
+=== Isolated Youer server (.research/youer-test/logs/latest.log), key lines ===
+
+[01:58:28] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 accepted (context 1, source port 55789); streams=5
+[01:58:28] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC coalescing registry: 1 production registration (net.minecraft.network.protocol.game.ClientboundMoveEntityPacket$Rot, CLIENTBOUND PLAY -> ENTITY_ROTATION_SNAPSHOT)
+[01:58:28] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:55789 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[01:58:31] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC multi-stream: custom payload ClientboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=CLIENTBOUND)
+[01:58:33] [Server thread/INFO]: LiSFeDCo_加入了游戏
+[01:58:33] [Server thread/INFO]: LiSFeDCo_[/127.0.0.1:55789] logged in with entity id 1 at (-30.25582625063115, -60.0, 60.7224402666261)
+[01:58:54] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream relay lsf-quic-multi-server-1 ended (clean): inboundOrderedFrames=156, inboundDependencyFrames=4
+[01:58:54] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=596 inFrames=20; REALTIME outFrames=5 inFrames=94; INTERACTION outFrames=0 inFrames=1; ENTITY outFrames=3 inFrames=0; BULK outFrames=93 inFrames=41
+[01:58:54] [Server thread/INFO]: LiSFeDCo_ lost connection: 连接中断
+[01:58:54] [Server thread/INFO]: LiSFeDCo_退出了游戏
+
+Interpretation:
+- ALPN /3, streams=5, both sides skipped Minecraft cipher/compression; online UUID LiSFeDCo_ authenticated; joined.
+- Hot-chain dependencies exercised cleanly both ways: server relay inboundDependencyFrames=4 (client S0/S1/S2), client relay inboundDependencyFrames=8 (server S0/S1).
+- Disconnect: client relay and session ended (closed/clean); server relay ended (clean); no relay error.
+- Production coalescing registry initialized on BOTH sides with exactly 1 registration: exact ClientboundMoveEntityPacket$Rot, CLIENTBOUND PLAY -> ENTITY_ROTATION_SNAPSHOT.
+- No coalescing: staged/replaced INFO line occurred in this solo superflat run (no pure Rot snapshots observed); registry registration verified, real merge frequency/benefit remains unproven.
+- Live 25565 status at end to be checked separately.
