@@ -144,6 +144,7 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 
 ## 11. 实现进度（2026-12-20 22:20）
 
-- 已完成并通过单测：`StreamType` 默认 priority；`StreamInit` 25 字节 codec（`StreamInitTest`）；`LsfStreamContext` / `LsfStreamManager`（`LsfStreamManagerTest`）；`LsfPacketClassifier`（`LsfPacketClassifierTest`）；`LsfStreamRouter`（`LsfStreamRouterTest`）。本轮新增 27 个测试；全量 `gradlew test` 为 **76 tests，0 failures/errors**（2026-12-20 22:21）。
-- 尚未实现/接入：connection-aware server handler（同一 ApplicationProtocolConnection 的 per-connection group）、客户端 5 条 bidi stream 创建与等待全部 ACCEPT、PacketEncoder mixin/分类 hint/bundle 状态、5 条 stream 的 relay 与 backend 1:1 分组、ALPN `lsf-quic/3` 注册与配置开关、server max streams/connection buffer 默认值调整、多人/实机多流验收。
-- 因此 Phase 2D 目前只有协议与核心状态机/分类器，**尚未完成多流数据传输，不应视为验收通过**。
+- 已完成并通过单测：`StreamType` 默认 priority；`StreamInit` 25 字节 codec（`StreamInitTest`）；`LsfStreamContext` / `LsfStreamManager`（`LsfStreamManagerTest`）；`LsfPacketClassifier`（`LsfPacketClassifierTest`）；`LsfStreamRouter`（`LsfStreamRouterTest`）；`FrameInputStream` / `FrameStreams`（`FrameInputStreamTest`）；connection-aware `QuicServerTransport` 回调（`QuicServerTransport.ConnectionStreamHandler`）、`LsfServerStreamGroup`（StreamInit 五流 group handshake）、`QuicClientTransport.connectMultiStream` + `QuicMultiStreamSession`（`QuicMultiStreamIntegrationTest`，真实 Kwik UDP loopback、5 流 group、数据帧双向、序列 2 独立、第 6 流 REJECT）。
+- 全量 `gradlew test`（2026-12-20 22:26）：**81 tests，0 failures/errors**。新增 transport 集成测试已实机通过 Kwik 0.12.5 loopback（未进入 Minecraft 登录）。
+- 尚未实现/接入：`PacketEncoder` mixin / 分类 hint / bundle S0 状态机、Minecraft channel adapter 的多流分支（per-stream sequence + `LsfStreamRouter`）、5 条 stream 的 relay/backend 1:1 分组与 `QuicServerService` 接线、`QuicClientBridge` 多流预检分支、ALPN `lsf-quic/3` 注册与配置开关、server max streams/connection buffer 默认值调整、Minecraft Login/Config/Play 多流实机验收。
+- 因此 Phase 2D **尚未完成多流 Minecraft 数据传输，不应视为验收通过**。下一步先处理 PacketEncoder/bundle 与 Minecraft pipeline 适配，再接 bridge/service。
