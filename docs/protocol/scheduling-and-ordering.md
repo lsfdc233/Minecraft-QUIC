@@ -36,6 +36,15 @@
 - 2D teardown 仍保持：本地 EOF 是 clean initiator（必须等 queues+mailboxes 全空再 FIN 五个输出）；对端协调五流 FIN 在 500ms grace 内 clean；单流/部分 FIN 超时或异常 → fail。
 - **边界**：这是 WDRR 的准入/交接调度，不是严格线速调度：五个 writer 可以同时在不同 Kwik stream 上写，实际 wire interleaving 仍受 Kwik SendBuffer/拥塞控制影响。mailbox 容量、暂停门限和调度 weights 仍需实机/压力调优；目前没有实机或吞吐证据。**H1 高水位问题未改代码**：非 HOL 仅在 mailbox+队列有界缓冲内；超过约 3 MiB/流或 12 MiB/总后 upload 停读所有流。writer 超过默认固定 30s 的 stall watchdog 会通过 fail→remoteAbort 关闭会话（前提 abort 能解除阻塞；无配置项/无动态阈值），所以 H1 的“高水位连带停读”仍在，但不是永久无超时。接收端 ordering 已由 Phase 3.7 relay 接入（见 §3.7）；coalescing 仍未接入。
 
+### 2.3b Phase 4 P1：有界 per-stream spill valve（已实现，默认关闭）
+
+- 以上 §2.3 的 H1 描述在**默认关闭 spill**时仍成立（除先判后放修复）。`QuicConfig` common `[multi_stream_spill]`：`enabled=false`（默认）、`directory="lsf_quic/spool"`、`per_stream_bytes=8388608`、`total_bytes=16777216`；client/server `MultiStreamRelay.pump` 传 `QuicConfig.multiStreamSpillPolicy()`。
+- 启用后：upload 先判内存准入（`memoryAdmissible`，不再 offer 后判高水位）；若某流/总内存放不下该帧，则把已编码的 Frame wire bytes 追加到该流有界 spill 临时文件（记录含 12B 头），upload 继续读；每流/全 session 配额有界（记录计入配额）。`spill-refill` 线程按 FIFO 回填内存队列；对一条流一旦有未回填 spill，新帧只能续写 spill 尾部（sticky FIFO），不会越过队列中的老帧；不重分配/不改 sequence、dependency、coalescing、Minecraft pipeline。
+- `hasPendingOutbound` 计入 spill：本地 EOF 后必须等 spill+queues+mailboxes 全空才 FIN 五流；失败/正常退出 `finally` 关闭并删除本 session 的 spill 文件（明文临时数据，不恢复）。spill 配额满 → 回退旧行为暂停 upload（不丢帧、不 fail）；磁盘/IO/截断异常 → fail-closed。
+- 启用 spill 时 writer watchdog 改为**连接级无进展超时**（任一 writer 完成一帧刷新进度；仍有 pending 且全部流无进展 ≥ timeout 才 fail）；默认关闭时仍是原 per-writer 30s 语义。接收端 dependency timeout 5s 不变。
+- 先判后放修复：合法大帧在队列处于 [limit−wire, highwater) 时不再被 `REJECTED_STREAM_LIMIT` 关会话（等待或写入 spill）；原 relay hard-limit rejection 测试改写为 wait 用例；`LsfQueueManager.offer` 直调 rejection 语义保留。
+- 边界（未宣称解决）：只承诺 relay 自有内存+磁盘配额；Minecraft→loopback 的 Netty `ChannelOutboundBuffer` 仍可无界（`Connection.send` 不检查 isWritable）；5 流仍共享 QUIC 连接级 MAX_DATA/拥塞控制，入站仍单 localSocket+锁；无 server-wide spill 配额；尚无高负载/多玩家/长时/实机验收。测试：188 tests（35 类）通过，见 `docs/testing-phase4.md` §6.3。
+
 ## 3. Backpressure / 队列（3.3）
 
 - `LsfQueueManager`（3.3 纯核心已实现）：五条 per-stream 队列；按**编码后 wire bytes** 计并保留帧数/age 诊断。默认草案每流 4 MiB、总 16 MiB（constructor 可配，要求 total ≥ per-stream；5 条流共享总预算）；`offer` 在超限时返回 REJECTED_FRAME_TOO_LARGE / REJECTED_STREAM_LIMIT / REJECTED_TOTAL_LIMIT 且不修改队列；不静默丢弃。
@@ -102,9 +111,9 @@
 
 ## 6. 验收与边界（§5.7）
 
-- 目标（部分未达成/未验收）：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞（**仅限有界缓冲内，见 H1；高水位后停读全部流，未达验收**）、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验（核心已有）、跨 Stream 依赖（未接线）、高负载游戏状态一致（未验收）。
+- 目标（部分未达成/未验收）：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞（**默认仅限有界缓冲内，见 H1；Phase 4 P1 启用 `multi_stream_spill` 后单流内存高水位转有界 spill，配额满仍回退暂停；高负载/实机未验收**）、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验（核心已有）、跨 Stream 依赖（未接线）、高负载游戏状态一致（未验收）。
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
-- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、coalescing、连续 MAX_DATA 事件或高负载/长时/多玩家验证；接收端 ordering 已在 Phase 3.7 接入 hot 流因果链（见 §3.7）。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。H1：持续阻塞 writer + 高水位会停读全部 upload；writer 有默认 30s stall watchdog（fail→remoteAbort，必要前提是 abort 能解除 writer 阻塞），在超时前仍全部停读，不能称为严格非 HOL。
+- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、coalescing、连续 MAX_DATA 事件或高负载/长时/多玩家验证；接收端 ordering 已在 Phase 3.7 接入 hot 流因果链（见 §3.7）。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。H1（默认配置）：持续阻塞 writer + 高水位会停读全部 upload；writer 有默认 30s stall watchdog（fail→remoteAbort，必要前提是 abort 能解除 writer 阻塞），在超时前仍全部停读，不能称为严格非 HOL。Phase 4 P1 已实现默认关闭的有界 per-stream spill valve（§2.3b）：启用后解除 relay upload 的单流高水位连带停读（直到 spill 配额），spill 模式 watchdog 改连接级无进展；仍未做高负载/多玩家/长时/实机验收。
 
 ## 7. 已交付纯核心（3.2 + 3.3 + 3.4 + 3.5，2026-12-20 晚）
 

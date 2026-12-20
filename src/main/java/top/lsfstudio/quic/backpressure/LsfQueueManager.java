@@ -81,7 +81,21 @@ public final class LsfQueueManager {
         } catch (FrameFormatException e) {
             throw new IllegalArgumentException("Frame cannot be encoded: " + e.getMessage(), e);
         }
+        return offerEncoded(frame, encoded, System.nanoTime());
+    }
+
+    /**
+     * Adds an already-encoded frame with its original enqueue timestamp. The relay uses this
+     * after a pre-admission check and to refill spill records without re-encoding or losing
+     * queue age. Limit checks and state mutation are identical to {@link #offer(Frame)}.
+     */
+    public synchronized OfferResult offerEncoded(Frame frame, byte[] encoded, long enqueueNanos) {
+        Objects.requireNonNull(frame, "frame");
+        Objects.requireNonNull(encoded, "encoded");
         long wireSize = encoded.length;
+        if (wireSize == 0) {
+            throw new IllegalArgumentException("encoded frame must not be empty");
+        }
         if (wireSize > perStreamLimitBytes) {
             return OfferResult.REJECTED_FRAME_TOO_LARGE;
         }
@@ -94,7 +108,7 @@ public final class LsfQueueManager {
         if (totalAfter > totalLimitBytes) {
             return OfferResult.REJECTED_TOTAL_LIMIT;
         }
-        queues.get(type).addLast(new LsfQueuedFrame(frame, encoded, System.nanoTime()));
+        queues.get(type).addLast(new LsfQueuedFrame(frame, encoded, enqueueNanos));
         queuedBytes.put(type, streamAfter);
         totalQueuedBytes = totalAfter;
         totalQueuedFrames++;

@@ -11,7 +11,7 @@
 - 现有 transport 集成测试新增 kind 断言（pin/scope→PIN_MISMATCH、silent timeout→QUIC_TIMEOUT、ALPN→实际 QUIC_TIMEOUT）；全量 175 tests 仍全过（测试方法数未变）。
 - 尚未完成：更多准确分类（真实 no-listener/alpn/protocol mismatch）、malformed/恶意 Frame fuzz、故障注入矩阵。
 
-## 6.3 非阻塞发送/H1 调研（未实现）
+## 6.3 非阻塞发送/H1（调研 → P1 已实现，默认关闭）
 
 - 查 Kwik 0.12.5 源码：`StreamOutputStream` 只暴露阻塞 `OutputStream.write`，`flush()` 是 no-op；内部 `SendBuffer` 固定约 50KiB，写满时 `notFull.await()` 阻塞；`SendBuffer.getAvailableBytes()/getMaxSize()` 是 public 但 `StreamOutputStreamImpl.sendBuffer` 为 private，需反射才能读；无公开 nonblocking write API。
 - 当前 H1 的根因是单 loopback source reader 在总高水位时停读所有流；仅加 SendBuffer 可用量探测不能解除此耦合。可行大方向：per-stream source/queue 或 outbound adapter 直接分流到每流有界 staging + 事件驱动 flush；不能引入无界队列。
@@ -24,5 +24,16 @@
 - 测试计数：175→177（该测试类 2 个 @Test：随机/ hostile 5000 输入、合法帧全截断）。
 ## H1/非阻塞第一阶段设计（2026-12-21 06:56，subagent phase4-architect）
 
-- 详细设计：docs/research/phase4-nonblocking-design.md。推荐 P1：relay 内有界 per-stream spill valve（高水位时把该流已编码帧追加到有界临时文件，refill FIFO 回填；默认关闭，配置启用；配额满退回现有暂停）。另指出 upload offer 后才判高水位的相邻缺陷：在 [limit−wire, highwater) 时合法最大帧会被 REJECTED_STREAM_LIMIT fail 会话，P1 应先判后放并改写 hard-limit 测试。现实边界：Minecraft Connection.send 不检查 isWritable/Netty outbound 可无界，relay 有界只承诺自有内存+磁盘；30s writer-stall watchdog 需改连接级无进展超时；QUIC 连接级 MAX_DATA/共享拥塞与单 inbound localSocket 锁不在 P1 修复范围。P1 尚未实现。
+- 详细设计：docs/research/phase4-nonblocking-design.md。推荐 P1：relay 内有界 per-stream spill valve（高水位时把该流已编码帧追加到有界临时文件，refill FIFO 回填；默认关闭，配置启用；配额满退回现有暂停）。另指出 upload offer 后才判高水位的相邻缺陷：在 [limit−wire, highwater) 时合法最大帧会被 REJECTED_STREAM_LIMIT fail 会话，P1 应先判后放并改写 hard-limit 测试。现实边界：Minecraft Connection.send 不检查 isWritable/Netty outbound 可无界，relay 有界只承诺自有内存+磁盘；30s writer-stall watchdog 需改连接级无进展超时；QUIC 连接级 MAX_DATA/共享拥塞与单 inbound localSocket 锁不在 P1 修复范围。P1 实现见下节（已实现，默认关闭）。
+
+### P1 实现（2026-12-21，shared task task-19，branch feature/phase4-spill-valve）
+
+- 新增 `LsfSpillPolicy`（默认 `disabled()`；enabled 校验 perStream/total）与 `LsfStreamSpill`（每 session 临时目录、5 lane 懒惰文件、`[int wireLen][wire bytes][long enqueueNanos]` FIFO、每流/总配额、`close()` 删除文件与目录；IO/截断 fail-closed）。纯 Java 单测 `LsfStreamSpillTest` 4 个（FIFO/配额/close 清理/截断 fail/校验）。
+- `LsfQueueManager.offerEncoded(frame, wire, enqueueNanos)`：供 relay 复用已编码 wire 并保留原入队时间；`offer(Frame)` 语义/限制不变。
+- `MultiStreamRelay`：upload 改**先判后放**（`memoryAdmissible`，不再 offer 后判高水位）；内存高水位/硬限放不下时启用 spill → `tryAppend`（sticky per-stream FIFO：有未回填 spill 时同流新帧只能进 spill）；新 `spill-refill` 线程按 FIFO 回填内存队列；`hasPendingOutbound` 计入 spill（scheduler/writer/watchdog/本地 EOF 的 FIN 全部等 spill 清空）；`finally` 关闭 spill；新 overload 接 `LsfSpillPolicy`。
+- `QuicConfig` common 新 `[multi_stream_spill]`：`enabled=false`、`directory="lsf_quic/spool"`、`per_stream_bytes=8388608`、`total_bytes=16777216`；client/server 的 `MultiStreamRelay.pump` 调用传 `QuicConfig.multiStreamSpillPolicy()`。**默认关闭**。
+- watchdog：**spill 开启时** writer-stall 改为连接级“outbound 无进展”超时（任一 writer 完成一帧刷新进度；所有流无进展且仍有 pending 才 fail）；默认关闭时保持原 per-writer 30s 语义。新增两个 spill-mode watchdog 测试。
+- 准入前检查修复了设计稿 §0-4 的相邻缺陷：合法大帧在队列处于 [limit−wire, highwater) 时不再被 `REJECTED_STREAM_LIMIT` 关会话，而是等待/溢写；原 `queueHardLimitRejectionFailsSessionAndInvokesRemoteAbort` 改写为 `validLargeFrameNearWatermarkWaitsForDrainInsteadOfRejectingSession`（有意的行为修正；QueueManager 直接 rejection 语义保留）。
+- 测试：`LsfStreamSpillTest`、`MultiStreamRelayTest`（新增/改写：T1 spill 开启 BULK 阻塞下 REALTIME 通过；T2 sticky/refill 反复跨边界 FIFO 恰好一次；T3 spill 配额满回退暂停不丢；T4 先判后放；T5 本地 EOF spill drain 后 FIN；T6 运行期 spill append IO 失败 fail-closed 清理；W1 spill 模式 watchdog 容忍单流阻塞/全无进展仍 fail）全部通过；全量 **188 个 JUnit 测试**（35 个测试类）通过；未运行高负载/多玩家/长时/实机（未做性能验收）。
+- 未完成/边界：未做 server-wide 全局 spill 配额（当前仅 per-session 每流/总配额）；spill 文件为明文临时数据，依赖用户私有目录与 close 清理（崩溃残留不恢复）；spill 配额满仍退回暂停 upload（不丢、不 fail）；真实磁盘满/IO 异常只以目录删除后的 append IOException 确定性覆盖；未做 SendBuffer probe/per-stream source/outbound direct；上游 Netty 无界、QUIC MAX_DATA/入站锁残余耦合与默认关闭时 H1 原样不变，均未宣称解决。
 

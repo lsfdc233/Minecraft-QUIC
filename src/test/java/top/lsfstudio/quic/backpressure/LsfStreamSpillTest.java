@@ -1,0 +1,124 @@
+package top.lsfstudio.quic.backpressure;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import top.lsfstudio.quic.protocol.v2.StreamType;
+
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Pure-Java tests for the bounded per-stream spill files used by the Phase 4 P1 valve. */
+class LsfStreamSpillTest {
+
+    @Test
+    void appendPeekPollPreserveFifoAndEnforceBothQuotas(@TempDir Path tempDir) throws Exception {
+        long recordSize = LsfStreamSpill.recordSize(8);
+        LsfSpillPolicy policy = LsfSpillPolicy.enabled(tempDir, recordSize * 2, recordSize * 3);
+        byte[] a = {1, 2, 3, 4, 5, 6, 7, 8};
+        byte[] b = {9, 8, 7, 6, 5, 4, 3, 2};
+        Path sessionDir;
+        try (LsfStreamSpill spill = LsfStreamSpill.open(policy, 64)) {
+            sessionDir = spill.sessionDirectory();
+            assertTrue(Files.isDirectory(sessionDir));
+            assertEquals(LsfStreamSpill.AppendResult.APPENDED, spill.tryAppend(StreamType.BULK, a, 100L));
+            assertEquals(LsfStreamSpill.AppendResult.APPENDED, spill.tryAppend(StreamType.BULK, b, 200L));
+            assertEquals(LsfStreamSpill.AppendResult.PER_STREAM_QUOTA, spill.tryAppend(StreamType.BULK, a, 300L));
+            assertEquals(LsfStreamSpill.AppendResult.APPENDED, spill.tryAppend(StreamType.REALTIME, b, 400L));
+            assertEquals(LsfStreamSpill.AppendResult.TOTAL_QUOTA, spill.tryAppend(StreamType.ENTITY, a, 500L));
+            assertTrue(spill.hasPending(StreamType.BULK));
+            assertEquals(recordSize * 2, spill.pendingBytes(StreamType.BULK));
+            assertEquals(recordSize * 3, spill.totalPendingBytes());
+            assertEquals(8, spill.peekNextWireLength(StreamType.BULK));
+
+            LsfStreamSpill.Record first = spill.poll(StreamType.BULK);
+            assertArrayEquals(a, first.wireBytes());
+            assertEquals(100L, first.enqueueNanos());
+            assertEquals(recordSize, spill.pendingBytes(StreamType.BULK));
+            assertEquals(recordSize * 2, spill.totalPendingBytes());
+            // Polling the oldest record frees exactly one record of total quota.
+            assertEquals(LsfStreamSpill.AppendResult.APPENDED, spill.tryAppend(StreamType.ENTITY, a, 600L));
+
+            LsfStreamSpill.Record second = spill.poll(StreamType.BULK);
+            assertArrayEquals(b, second.wireBytes());
+            assertEquals(200L, second.enqueueNanos());
+            assertFalse(spill.hasPending(StreamType.BULK));
+            assertEquals(-1, spill.peekNextWireLength(StreamType.BULK));
+            assertNull(spill.poll(StreamType.BULK));
+
+            LsfStreamSpill.Record realtime = spill.poll(StreamType.REALTIME);
+            assertArrayEquals(b, realtime.wireBytes());
+            assertEquals(400L, realtime.enqueueNanos());
+            LsfStreamSpill.Record entity = spill.poll(StreamType.ENTITY);
+            assertArrayEquals(a, entity.wireBytes());
+            assertEquals(600L, entity.enqueueNanos());
+            assertNull(spill.poll(StreamType.ENTITY));
+            assertEquals(0L, spill.totalPendingBytes());
+            assertEquals(4L, spill.appendedFrames());
+            assertEquals(4L, spill.deliveredFrames());
+            assertEquals(recordSize * 4, spill.appendedBytes());
+            assertEquals(recordSize * 4, spill.deliveredBytes());
+        }
+        assertFalse(Files.exists(sessionDir), "close must remove the session spill directory");
+    }
+
+    @Test
+    void closeDeletesFilesAndRejectsFurtherAppendOrPoll(@TempDir Path tempDir) throws Exception {
+        LsfSpillPolicy policy = LsfSpillPolicy.enabled(tempDir, 1024, 2048);
+        LsfStreamSpill spill = LsfStreamSpill.open(policy, 64);
+        Path sessionDir = spill.sessionDirectory();
+        assertTrue(sessionDir.startsWith(tempDir));
+        assertEquals(LsfStreamSpill.AppendResult.APPENDED,
+                spill.tryAppend(StreamType.BULK, new byte[]{1, 2, 3}, 42L));
+        try (var entries = Files.list(sessionDir)) {
+            assertEquals(1L, entries.count(), "one lane file must exist after the first append");
+        }
+        spill.close();
+        assertFalse(Files.exists(sessionDir), "close must delete lane files and the session directory");
+        spill.close(); // idempotent
+        assertThrows(IOException.class, () -> spill.tryAppend(StreamType.BULK, new byte[]{1}, 1L));
+        assertThrows(IOException.class, () -> spill.poll(StreamType.BULK));
+    }
+
+    @Test
+    void truncatedRecordHeaderFailsClosed(@TempDir Path tempDir) throws Exception {
+        LsfSpillPolicy policy = LsfSpillPolicy.enabled(tempDir, 1024, 2048);
+        try (LsfStreamSpill spill = LsfStreamSpill.open(policy, 64)) {
+            assertEquals(LsfStreamSpill.AppendResult.APPENDED,
+                    spill.tryAppend(StreamType.BULK, new byte[8], 1L));
+            Path laneFile;
+            try (var entries = Files.list(spill.sessionDirectory())) {
+                laneFile = entries.findFirst().orElseThrow();
+            }
+            try (RandomAccessFile corrupted = new RandomAccessFile(laneFile.toFile(), "rw")) {
+                corrupted.setLength(4);
+            }
+            assertThrows(IOException.class, () -> spill.peekNextWireLength(StreamType.BULK));
+            assertThrows(IOException.class, () -> spill.poll(StreamType.BULK));
+        }
+    }
+
+    @Test
+    void policyAndWireLengthValidation(@TempDir Path tempDir) throws Exception {
+        assertFalse(LsfSpillPolicy.disabled().enabled());
+        assertThrows(IllegalArgumentException.class, () -> LsfSpillPolicy.enabled(tempDir, 10, 5));
+        assertThrows(IllegalArgumentException.class, () -> LsfSpillPolicy.enabled(tempDir, 0, 5));
+        assertThrows(IllegalArgumentException.class,
+                () -> LsfStreamSpill.open(LsfSpillPolicy.disabled(), 8));
+        try (LsfStreamSpill spill = LsfStreamSpill.open(LsfSpillPolicy.enabled(tempDir, 1024, 2048), 8)) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> spill.tryAppend(StreamType.BULK, new byte[9], 1L));
+            assertThrows(IllegalArgumentException.class,
+                    () -> spill.tryAppend(StreamType.BULK, new byte[0], 1L));
+            assertEquals(20L, LsfStreamSpill.recordSize(8));
+        }
+    }
+}

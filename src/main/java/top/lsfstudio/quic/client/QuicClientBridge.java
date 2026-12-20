@@ -325,7 +325,8 @@ public final class QuicClientBridge {
                         outputs,
                         active.limits(),
                         () -> active.close(RELAY_ERROR, "client multi-stream relay failed"),
-                        "lsf-quic-multi-client-" + id
+                        "lsf-quic-multi-client-" + id,
+                        QuicConfig.multiStreamSpillPolicy()
                 );
                 LOGGER.info("LSF QUIC multi-stream session {} for {}:{} ended ({}); frames: {}", id, target.host(), target.port(),
                         failed ? "relay error" : "closed", active.manager().summary());

@@ -6,6 +6,8 @@ import top.lsfstudio.quic.backpressure.LsfBackpressureController;
 import top.lsfstudio.quic.backpressure.LsfFlowController;
 import top.lsfstudio.quic.backpressure.LsfQueuedFrame;
 import top.lsfstudio.quic.backpressure.LsfQueueManager;
+import top.lsfstudio.quic.backpressure.LsfSpillPolicy;
+import top.lsfstudio.quic.backpressure.LsfStreamSpill;
 import top.lsfstudio.quic.ordering.LsfDependencyTracker;
 import top.lsfstudio.quic.ordering.LsfFrameRef;
 import top.lsfstudio.quic.ordering.LsfPacketOrderingManager;
@@ -83,7 +85,19 @@ public final class MultiStreamRelay {
                                Runnable remoteAbort,
                                String threadName) {
         return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
-                DEFAULT_WRITER_STALL_TIMEOUT);
+                DEFAULT_WRITER_STALL_TIMEOUT, LsfSpillPolicy.disabled());
+    }
+
+    /** Phase 4 P1 overload: production callers pass the configured (default-disabled) spill policy. */
+    public static boolean pump(Socket local,
+                               Map<StreamType, FrameInputStream> remoteReaders,
+                               Map<StreamType, OutputStream> remoteOutputs,
+                               ProtocolLimits limits,
+                               Runnable remoteAbort,
+                               String threadName,
+                               LsfSpillPolicy spillPolicy) {
+        return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
+                DEFAULT_WRITER_STALL_TIMEOUT, spillPolicy);
     }
 
     /** Package-private overload allowing deterministic short writer-stall timeout tests. */
@@ -94,12 +108,26 @@ public final class MultiStreamRelay {
                         Runnable remoteAbort,
                         String threadName,
                         Duration writerStallTimeout) {
+        return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
+                writerStallTimeout, LsfSpillPolicy.disabled());
+    }
+
+    /** Package-private overload for deterministic spill + writer-stall timeout tests. */
+    static boolean pump(Socket local,
+                        Map<StreamType, FrameInputStream> remoteReaders,
+                        Map<StreamType, OutputStream> remoteOutputs,
+                        ProtocolLimits limits,
+                        Runnable remoteAbort,
+                        String threadName,
+                        Duration writerStallTimeout,
+                        LsfSpillPolicy spillPolicy) {
         Objects.requireNonNull(local, "local");
         Objects.requireNonNull(remoteReaders, "remoteReaders");
         Objects.requireNonNull(remoteOutputs, "remoteOutputs");
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(threadName, "threadName");
         Objects.requireNonNull(writerStallTimeout, "writerStallTimeout");
+        Objects.requireNonNull(spillPolicy, "spillPolicy");
         if (writerStallTimeout.isZero() || writerStallTimeout.isNegative()) {
             throw new IllegalArgumentException("writerStallTimeout must be positive");
         }
@@ -117,8 +145,6 @@ public final class MultiStreamRelay {
         AtomicBoolean localInputDone = new AtomicBoolean(false);
         AtomicInteger remoteEofCount = new AtomicInteger();
         AtomicBoolean remoteEofWatchdogStarted = new AtomicBoolean(false);
-        int threadCount = 1 + 1 + 1 + 1 + StreamType.values().length + StreamType.values().length; // upload + scheduler + writer stall watchdog + ordering timeout watchdog + 5 writers + 5 downloads
-        CountDownLatch finished = new CountDownLatch(threadCount);
         OutputStream localOut;
         try {
             localOut = local.getOutputStream();
@@ -128,6 +154,25 @@ public final class MultiStreamRelay {
             runQuietly(abort);
             return true;
         }
+
+        LsfStreamSpill openedSpill = null;
+        if (spillPolicy.enabled()) {
+            try {
+                openedSpill = LsfStreamSpill.open(spillPolicy, limits.maxFrameSize());
+                LOGGER.info("LSF QUIC multi-stream relay {} spill valve enabled: dir={}, perStreamBytes={}, totalBytes={}",
+                        threadName, openedSpill.sessionDirectory(), spillPolicy.perStreamBytes(), spillPolicy.totalBytes());
+            } catch (IOException | RuntimeException spillOpenFailure) {
+                LOGGER.warn("LSF QUIC multi-stream relay {} could not open spill valve: {}",
+                        threadName, spillOpenFailure.toString(), spillOpenFailure);
+                closeQuietly(local);
+                runQuietly(abort);
+                return true;
+            }
+        }
+        final LsfStreamSpill spill = openedSpill;
+        int threadCount = 1 + 1 + 1 + 1 + StreamType.values().length + StreamType.values().length
+                + (spill != null ? 1 : 0); // upload + scheduler + 2 watchdogs + 5 writers + 5 downloads + optional spill refill
+        CountDownLatch finished = new CountDownLatch(threadCount);
 
         // Custom ProtocolLimits may allow a frame larger than the stream queue budget. The
         // relay must at least be able to queue one valid maximum-size frame (fail closed only
@@ -150,6 +195,10 @@ public final class MultiStreamRelay {
         AtomicInteger downloadsDone = new AtomicInteger();
         AtomicLong inboundDependencyFrames = new AtomicLong();
         AtomicLong inboundDeliveredFrames = new AtomicLong();
+        // Phase 4 P1: when the spill valve is enabled, writer-stall detection is connection-wide
+        // "no outbound progress" rather than per-writer elapsed time, so a slow stream sitting on
+        // legitimate QUIC backpressure does not fail the whole session while other streams progress.
+        AtomicLong lastOutboundProgressNanos = new AtomicLong(System.nanoTime());
         EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes = new EnumMap<>(StreamType.class);
         EnumMap<StreamType, Long> mailboxBytes = new EnumMap<>(StreamType.class);
         EnumMap<StreamType, Long> writeStartedNanos = new EnumMap<>(StreamType.class);
@@ -169,7 +218,8 @@ public final class MultiStreamRelay {
             }
         };
 
-        // ---- Upload reader: local Frame v2 stream -> byte-bounded per-stream queues (never QUIC IO). ----
+        // ---- Upload reader: local Frame v2 stream -> per-stream memory queues, with an optional
+        // bounded spill valve. It still never performs QUIC IO. ----
         Thread upload = Thread.ofPlatform().daemon().name(threadName + "-upload").unstarted(() -> {
             try {
                 FrameInputStream localIn = new FrameInputStream(local.getInputStream(), limits);
@@ -182,29 +232,60 @@ public final class MultiStreamRelay {
                         throw new IOException("Multi-stream relay only forwards MINECRAFT_PACKET frames, got "
                                 + frame.frameType());
                     }
-                    LsfQueueManager.OfferResult result = queues.offer(frame);
-                    if (result != LsfQueueManager.OfferResult.ACCEPTED) {
-                        LOGGER.warn("LSF QUIC multi-stream relay {} outbound queue rejected {}: {}",
-                                threadName, frame.streamType(), result);
-                        throw new IOException("Outbound queue rejected frame: " + result);
-                    }
+                    byte[] wire = FrameCodec.encode(frame, limits);
+                    StreamType frameType = frame.streamType();
+                    boolean admitted = false;
                     synchronized (lock) {
-                        lock.notifyAll(); // wake the scheduler for the new queue head
-                        while (!failed.get()
-                                && (queues.queuedBytes(frame.streamType()) >= backpressure.perStreamHighWatermarkBytes()
-                                || queues.totalQueuedBytes() >= backpressure.totalHighWatermarkBytes())) {
-                            // Stop reading the loopback socket until writers drain below the high watermark;
-                            // this is cooperative backpressure to the Minecraft pipeline, not a silent drop.
-                            lock.wait(50L);
+                        while (!failed.get() && !admitted) {
+                            long now = System.nanoTime();
+                            // Sticky per-stream FIFO: while older frames of this stream are in the
+                            // spill file, newer frames must join the spill tail, even if the memory
+                            // queue has room again. Refill only appends to the memory-queue tail.
+                            if (spill != null && spill.hasPending(frameType)) {
+                                if (spill.tryAppend(frameType, wire, now) == LsfStreamSpill.AppendResult.APPENDED) {
+                                    admitted = true;
+                                } else {
+                                    lock.wait(50L); // spill quota full: fall back to pausing upload
+                                }
+                                continue;
+                            }
+                            // Pre-admission check (before offer): a frame only goes to memory when it
+                            // fits the soft watermarks and hard limits. An empty stream/total may admit
+                            // one oversized-but-valid frame, preserving the old single-frame progress.
+                            if (memoryAdmissible(frameType, wire.length, queues, backpressure)) {
+                                LsfQueueManager.OfferResult result = queues.offerEncoded(frame, wire, now);
+                                if (result != LsfQueueManager.OfferResult.ACCEPTED) {
+                                    LOGGER.warn("LSF QUIC multi-stream relay {} outbound queue rejected {}: {}",
+                                            threadName, frameType, result);
+                                    throw new IOException("Outbound queue rejected frame: " + result);
+                                }
+                                admitted = true;
+                            } else if (spill != null) {
+                                if (spill.tryAppend(frameType, wire, now) == LsfStreamSpill.AppendResult.APPENDED) {
+                                    admitted = true;
+                                } else {
+                                    lock.wait(50L); // per-stream/total spill quota full: pause upload
+                                }
+                            } else {
+                                // Spill disabled: keep this frame on the upload thread's stack (at most
+                                // one maxFrameSize), wait for writers to drain, then re-check admission.
+                                lock.wait(50L);
+                            }
                         }
+                        if (admitted) {
+                            lock.notifyAll(); // wake scheduler / spill refill
+                        }
+                    }
+                    if (!admitted) {
+                        break; // failed while waiting
                     }
                 }
                 localEof.set(true);
                 synchronized (lock) {
                     localInputDone.set(true);
                     lock.notifyAll();
-                    // Do not FIN any stream until every queued frame handed to a writer was written.
-                    while (!failed.get() && hasPendingOutbound(queues, mailboxes)) {
+                    // Do not FIN any stream until every queued, mailed or spilled frame was written.
+                    while (!failed.get() && hasPendingOutbound(queues, mailboxes, spill)) {
                         lock.wait(50L);
                     }
                 }
@@ -237,7 +318,7 @@ public final class MultiStreamRelay {
                 while (true) {
                     synchronized (lock) {
                         while (!failed.get()) {
-                            if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes)) {
+                            if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes, spill)) {
                                 return;
                             }
                             EnumMap<StreamType, Integer> candidates = new EnumMap<>(StreamType.class);
@@ -299,7 +380,7 @@ public final class MultiStreamRelay {
                                         // After local EOF the scheduler may still need to move queued
                                         // frames into this mailbox; only exit once ALL outbound work is gone.
                                         if (failed.get() || (localInputDone.get()
-                                                && !hasPendingOutbound(queues, mailboxes))) {
+                                                && !hasPendingOutbound(queues, mailboxes, spill))) {
                                             return;
                                         }
                                         lock.wait(50L);
@@ -314,6 +395,7 @@ public final class MultiStreamRelay {
                                 target.write(entry.wireBytes()); // blocking allowed for THIS stream only
                                 target.flush();
                                 synchronized (lock) {
+                                    lastOutboundProgressNanos.set(System.nanoTime());
                                     writeStartedNanos.put(type, 0L);
                                     mailboxes.get(type).pollFirst();
                                     long remaining = mailboxBytes.get(type) - entry.wireSize();
@@ -336,6 +418,70 @@ public final class MultiStreamRelay {
                         }
                     });
             writers[type.ordinal()] = writer;
+        }
+
+        // ---- Spill refill: move FIFO records from the bounded spill files back into the memory
+        // queues whenever admission fits. Only exists when the spill valve is enabled. ----
+        Thread spillRefill = null;
+        if (spill != null) {
+            spillRefill = Thread.ofPlatform().daemon().name(threadName + "-spill-refill").unstarted(() -> {
+                try {
+                    while (true) {
+                        boolean didWork = false;
+                        synchronized (lock) {
+                            if (failed.get()) {
+                                return;
+                            }
+                            if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes, spill)) {
+                                return;
+                            }
+                            for (StreamType type : StreamType.values()) {
+                                if (!spill.hasPending(type)) {
+                                    continue;
+                                }
+                                int nextWireLength = spill.peekNextWireLength(type);
+                                if (nextWireLength < 0
+                                        || !memoryAdmissible(type, nextWireLength, queues, backpressure)) {
+                                    continue;
+                                }
+                                LsfStreamSpill.Record record = spill.poll(type);
+                                if (record == null) {
+                                    continue;
+                                }
+                                Frame restored;
+                                try {
+                                    restored = FrameCodec.decode(record.wireBytes(), limits);
+                                } catch (FrameFormatException e) {
+                                    throw new IOException("Cannot decode spilled frame: " + e.getMessage(), e);
+                                }
+                                if (restored.frameType() != FrameType.MINECRAFT_PACKET
+                                        || restored.streamType() != type) {
+                                    throw new IOException("Spilled frame does not match lane " + type + ": " + restored);
+                                }
+                                LsfQueueManager.OfferResult accepted = queues.offerEncoded(
+                                        restored, record.wireBytes(), record.enqueueNanos());
+                                if (accepted != LsfQueueManager.OfferResult.ACCEPTED) {
+                                    throw new IOException("Spill refill rejected by queue: " + accepted);
+                                }
+                                didWork = true;
+                            }
+                            if (didWork) {
+                                lock.notifyAll(); // scheduler sees a new queue head; upload quota waiters wake
+                            } else {
+                                lock.wait(20L); // also woken early when writers/scheduler drain memory
+                            }
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    fail.run();
+                } catch (Throwable t) {
+                    LOGGER.warn("LSF QUIC multi-stream relay {} spill refill failed: {}", threadName, t.toString(), t);
+                    fail.run();
+                } finally {
+                    finished.countDown();
+                }
+            });
         }
 
         // ---- Downloads: unchanged 2D ordering/teardown behavior for remote -> local frames. ----
@@ -456,6 +602,27 @@ public final class MultiStreamRelay {
                     synchronized (lock) {
                         while (!failed.get()) {
                             long now = System.nanoTime();
+                            if (spill != null) {
+                                // P1 spill mode: blocked-on-backpressure writers are legitimate while
+                                // some other writer keeps completing frames. Fail only when outbound work
+                                // remains and no writer has made progress for the whole timeout window.
+                                boolean pendingOutbound = hasPendingOutbound(queues, mailboxes, spill);
+                                if (pendingOutbound) {
+                                    long noProgressNanos = now - lastOutboundProgressNanos.get();
+                                    if (noProgressNanos >= writerStallNanos) {
+                                        LOGGER.warn("LSF QUIC multi-stream relay {} outbound made no progress for {} ms (limit {} ms); closing session",
+                                                threadName, noProgressNanos / 1_000_000L, writerStallNanos / 1_000_000L);
+                                        fail.run();
+                                        return;
+                                    }
+                                }
+                                if (localInputDone.get() && !pendingOutbound) {
+                                    return;
+                                }
+                                lock.wait(50L);
+                                continue;
+                            }
+                            // Default (spill disabled): pre-P1 per-writer timeout, unchanged.
                             StreamType stalled = null;
                             long longest = 0L;
                             for (StreamType type : StreamType.values()) {
@@ -475,7 +642,7 @@ public final class MultiStreamRelay {
                                 fail.run();
                                 return;
                             }
-                            if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes)) {
+                            if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes, spill)) {
                                 return;
                             }
                             lock.wait(50L);
@@ -533,6 +700,9 @@ public final class MultiStreamRelay {
             orderingTimeoutWatchdog.start();
             stallWatchdog.start();
             schedulerThread.start();
+            if (spillRefill != null) {
+                spillRefill.start();
+            }
             for (Thread writer : writers) {
                 writer.start();
             }
@@ -543,6 +713,10 @@ public final class MultiStreamRelay {
             finished.await();
             LOGGER.info("LSF QUIC multi-stream relay {} ended ({}): inboundOrderedFrames={}, inboundDependencyFrames={}",
                     threadName, failed.get() ? "failed" : "clean", inboundDeliveredFrames.get(), inboundDependencyFrames.get());
+            if (spill != null) {
+                LOGGER.info("LSF QUIC multi-stream relay {} spill summary: appendedFrames={}, deliveredFrames={}, pendingBytes={}",
+                        threadName, spill.appendedFrames(), spill.deliveredFrames(), spill.totalPendingBytes());
+            }
             if (localEof.get() && !failed.get()) {
                 try {
                     local.shutdownOutput();
@@ -557,6 +731,10 @@ public final class MultiStreamRelay {
         } catch (RuntimeException e) {
             fail.run();
             return true;
+        } finally {
+            if (spill != null) {
+                spill.close();
+            }
         }
     }
 
@@ -566,7 +744,8 @@ public final class MultiStreamRelay {
 
     /** Caller must hold the relay lock while checking/waiting on the outbound drain state. */
     private static boolean hasPendingOutbound(LsfQueueManager queues,
-                                              EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes) {
+                                              EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes,
+                                              LsfStreamSpill spill) {
         if (!queues.isEmpty()) {
             return true;
         }
@@ -575,7 +754,28 @@ public final class MultiStreamRelay {
                 return true;
             }
         }
-        return false;
+        return spill != null && spill.hasPendingAny();
+    }
+
+    /**
+     * Pre-admission rule shared by the upload reader and spill refill. A frame may enter a memory
+     * queue when it fits the hard byte limits and does not cross a soft high watermark; a queue or
+     * total that is still empty may admit one oversized-but-valid frame (preserving single-frame
+     * progress when custom limits make maxFrameSize larger than a watermark).
+     * Caller must hold the relay lock (so the check-then-offer sequence is atomic).
+     */
+    private static boolean memoryAdmissible(StreamType type, int wireSize, LsfQueueManager queues,
+                                            LsfBackpressureController backpressure) {
+        long streamBytes = queues.queuedBytes(type);
+        long totalBytes = queues.totalQueuedBytes();
+        if (streamBytes + wireSize > queues.perStreamLimitBytes()
+                || totalBytes + wireSize > queues.totalLimitBytes()) {
+            return false;
+        }
+        if (streamBytes != 0L && streamBytes + wireSize > backpressure.perStreamHighWatermarkBytes()) {
+            return false;
+        }
+        return totalBytes == 0L || totalBytes + wireSize <= backpressure.totalHighWatermarkBytes();
     }
 
     private static void closeQuietly(Socket socket) {

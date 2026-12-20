@@ -2,6 +2,8 @@ package top.lsfstudio.quic.bridge;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import top.lsfstudio.quic.backpressure.LsfSpillPolicy;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.FrameCodec;
 import top.lsfstudio.quic.protocol.v2.FrameType;
@@ -17,6 +19,8 @@ import java.io.PipedOutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.EnumMap;
 import java.util.Map;
@@ -31,6 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Pure-Java relay tests using piped remote streams and a loopback socket pair. */
@@ -579,95 +584,578 @@ class MultiStreamRelayTest {
     }
 
     @Test
-    @Timeout(20)
-    void queueHardLimitRejectionFailsSessionAndInvokesRemoteAbort() throws Exception {
+    @Timeout(25)
+    void validLargeFrameNearWatermarkWaitsForDrainInsteadOfRejectingSession() throws Exception {
+        // Pre-admission fix (T4): the old post-offer watermark check could reject a valid large
+        // frame when queued bytes were in [hardLimit - wire, highWatermark). It must now wait
+        // for the blocked BULK writer to drain, then deliver every frame in order.
         ProtocolLimits small = new ProtocolLimits(4096, 4096, 4096, 1500L, 1500L, 250L);
-        // Relay raises the effective stream/total queue budget to max(maxStreamQueuedBytes, maxFrameSize)
-        // = 4096 and uses the 75% high watermark (3072). A 1900-byte payload (~1918 wire) is below
-        // the watermark so upload proceeds; a following 2400-byte payload pushes over the 4096 hard
-        // limit and must be rejected -> fail(). The BULK writer is blocked so nothing drains meanwhile.
         try (Fixture fixture = new Fixture(small)) {
-            CountDownLatch writeEntered = new CountDownLatch(1);
-            CountDownLatch releaseWrite = new CountDownLatch(1);
-            OutputStream originalBulk = fixture.relayOutputs.get(StreamType.BULK);
-            fixture.relayOutputs.put(StreamType.BULK, new OutputStream() {
-                private final AtomicBoolean firstWrite = new AtomicBoolean(true);
-
-                @Override
-                public void write(int b) throws IOException {
-                    write(new byte[]{(byte) b}, 0, 1);
-                }
-
-                @Override
-                public void write(byte[] bytes, int offset, int length) throws IOException {
-                    if (firstWrite.compareAndSet(true, false)) {
-                        writeEntered.countDown();
-                        try {
-                            releaseWrite.await();
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException("interrupted blocked writer", e);
-                        }
-                    }
-                    originalBulk.write(bytes, offset, length);
-                }
-
-                @Override
-                public void flush() throws IOException {
-                    originalBulk.flush();
-                }
-
-                @Override
-                public void close() throws IOException {
-                    originalBulk.close();
-                }
-            });
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            CountDownLatch writeEntered = gate.blockNextWrite();
             ExecutorService pumpExecutor = Executors.newSingleThreadExecutor(r -> {
-                Thread thread = new Thread(r, "relay-test-pump-caller-hardlimit");
+                Thread thread = new Thread(r, "relay-test-pump-caller-largeframe");
                 thread.setDaemon(true);
                 return thread;
             });
             try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        fixture.abortAction(), "relay-test-largeframe"));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                Frame[] expected = new Frame[6];
+                int expectedWireBytes = 0;
+                for (int i = 0; i < 5; i++) {
+                    expected[i] = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                            StreamType.BULK.defaultPriority(), 2L + i, 0L, 0, new byte[500]);
+                    expectedWireBytes += FrameCodec.encode(expected[i], small).length;
+                }
+                expected[5] = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                        StreamType.BULK.defaultPriority(), 7L, 0L, 0, new byte[3600]);
+                byte[] largeWire = FrameCodec.encode(expected[5], small);
+                expectedWireBytes += largeWire.length;
+                assertTrue(expectedWireBytes > 4096,
+                        "five small frames plus the large frame exceed the 4096-byte hard limit");
+                assertTrue(largeWire.length <= 4096, "large frame alone fits the effective limit");
+                for (int i = 0; i < 5; i++) {
+                    localOut.write(FrameCodec.encode(expected[i], small));
+                }
+                localOut.flush();
+                assertTrue(writeEntered.await(5, TimeUnit.SECONDS), "writer must block on first frame");
+                localOut.write(largeWire);
+                localOut.flush();
+                Thread.sleep(400);
+                assertFalse(result.isDone(), "a valid large frame must wait for room, not fail the session");
+                assertFalse(fixture.remoteAborted.get(), "pre-admission waiting must not abort the session");
+                gate.release();
+                fixture.localPeer.shutdownOutput();
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                assertFalse(result.get(10, TimeUnit.SECONDS), "all frames must drain cleanly after release");
+                FrameInputStream bulkIn = new FrameInputStream(fixture.peerInputs.get(StreamType.BULK), small);
+                for (int i = 0; i < expected.length; i++) {
+                    Frame got = bulkIn.readFrame();
+                    assertNotNull(got, "missing BULK frame " + i);
+                    assertEquals(2L + i, got.sequence(), "per-stream sequence order must be preserved");
+                    assertArrayEquals(expected[i].payload(), got.payload());
+                }
+                assertNull(bulkIn.readFrame(), "no extra BULK frame expected");
+            } finally {
+                gate.release();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(25)
+    void spillEnabledBulkBacklogDoesNotPauseUploadAndRealtimeArrivesBeforeRelease(@TempDir Path spillDir) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            CountDownLatch bulkWriteEntered = gate.blockNextWrite();
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-pump-caller-spill");
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        fixture.abortAction(), "relay-test-spill",
+                        LsfSpillPolicy.enabled(spillDir, 64 * 1024, 128 * 1024)));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                int bulkFrames = 40;
+                for (int i = 0; i < bulkFrames; i++) {
+                    localOut.write(FrameCodec.encode(bulkFrame(2L + i, i, 200), small));
+                }
+                localOut.flush();
+                assertTrue(bulkWriteEntered.await(5, TimeUnit.SECONDS), "BULK writer must block on its first frame");
+                Frame realtime = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.REALTIME,
+                        StreamType.REALTIME.defaultPriority(), 2L, 0L, 0, new byte[]{7, 7, 7});
+                localOut.write(FrameCodec.encode(realtime, small));
+                localOut.flush();
+                PipedInputStream realtimePeerIn = fixture.peerInputs.get(StreamType.REALTIME);
+                waitAvailable(realtimePeerIn, 1, 5000);
+                Frame gotRealtime = new FrameInputStream(realtimePeerIn, small).readFrame();
+                assertNotNull(gotRealtime);
+                assertEquals(StreamType.REALTIME, gotRealtime.streamType());
+                assertArrayEquals(realtime.payload(), gotRealtime.payload(),
+                        "REALTIME must arrive while BULK is blocked and its spill is pending");
+                assertFalse(result.isDone(), "blocked BULK with bounded spill must not end the session");
+                assertFalse(fixture.remoteAborted.get());
+                gate.release();
+                fixture.localPeer.shutdownOutput();
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                assertFalse(result.get(10, TimeUnit.SECONDS), "clean teardown after spill drain");
+                FrameInputStream bulkIn = new FrameInputStream(fixture.peerInputs.get(StreamType.BULK), small);
+                for (int i = 0; i < bulkFrames; i++) {
+                    Frame got = bulkIn.readFrame();
+                    assertNotNull(got, "missing spilled BULK frame " + i);
+                    assertEquals(2L + i, got.sequence(), "spill/refill must preserve per-stream FIFO");
+                    assertEquals(200, got.payload().length);
+                    assertEquals((byte) i, got.payload()[0]);
+                    assertEquals((byte) (i >>> 8), got.payload()[1]);
+                }
+                assertNull(bulkIn.readFrame(), "no duplicate or extra BULK frame");
+                try (var entries = Files.list(spillDir)) {
+                    assertEquals(0L, entries.count(), "spill directory/files must be removed after pump");
+                }
+            } finally {
+                gate.release();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(35)
+    void spillRefillPreservesPerStreamFifoAcrossRepeatedSpillBoundaries(@TempDir Path spillDir) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            CountDownLatch firstEntered = gate.blockNextWrite();
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-pump-caller-spill-sticky");
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        fixture.abortAction(), "relay-test-spill-sticky",
+                        LsfSpillPolicy.enabled(spillDir, 64 * 1024, 128 * 1024)));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                PipedInputStream bulkPeerIn = fixture.peerInputs.get(StreamType.BULK);
+                PipedInputStream realtimePeerIn = fixture.peerInputs.get(StreamType.REALTIME);
+                FrameInputStream realtimeIn = new FrameInputStream(realtimePeerIn, small);
+                int firstBytes = writeBulkBatch(localOut, small, 2, 30, 0, 200);
+                assertTrue(firstEntered.await(5, TimeUnit.SECONDS), "first BULK block must engage");
+                localOut.write(FrameCodec.encode(realtimeFrame(2L), small));
+                localOut.flush();
+                waitAvailable(realtimePeerIn, 1, 5000);
+                assertNotNull(realtimeIn.readFrame(), "REALTIME #1 must pass a spilled BULK backlog");
+                gate.release();
+                waitAvailable(bulkPeerIn, firstBytes, 8000);
+
+                CountDownLatch secondEntered = gate.blockNextWrite();
+                int secondBytes = writeBulkBatch(localOut, small, 32, 25, 30, 200);
+                assertTrue(secondEntered.await(5, TimeUnit.SECONDS), "second BULK block must engage");
+                localOut.write(FrameCodec.encode(realtimeFrame(3L), small));
+                localOut.flush();
+                waitAvailable(realtimePeerIn, 1, 5000);
+                Frame secondRealtime = realtimeIn.readFrame();
+                assertNotNull(secondRealtime);
+                assertEquals(3L, secondRealtime.sequence());
+                assertFalse(result.isDone(), "re-entering spill must not fail the session");
+                assertFalse(fixture.remoteAborted.get());
+                gate.release();
+                waitAvailable(bulkPeerIn, firstBytes + secondBytes, 8000);
+
+                CountDownLatch thirdEntered = gate.blockNextWrite();
+                writeBulkBatch(localOut, small, 57, 20, 55, 200);
+                assertTrue(thirdEntered.await(5, TimeUnit.SECONDS), "third BULK block must engage");
+                localOut.write(FrameCodec.encode(realtimeFrame(4L), small));
+                localOut.flush();
+                waitAvailable(realtimePeerIn, 1, 5000);
+                Frame thirdRealtime = realtimeIn.readFrame();
+                assertNotNull(thirdRealtime);
+                assertEquals(4L, thirdRealtime.sequence());
+                gate.release();
+
+                fixture.localPeer.shutdownOutput();
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                assertFalse(result.get(10, TimeUnit.SECONDS), "clean teardown after repeated spill boundaries");
+                FrameInputStream bulkIn = new FrameInputStream(bulkPeerIn, small);
+                int totalBulk = 30 + 25 + 20;
+                for (int i = 0; i < totalBulk; i++) {
+                    Frame got = bulkIn.readFrame();
+                    assertNotNull(got, "missing BULK frame " + i + " after repeated spill");
+                    assertEquals(2L + i, got.sequence(), "exactly-once per-stream order expected");
+                    assertEquals(200, got.payload().length);
+                    assertEquals((byte) i, got.payload()[0]);
+                    assertEquals((byte) (i >>> 8), got.payload()[1]);
+                }
+                assertNull(bulkIn.readFrame(), "no duplicate BULK frame after refill");
+                try (var entries = Files.list(spillDir)) {
+                    assertEquals(0L, entries.count(), "spill files must be deleted after clean exit");
+                }
+            } finally {
+                gate.release();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(25)
+    void spillQuotaExhaustionFallsBackToUploadPauseWithoutLosingFrames(@TempDir Path spillDir) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            CountDownLatch bulkWriteEntered = gate.blockNextWrite();
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-pump-caller-spill-quota");
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        fixture.abortAction(), "relay-test-spill-quota",
+                        LsfSpillPolicy.enabled(spillDir, 1024, 4096)));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                int bulkFrames = 40;
+                for (int i = 0; i < bulkFrames; i++) {
+                    localOut.write(FrameCodec.encode(bulkFrame(2L + i, i, 200), small));
+                }
+                localOut.flush();
+                assertTrue(bulkWriteEntered.await(5, TimeUnit.SECONDS));
+                Frame realtime = realtimeFrame(2L);
+                localOut.write(FrameCodec.encode(realtime, small));
+                localOut.flush();
+                Thread.sleep(700);
+                PipedInputStream realtimePeerIn = fixture.peerInputs.get(StreamType.REALTIME);
+                assertEquals(0, realtimePeerIn.available(),
+                        "with spill quota exhausted, upload must pause before the queued REALTIME frame");
+                assertFalse(result.isDone(), "quota-exhausted fallback is a pause, not a failure");
+                assertFalse(fixture.remoteAborted.get());
+                gate.release();
+                waitAvailable(realtimePeerIn, 1, 8000);
+                Frame gotRealtime = new FrameInputStream(realtimePeerIn, small).readFrame();
+                assertNotNull(gotRealtime);
+                assertEquals(StreamType.REALTIME, gotRealtime.streamType());
+                fixture.localPeer.shutdownOutput();
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                assertFalse(result.get(10, TimeUnit.SECONDS), "all frames must drain after quota pause resumes");
+                FrameInputStream bulkIn = new FrameInputStream(fixture.peerInputs.get(StreamType.BULK), small);
+                for (int i = 0; i < bulkFrames; i++) {
+                    Frame got = bulkIn.readFrame();
+                    assertNotNull(got, "lost BULK frame " + i + " after quota-full pause");
+                    assertEquals(2L + i, got.sequence());
+                    assertEquals(200, got.payload().length);
+                    assertEquals((byte) i, got.payload()[0]);
+                }
+                assertNull(bulkIn.readFrame());
+                try (var entries = Files.list(spillDir)) {
+                    assertEquals(0L, entries.count(), "spill files must be deleted after quota fallback");
+                }
+            } finally {
+                gate.release();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(25)
+    void spillDrainsBeforeFinWhenLocalInputEndsWhileBulkWriterIsBlocked(@TempDir Path spillDir) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            CountDownLatch bulkWriteEntered = gate.blockNextWrite();
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-pump-caller-spill-eof");
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        fixture.abortAction(), "relay-test-spill-eof",
+                        LsfSpillPolicy.enabled(spillDir, 64 * 1024, 128 * 1024)));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                int bulkFrames = 30;
+                for (int i = 0; i < bulkFrames; i++) {
+                    localOut.write(FrameCodec.encode(bulkFrame(2L + i, i, 200), small));
+                }
+                localOut.flush();
+                assertTrue(bulkWriteEntered.await(5, TimeUnit.SECONDS));
+                localOut.write(FrameCodec.encode(realtimeFrame(2L), small));
+                localOut.flush();
+                PipedInputStream realtimePeerIn = fixture.peerInputs.get(StreamType.REALTIME);
+                waitAvailable(realtimePeerIn, 1, 5000);
+                FrameInputStream realtimeIn = new FrameInputStream(realtimePeerIn, small);
+                assertNotNull(realtimeIn.readFrame());
+                // Local EOF arrives while BULK still has spilled frames and its writer is blocked.
+                fixture.localPeer.shutdownOutput();
+                Thread.sleep(400);
+                assertFalse(result.isDone(), "relay must wait for spilled frames before FIN/exit");
+                assertFalse(fixture.remoteAborted.get());
+                assertEquals(0, fixture.peerInputs.get(StreamType.BULK).available(),
+                        "BULK data remains blocked before the writer is released");
+                gate.release();
+                FrameInputStream bulkIn = new FrameInputStream(fixture.peerInputs.get(StreamType.BULK), small);
+                for (int i = 0; i < bulkFrames; i++) {
+                    Frame got = bulkIn.readFrame();
+                    assertNotNull(got, "missing BULK frame " + i + " during EOF spill drain");
+                    assertEquals(2L + i, got.sequence());
+                    assertEquals((byte) i, got.payload()[0]);
+                }
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                assertFalse(result.get(10, TimeUnit.SECONDS), "local EOF with spill drain must stay clean");
+                // PipedInputStream can throw "Write end dead" between the writer thread exiting
+                // and upload.close() closing the pipe, so assert FIN only after pump completion.
+                assertNull(bulkIn.readFrame(), "BULK FIN must follow every spilled frame");
+                assertNull(realtimeIn.readFrame(), "REALTIME FIN follows the drained local EOF");
+                try (var entries = Files.list(spillDir)) {
+                    assertEquals(0L, entries.count(), "spill files must be deleted after EOF drain");
+                }
+            } finally {
+                gate.release();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void spillAppendIoFailureFailsSessionClosedAndCleansUp(@TempDir Path spillBase) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            gate.blockNextWrite();
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-pump-caller-spill-iofail");
+            try {
                 Runnable abort = () -> {
-                    releaseWrite.countDown();
+                    gate.release(); // contract: abort must unblock the writer / this gate
                     fixture.abortAction().run();
                 };
                 Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
                         fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
-                        abort, "relay-test-hardlimit"));
+                        abort, "relay-test-spill-iofail",
+                        LsfSpillPolicy.enabled(spillBase, 64 * 1024, 128 * 1024)));
+                Path sessionDir = awaitSpillSessionDirectory(spillBase, 5000);
+                // Remove the empty session directory before the first spill append. No lane file
+                // exists yet, so a later spill append hits a deterministic filesystem failure.
+                Files.delete(sessionDir);
                 OutputStream localOut = fixture.localPeer.getOutputStream();
-                Frame first = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
-                        StreamType.BULK.defaultPriority(), 2L, 0L, 0, new byte[500]);
-                byte[] secondBytes = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
-                        StreamType.BULK.defaultPriority(), 7L, 0L, 0, new byte[3600]).payload();
-                Frame second = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
-                        StreamType.BULK.defaultPriority(), 7L, 0L, 0, secondBytes);
-                byte[] firstWireBytes = FrameCodec.encode(first, small);
-                byte[] secondWireBytes = FrameCodec.encode(second, small);
-                int firstWire = firstWireBytes.length;
-                int secondWire = secondWireBytes.length;
-                assertTrue(firstWire < 3072, "first frame below high watermark: " + firstWire);
-                assertTrue(firstWire * 5 + secondWire > 4096,
-                        "five small frames plus large frame must exceed hard limit: " + (firstWire * 5 + secondWire));
-                assertTrue(secondWire <= 4096);
-                localOut.write(firstWireBytes);
-                localOut.flush();
-                assertTrue(writeEntered.await(5, TimeUnit.SECONDS), "writer must block on first frame");
-                // Five small frames total: at most four can move into the writer mailbox. At least
-                // one (~518 B) remains queued, then a ~3618 B frame would push the queue past 4096.
-                for (int i = 0; i < 4; i++) {
-                    localOut.write(firstWireBytes);
+                try {
+                    for (int i = 0; i < 40; i++) {
+                        localOut.write(FrameCodec.encode(bulkFrame(2L + i, i, 200), small));
+                    }
+                    localOut.flush();
+                } catch (IOException expectedClosedByFail) {
+                    // fail() closes the loopback socket while the test is still producing frames;
+                    // the fail-closed outcome is asserted below.
                 }
-                localOut.write(secondWireBytes);
-                localOut.flush();
-                assertTrue(result.get(5, TimeUnit.SECONDS),
-                        "hard byte-limit rejection must fail the relay session instead of losing the frame");
-                assertTrue(fixture.remoteAborted.get(), "queue rejection must invoke remoteAbort");
-                assertTrue(fixture.localRelay.isClosed(), "queue rejection fail() must close the loopback socket");
+                assertTrue(result.get(10, TimeUnit.SECONDS),
+                        "a spill append IO failure must fail the session closed");
+                assertTrue(fixture.remoteAborted.get(), "spill IO failure must invoke remoteAbort");
+                assertTrue(fixture.localRelay.isClosed(), "spill IO failure fail() must close the local socket");
+                try (var entries = Files.list(spillBase)) {
+                    assertEquals(0L, entries.count(), "no spill files may be left after fail-closed cleanup");
+                }
             } finally {
-                releaseWrite.countDown();
+                gate.release();
                 pumpExecutor.shutdownNow();
             }
+        }
+    }
+
+    @Test
+    @Timeout(35)
+    void spillModeWatchdogToleratesBlockedStreamWhileRealtimeKeepsProgressing(@TempDir Path spillDir) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            CountDownLatch bulkWriteEntered = gate.blockNextWrite();
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-pump-caller-spill-watchdog");
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        fixture.abortAction(), "relay-test-spill-watchdog", Duration.ofMillis(2000),
+                        LsfSpillPolicy.enabled(spillDir, 64 * 1024, 128 * 1024)));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                for (int i = 0; i < 40; i++) {
+                    localOut.write(FrameCodec.encode(bulkFrame(2L + i, i, 200), small));
+                }
+                localOut.flush();
+                assertTrue(bulkWriteEntered.await(5, TimeUnit.SECONDS));
+                PipedInputStream realtimePeerIn = fixture.peerInputs.get(StreamType.REALTIME);
+                FrameInputStream realtimeIn = new FrameInputStream(realtimePeerIn, small);
+                long realtimeSequence = 2L;
+                for (int round = 0; round < 7; round++) {
+                    localOut.write(FrameCodec.encode(realtimeFrame(realtimeSequence++), small));
+                    localOut.flush();
+                    waitAvailable(realtimePeerIn, 1, 5000);
+                    assertNotNull(realtimeIn.readFrame(), "REALTIME progress frame " + round);
+                    Thread.sleep(350);
+                    assertFalse(result.isDone(),
+                            "no-progress watchdog must not fail while another stream keeps progressing (round " + round + ")");
+                    assertFalse(fixture.remoteAborted.get());
+                }
+                // More than the 2000 ms timeout elapsed with the BULK writer blocked the whole time.
+                gate.release();
+                fixture.localPeer.shutdownOutput();
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                assertFalse(result.get(10, TimeUnit.SECONDS), "clean teardown after watchdog tolerance phase");
+            } finally {
+                gate.release();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void spillModeWatchdogStillFailsWhenNoWriterMakesProgress(@TempDir Path spillDir) throws Exception {
+        ProtocolLimits small = smallSpillLimits();
+        try (Fixture fixture = new Fixture(small)) {
+            GateBulkOutput gate = new GateBulkOutput(fixture.relayOutputs.get(StreamType.BULK));
+            fixture.relayOutputs.put(StreamType.BULK, gate);
+            gate.blockNextWrite();
+            ExecutorService pumpExecutor = pumpExecutor("relay-test-pump-caller-spill-watchdog-fail");
+            try {
+                Runnable abort = () -> {
+                    gate.release();
+                    fixture.abortAction().run();
+                };
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        abort, "relay-test-spill-watchdog-fail", Duration.ofMillis(250),
+                        LsfSpillPolicy.enabled(spillDir, 64 * 1024, 128 * 1024)));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                try {
+                    for (int i = 0; i < 40; i++) {
+                        localOut.write(FrameCodec.encode(bulkFrame(2L + i, i, 200), small));
+                    }
+                    localOut.flush();
+                } catch (IOException expectedClosedByFail) {
+                    // The watchdog may fail the session while the test is still producing frames.
+                }
+                assertTrue(result.get(10, TimeUnit.SECONDS),
+                        "spill mode must still fail closed when no outbound writer makes progress");
+                assertTrue(fixture.remoteAborted.get());
+                assertTrue(fixture.localRelay.isClosed());
+            } finally {
+                gate.release();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    private static ProtocolLimits smallSpillLimits() {
+        return new ProtocolLimits(1024, 1000, 4096, 2400L, 1200L, 250L);
+    }
+
+    private static ExecutorService pumpExecutor(String name) {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, name);
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    private static Frame bulkFrame(long sequence, int marker, int payloadLength) {
+        byte[] payload = new byte[payloadLength];
+        payload[0] = (byte) marker;
+        payload[1] = (byte) (marker >>> 8);
+        return new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                StreamType.BULK.defaultPriority(), sequence, 0L, 0, payload);
+    }
+
+    private static Frame realtimeFrame(long sequence) {
+        return new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.REALTIME,
+                StreamType.REALTIME.defaultPriority(), sequence, 0L, 0, new byte[]{7, 7, 7});
+    }
+
+    private static int writeBulkBatch(OutputStream localOut, ProtocolLimits limits, int firstSequence,
+                                      int count, int firstMarker, int payloadLength) throws IOException {
+        int wireBytes = 0;
+        for (int i = 0; i < count; i++) {
+            byte[] wire = FrameCodec.encode(bulkFrame(firstSequence + i, firstMarker + i, payloadLength), limits);
+            localOut.write(wire);
+            wireBytes += wire.length;
+        }
+        localOut.flush();
+        return wireBytes;
+    }
+
+    private static void waitAvailable(InputStream input, int atLeastBytes, long timeoutMillis) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (input.available() < atLeastBytes && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertTrue(input.available() >= atLeastBytes,
+                "expected at least " + atLeastBytes + " readable bytes, got " + input.available());
+    }
+
+    private static Path awaitSpillSessionDirectory(Path baseDir, long timeoutMillis) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadline) {
+            if (Files.isDirectory(baseDir)) {
+                try (var entries = Files.list(baseDir)) {
+                    Path found = entries.filter(Files::isDirectory).findFirst().orElse(null);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("spill session directory did not appear below " + baseDir);
+    }
+
+    /** Test OutputStream whose writes can be blocked/released and re-blocked per phase. */
+    private static final class GateBulkOutput extends OutputStream {
+        private final OutputStream delegate;
+        private final Object gate = new Object();
+        private boolean blocked;
+        private CountDownLatch blockEntered = new CountDownLatch(0);
+
+        GateBulkOutput(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        CountDownLatch blockNextWrite() {
+            synchronized (gate) {
+                blocked = true;
+                blockEntered = new CountDownLatch(1);
+                return blockEntered;
+            }
+        }
+
+        void release() {
+            synchronized (gate) {
+                blocked = false;
+                gate.notifyAll();
+            }
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            write(new byte[]{(byte) b}, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            synchronized (gate) {
+                if (blocked) {
+                    blockEntered.countDown();
+                    while (blocked) {
+                        try {
+                            gate.wait();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted while gate-blocked", e);
+                        }
+                    }
+                }
+            }
+            delegate.write(bytes, offset, length);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
         }
     }
 }

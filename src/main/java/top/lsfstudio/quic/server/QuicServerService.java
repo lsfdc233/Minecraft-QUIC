@@ -555,7 +555,8 @@ public final class QuicServerService {
                     outputs,
                     ProtocolLimits.PACKET_TRANSPORT,
                     () -> group.close(RELAY_ERROR, "server multi-stream relay failed"),
-                    "lsf-quic-multi-server-" + id
+                    "lsf-quic-multi-server-" + id,
+                    QuicConfig.multiStreamSpillPolicy()
             );
             LOGGER.info("LSF QUIC multi-stream group {} ended ({}); frames: {}", id, failed ? "relay error" : "closed", group.manager().summary());
         } catch (Throwable t) {

@@ -2,6 +2,7 @@ package top.lsfstudio.quic;
 
 import net.neoforged.neoforge.common.ModConfigSpec;
 import net.neoforged.fml.loading.FMLPaths;
+import top.lsfstudio.quic.backpressure.LsfSpillPolicy;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -40,6 +41,11 @@ public final class QuicConfig {
     public static final ModConfigSpec.IntValue SERVER_MAX_CONNECTIONS;
     public static final ModConfigSpec.IntValue SERVER_STREAM_BUFFER_BYTES;
     public static final ModConfigSpec.IntValue SERVER_CONNECTION_BUFFER_BYTES;
+
+    public static final ModConfigSpec.BooleanValue MULTI_STREAM_SPILL_ENABLED;
+    public static final ModConfigSpec.ConfigValue<String> MULTI_STREAM_SPILL_DIRECTORY;
+    public static final ModConfigSpec.IntValue MULTI_STREAM_SPILL_PER_STREAM_BYTES;
+    public static final ModConfigSpec.IntValue MULTI_STREAM_SPILL_TOTAL_BYTES;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -121,10 +127,36 @@ public final class QuicConfig {
                 .defineInRange("connection_buffer_bytes", 4194304, 131072, 67108864);
         builder.pop();
 
+        builder.comment("Phase 4 P1 experimental: bounded per-stream spill valve for the multi-stream relay. Disabled by default; when enabled, frames for a saturated stream are appended to a bounded temporary spill file instead of pausing the single upload reader (H1). Files are plaintext, session-local and deleted on close; a full spill quota falls back to the old upload pause.")
+                .push("multi_stream_spill");
+        MULTI_STREAM_SPILL_ENABLED = builder
+                .comment("Enable the bounded per-stream disk spill valve. Default false keeps existing H1 pause-all-upload behaviour.")
+                .define("enabled", false);
+        MULTI_STREAM_SPILL_DIRECTORY = builder
+                .comment("Base directory for temporary per-session spill directories (relative to the config directory unless absolute).")
+                .define("directory", "lsf_quic/spool");
+        MULTI_STREAM_SPILL_PER_STREAM_BYTES = builder
+                .comment("Maximum pending spill bytes per stream, including the 12-byte record header. Must be <= total_bytes.")
+                .defineInRange("per_stream_bytes", 8 * 1024 * 1024, 1024, 512 * 1024 * 1024);
+        MULTI_STREAM_SPILL_TOTAL_BYTES = builder
+                .comment("Maximum pending spill bytes for one session across all five streams, including record headers.")
+                .defineInRange("total_bytes", 16 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
+        builder.pop();
+
         SPEC = builder.build();
     }
 
     private QuicConfig() {
+    }
+
+    /** Phase 4 P1 spill policy from the common config; disabled unless explicitly enabled. */
+    public static LsfSpillPolicy multiStreamSpillPolicy() {
+        if (!MULTI_STREAM_SPILL_ENABLED.get()) {
+            return LsfSpillPolicy.disabled();
+        }
+        return LsfSpillPolicy.enabled(resolveConfigPath(MULTI_STREAM_SPILL_DIRECTORY.get()),
+                MULTI_STREAM_SPILL_PER_STREAM_BYTES.get().longValue(),
+                MULTI_STREAM_SPILL_TOTAL_BYTES.get().longValue());
     }
 
     public static Path resolveConfigPath(String configured) {
