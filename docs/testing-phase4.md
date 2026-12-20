@@ -22,3 +22,7 @@
 - 新增 `FrameDecoderHostileInputTest`：5000 个随机/带 magic+version 前缀的 hostile byte buffer，只用 `FrameFormatException` 拒绝、不泄漏 unchecked 异常；验证合法编码的每一个截断长度均被拒绝；合法帧仍可解码。通过。
 - 范围：FrameDecoder 单测级 fuzz，无真实 UDP/服务端进程；后续可补更多真实 socket / 超大声明长度 / 并发连接故障注入。
 - 测试计数：175→177（该测试类 2 个 @Test：随机/ hostile 5000 输入、合法帧全截断）。
+## H1/非阻塞第一阶段设计（2026-12-21 06:56，subagent phase4-architect）
+
+- 详细设计：docs/research/phase4-nonblocking-design.md。推荐 P1：relay 内有界 per-stream spill valve（高水位时把该流已编码帧追加到有界临时文件，refill FIFO 回填；默认关闭，配置启用；配额满退回现有暂停）。另指出 upload offer 后才判高水位的相邻缺陷：在 [limit−wire, highwater) 时合法最大帧会被 REJECTED_STREAM_LIMIT fail 会话，P1 应先判后放并改写 hard-limit 测试。现实边界：Minecraft Connection.send 不检查 isWritable/Netty outbound 可无界，relay 有界只承诺自有内存+磁盘；30s writer-stall watchdog 需改连接级无进展超时；QUIC 连接级 MAX_DATA/共享拥塞与单 inbound localSocket 锁不在 P1 修复范围。P1 尚未实现。
+
