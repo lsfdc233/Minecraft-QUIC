@@ -1,0 +1,21 @@
+=== Phase 3 relay smoke — isolated Youer b85b26e0, 127.0.0.1:25570 (online-mode=false, 0 plugins) ===
+JAR under test = 9,727,238 bytes SHA-256 97A21766201B8001E9491CC49BD14B2F4BBF4449FCEE681D03C26B1AEBD820A3; old test JAR restored after smoke.
+Source: .research/youer-test/logs/latest.log; this excerpt contains the run at 23:51-23:53 +08:00.
+
+[23:51:04] [Server thread/INFO] [lsf_quic]: LSF QUIC server certificate SHA-256: 023a19080955f507e1b993b2e8bbaf8e3283c224b2126d32d4daf929fc1116c1
+[23:51:04] [Server thread/WARN] [lsf_quic]: LSF QUIC Phase 2D: server.max_bidirectional_streams=1 is below the five-stream requirement; using effective 8
+[23:51:04] [Server thread/WARN] [lsf_quic]: LSF QUIC Phase 2D: server.connection_buffer_bytes=4194304 is below the five-stream safe budget; using effective 8388608
+[23:51:04] [Server thread/INFO] [lsf_quic]: LSF QUIC Phase 2D multi-stream enabled: alpn=lsf-quic/3, effective max_bidirectional_streams=8, connection_buffer_bytes=8388608
+[23:51:04] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true, multi_stream=true); TCP listener untouched, clients without the mod keep using TCP
+[23:52:15] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 accepted (context 1, source port 62054); streams=5
+[23:52:15] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:62054 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[23:52:16] [User Authenticator #0/INFO]: UUID of player Dev is 380df991-f603-344c-a090-369bad2a924a
+[23:52:16] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[23:52:16] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC multi-stream: custom payload ClientboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=CLIENTBOUND)
+[23:52:19] [Server thread/INFO]: Dev加入了游戏
+[23:52:19] [Server thread/INFO]: Dev[/127.0.0.1:62054] logged in with entity id 1 at (5035.5, -60.0, 5035.5)
+[23:53:02] [Server thread/INFO]: Dev lost connection: 连接中断
+[23:53:02] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=574 inFrames=18; REALTIME outFrames=4 inFrames=109; INTERACTION outFrames=0 inFrames=0; ENTITY outFrames=17 inFrames=0; BULK outFrames=60 inFrames=30
+[23:53:02] [Server thread/INFO]: Dev退出了游戏
+
+Note: server group ended (closed) with mirrored frame counts (CONTROL 574/18, REALTIME 4/109, INTERACTION 0/0, ENTITY 17/0, BULK 60/30). No interaction packets were sent during this short smoke.

@@ -1,0 +1,18 @@
+=== Phase 3 relay smoke — dev client (offline, 127.0.0.1:25570) ===
+Run: 2026-12-20 23:51-23:53 +08:00; branch feature/phase-3-scheduler; code da6813e; JAR 9,727,238 bytes SHA-256 97A21766201B8001E9491CC49BD14B2F4BBF4449FCEE681D03C26B1AEBD820A3
+Source: ignored .research/logs/client-phase3-smoke.log (runClientJoinTest; killed Gradle wrapper after clean Disconnect returned to server list)
+
+[23:52:15] [Server Connector #1/INFO] [lsf_quic/]: LSF QUIC multi-stream preflight ready for 127.0.0.1:25570 via ALPN lsf-quic/3; streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}
+[23:52:16] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream connected to 127.0.0.1:25570 via ALPN lsf-quic/3 (streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}); transport is now immutable for this session
+[23:52:16] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:62055 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[23:52:16] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[23:52:16] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC multi-stream: custom payload ServerboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=SERVERBOUND)
+[23:52:20] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[23:53:02] [lsf-quic-multi-client-1-realtime/WARN] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 download stream REALTIME failed: tech.kwik.core.StreamClosedException: Connection closed
+[23:53:02] [lsf-quic-multi-client-1-control/WARN] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 download stream CONTROL failed: tech.kwik.core.StreamClosedException: Connection closed
+[23:53:02] [lsf-quic-multi-client-1-interaction/WARN] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 download stream INTERACTION failed: tech.kwik.core.StreamClosedException: Connection closed
+[23:53:02] [lsf-quic-multi-client-1-bulk/WARN] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 download stream BULK failed: tech.kwik.core.StreamClosedException: Connection closed
+[23:53:02] [lsf-quic-multi-client-1-entity/WARN] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 download stream ENTITY failed: tech.kwik.core.StreamClosedException: Connection closed
+[23:53:02] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream session 1 for 127.0.0.1:25570 ended (relay error); frames: CONTROL outFrames=18 inFrames=574; REALTIME outFrames=109 inFrames=4; INTERACTION outFrames=0 inFrames=0; ENTITY outFrames=0 inFrames=17; BULK outFrames=30 inFrames=60
+
+Note: client helper still labels local Disconnect as relay error: five download threads log tech.kwik.core.StreamClosedException: Connection closed (detailed stacks are in source log). Server-side group ended cleanly.
