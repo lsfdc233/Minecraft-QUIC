@@ -145,6 +145,7 @@
 - 新增 `MultiStreamRelayTest.queueHardLimitRejectionFailsSessionAndInvokesRemoteAbort`：custom ProtocolLimits(4096,4096,...,1500,1500,250) → relay 有效流/总 queue=4096，highwater=3072。bulk writer 阻塞，上传5个~518B小帧（mailbox最多4帧），队列剩≥1小帧；再写~3618B大帧使 queue 超4096 → LsfQueueManager 拒绝 → upload 抛 IOException → fail()→remoteAbort→localRelay closed。断言 result=true + remoteAborted + localRelay.isClosed()。
 - 全量 175 tests / 33 suites / 0 failures。
 - 尚未做：WDRR 权重确定性集成测试（只有 scheduler 单测）；严格线速 WDRR、高负载/多人/长时/真实拥塞/性能验收仍无；H1高水位连带停读未改架构。
+- 追加（02:1x）：`manyInterleavedFramesKeepExactPerStreamOrderThroughQueuesSchedulerAndWriters` 从 64/流→**256/流（5×256=1280 帧）** synthetic loopback/Piped stress 通过（无丢失、逐流严格保序、clean finish）；仍只是本机无真实网络拥塞/无吞吐计量的压力，不能当作性能验收。
 
 ## 13. 最终 clean 验证（2026-12-21 02:0x）
 

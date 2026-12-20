@@ -389,7 +389,7 @@ class MultiStreamRelayTest {
                 Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
                         fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
                         fixture.abortAction(), "relay-test-order"));
-                int framesPerStream = 64;
+                int framesPerStream = 256; // 5 x 256 = 1280-frame synthetic loopback/Piped stress below the 64 KiB pipe buffer
                 OutputStream localOut = fixture.localPeer.getOutputStream();
                 for (int i = 0; i < framesPerStream; i++) {
                     for (StreamType type : StreamType.values()) {
