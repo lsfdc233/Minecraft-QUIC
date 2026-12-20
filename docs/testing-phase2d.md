@@ -1,7 +1,7 @@
 # Phase 2D — Multi-Stream Transport 验收记录
 
 - 分支：`feature/phase-2d-multi-stream`
-- 最终提交：本分支 HEAD（最终为收尾文档提交，见 `git log`）
+- 功能提交：`8fd1923`（custom payload 诊断）；验收文档提交：`4ede25b`；最终 HEAD 见 `git log`。
 - 最终 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,675,640 bytes**，SHA-256 `F356CA69D07FB74FB465B285CC3FE4B320E5E4FC37130B803A638E87D4ACCC4C`
 - 全量 `gradlew build`：**85 tests，0 failures/errors**（14 个测试类）
 - 验收环境：隔离 Youer 1.21.1-b85b26e0，127.0.0.1:25570，仅 lsf_quic，0 插件；普通 NeoForge 21.1.264 客户端（dev 与 PCL 正版会话各一轮）。线上 25565/PID 3688 未触碰；测试服已停止。
