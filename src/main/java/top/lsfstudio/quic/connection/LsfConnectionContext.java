@@ -2,6 +2,7 @@ package top.lsfstudio.quic.connection;
 
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
+import top.lsfstudio.quic.stream.LsfStreamRouter;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -31,6 +32,7 @@ public final class LsfConnectionContext implements AutoCloseable {
     private final int targetPort;
     private final ProtocolLimits limits;
     private final Runnable closeAction;
+    private final LsfStreamRouter streamRouter;
     private final AtomicReference<State> state = new AtomicReference<>(State.NEGOTIATING);
     private final AtomicLong nextOutboundSequence = new AtomicLong(Frame.SEQUENCE_START);
     private final AtomicLong expectedInboundSequence = new AtomicLong(Frame.SEQUENCE_START);
@@ -41,7 +43,8 @@ public final class LsfConnectionContext implements AutoCloseable {
             String targetHost,
             int targetPort,
             ProtocolLimits limits,
-            Runnable closeAction
+            Runnable closeAction,
+            LsfStreamRouter streamRouter
     ) {
         this.id = IDS.incrementAndGet();
         this.mode = Objects.requireNonNull(mode, "mode");
@@ -54,6 +57,13 @@ public final class LsfConnectionContext implements AutoCloseable {
         this.targetHost = targetHost;
         this.targetPort = targetPort;
         this.limits = Objects.requireNonNull(limits, "limits");
+        if (mode.isMultiStream() && streamRouter == null) {
+            throw new IllegalArgumentException("QUIC_MULTISTREAM_V2 requires a stream router");
+        }
+        if (!mode.isMultiStream() && streamRouter != null) {
+            throw new IllegalArgumentException("Only QUIC_MULTISTREAM_V2 may carry a stream router");
+        }
+        this.streamRouter = streamRouter;
         this.closeAction = closeAction == null ? () -> { } : closeAction;
     }
 
@@ -65,7 +75,19 @@ public final class LsfConnectionContext implements AutoCloseable {
             ProtocolLimits limits,
             Runnable closeAction
     ) {
-        return new LsfConnectionContext(mode, targetHost, targetPort, limits, closeAction);
+        return new LsfConnectionContext(mode, targetHost, targetPort, limits, closeAction, null);
+    }
+
+    /** Phase 2D context: per-stream sequences live in the stream router's manager. */
+    public static LsfConnectionContext negotiatingMultiStream(
+            String targetHost,
+            int targetPort,
+            ProtocolLimits limits,
+            LsfStreamRouter streamRouter,
+            Runnable closeAction
+    ) {
+        return new LsfConnectionContext(TransportMode.QUIC_MULTISTREAM_V2, targetHost, targetPort, limits,
+                closeAction, Objects.requireNonNull(streamRouter, "streamRouter"));
     }
 
     /** Local-only identifier for logs/diagnostics. Never sent over the network. */
@@ -105,6 +127,14 @@ public final class LsfConnectionContext implements AutoCloseable {
         return state.get() == State.CLOSED;
     }
 
+    public boolean isMultiStream() {
+        return streamRouter != null;
+    }
+
+    public LsfStreamRouter streamRouter() {
+        return streamRouter;
+    }
+
     /** Makes a negotiated context usable by the packet pipeline. Idempotent while ACTIVE. */
     public void markActive() {
         while (true) {
@@ -127,6 +157,7 @@ public final class LsfConnectionContext implements AutoCloseable {
      */
     public long allocateOutboundSequence() {
         requirePacketAware("allocateOutboundSequence");
+        requireSingleStream("allocateOutboundSequence");
         ensureOpen();
         while (true) {
             long current = nextOutboundSequence.get();
@@ -143,6 +174,7 @@ public final class LsfConnectionContext implements AutoCloseable {
      */
     public boolean acceptInboundSequence(long sequence) {
         requirePacketAware("acceptInboundSequence");
+        requireSingleStream("acceptInboundSequence");
         ensureOpen();
         while (true) {
             long expected = expectedInboundSequence.get();
@@ -158,6 +190,12 @@ public final class LsfConnectionContext implements AutoCloseable {
 
     public long expectedInboundSequence() {
         return expectedInboundSequence.get();
+    }
+
+    private void requireSingleStream(String operation) {
+        if (isMultiStream()) {
+            throw new IllegalStateException(operation + " is per-stream in QUIC_MULTISTREAM_V2; use LsfStreamRouter");
+        }
     }
 
     private void requirePacketAware(String operation) {

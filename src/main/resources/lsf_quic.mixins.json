@@ -3,7 +3,8 @@
   "package": "top.lsfstudio.quic.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
-    "ConnectionIntegrationMixin"
+    "ConnectionIntegrationMixin",
+    "PacketEncoderMixin"
   ],
   "client": [
     "ConnectScreenMixin",

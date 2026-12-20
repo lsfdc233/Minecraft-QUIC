@@ -8,6 +8,7 @@ import top.lsfstudio.quic.protocol.v2.FrameDecoder;
 import top.lsfstudio.quic.protocol.v2.FrameFormatException;
 import top.lsfstudio.quic.protocol.v2.FrameType;
 import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.stream.LsfStreamContext;
 
 import java.util.List;
 
@@ -39,17 +40,31 @@ public final class LsfFrameInboundHandler extends ByteToMessageDecoder {
     }
 
     private ByteBuf toVanillaFrame(ChannelHandlerContext ctx, Frame frame) throws FrameFormatException {
-        if (frame.frameType() != FrameType.MINECRAFT_PACKET) {
-            throw new FrameFormatException(FrameFormatException.ErrorCode.UNSUPPORTED_FRAME_TYPE,
-                    "Phase 2C single-stream mode only accepts MINECRAFT_PACKET, got " + frame.frameType());
-        }
-        if (frame.streamType() != StreamType.CONTROL) {
-            throw new FrameFormatException(FrameFormatException.ErrorCode.UNSUPPORTED_STREAM_TYPE,
-                    "Phase 2C uses CONTROL for the single stream, got " + frame.streamType());
-        }
-        if (frame.priority() != 0) {
-            throw new FrameFormatException(FrameFormatException.ErrorCode.INVALID_PRIORITY,
-                    "Phase 2C single-stream mode expects priority 0, got " + frame.priority());
+        LsfStreamContext streamContext = null;
+        if (context.isMultiStream()) {
+            if (frame.frameType() != FrameType.MINECRAFT_PACKET) {
+                throw new FrameFormatException(FrameFormatException.ErrorCode.UNSUPPORTED_FRAME_TYPE,
+                        "Phase 2D data path only accepts MINECRAFT_PACKET, got " + frame.frameType());
+            }
+            try {
+                streamContext = context.streamRouter().validateInboundData(frame.streamType(), frame);
+            } catch (RuntimeException e) {
+                throw new FrameFormatException(FrameFormatException.ErrorCode.UNSUPPORTED_STREAM_TYPE,
+                        "Multi-stream frame rejected by stream router: " + e.getMessage());
+            }
+        } else {
+            if (frame.frameType() != FrameType.MINECRAFT_PACKET) {
+                throw new FrameFormatException(FrameFormatException.ErrorCode.UNSUPPORTED_FRAME_TYPE,
+                        "Phase 2C single-stream mode only accepts MINECRAFT_PACKET, got " + frame.frameType());
+            }
+            if (frame.streamType() != StreamType.CONTROL) {
+                throw new FrameFormatException(FrameFormatException.ErrorCode.UNSUPPORTED_STREAM_TYPE,
+                        "Phase 2C uses CONTROL for the single stream, got " + frame.streamType());
+            }
+            if (frame.priority() != 0) {
+                throw new FrameFormatException(FrameFormatException.ErrorCode.INVALID_PRIORITY,
+                        "Phase 2C single-stream mode expects priority 0, got " + frame.priority());
+            }
         }
         byte[] payload = frame.payload();
 
@@ -69,10 +84,20 @@ public final class LsfFrameInboundHandler extends ByteToMessageDecoder {
                     "Frame packetId " + frame.packetId() + " does not match payload packetId " + packetId.value());
         }
         // Commit the sequence only after every field of this frame has been validated, so a
-        // rejected frame cannot advance the expected-sequence state.
-        if (!context.acceptInboundSequence(frame.sequence())) {
+        // rejected frame cannot advance the expected-sequence state. Multi-stream uses the
+        // per-StreamType context's own inbound counter, independent of other streams.
+        boolean sequenceOk;
+        long expected;
+        if (streamContext != null) {
+            expected = streamContext.expectedInboundSequence();
+            sequenceOk = streamContext.acceptInboundSequence(frame.sequence());
+        } else {
+            expected = context.expectedInboundSequence();
+            sequenceOk = context.acceptInboundSequence(frame.sequence());
+        }
+        if (!sequenceOk) {
             throw new FrameFormatException(FrameFormatException.ErrorCode.INVALID_SEQUENCE,
-                    "Expected sequence " + context.expectedInboundSequence() + " for context " + context.id()
+                    "Expected sequence " + expected + " for " + frame.streamType() + " context " + context.id()
                             + ", got " + frame.sequence());
         }
         ByteBuf buffer = ctx.alloc().buffer(payload.length + 5);

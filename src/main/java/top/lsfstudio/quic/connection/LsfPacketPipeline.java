@@ -4,7 +4,12 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelPipeline;
 import io.netty.util.AttributeKey;
 import net.minecraft.network.Connection;
+import net.minecraft.network.ConnectionProtocol;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.game.ClientboundBundleDelimiterPacket;
+import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.stream.LsfPacketClassifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,6 +28,38 @@ public final class LsfPacketPipeline {
             AttributeKey.valueOf("lsf_quic:connection_context");
 
     private LsfPacketPipeline() {
+    }
+
+    /**
+     * Called at HEAD of PacketEncoder.encode. Only multi-stream connections have a hint.
+     * The hint is consumed later by the outbound Frame adapter after the encoder/prepender.
+     * A bundle (delimiter + every child + closing delimiter) is forced to S0 so the
+     * vanilla bundler on the peer always sees it in order on one stream.
+     */
+    public static void onPacketEncoderHead(Channel channel, Packet<?> packet,
+                                            ConnectionProtocol state, PacketFlow flow) {
+        if (channel == null || packet == null) {
+            return;
+        }
+        LsfConnectionContext context = context(channel);
+        if (context == null || !context.isMultiStream() || context.isClosed()) {
+            return;
+        }
+        boolean delimiter = packet instanceof ClientboundBundleDelimiterPacket;
+        StreamType classified = null;
+        if (!delimiter) {
+            try {
+                LsfPacketClassifier.ProtocolState protocolState =
+                        LsfPacketClassifier.ProtocolState.valueOf(state.name());
+                LsfPacketClassifier.Direction direction = flow == PacketFlow.CLIENTBOUND
+                        ? LsfPacketClassifier.Direction.CLIENTBOUND
+                        : LsfPacketClassifier.Direction.SERVERBOUND;
+                classified = LsfPacketClassifier.classify(protocolState, direction, packet.getClass());
+            } catch (RuntimeException e) {
+                classified = StreamType.CONTROL;
+            }
+        }
+        LsfOutboundRouting.recordSelection(channel, delimiter, classified);
     }
 
     /** Called at TAIL of Connection.channelActive, before any Login packet can be processed. */

@@ -39,11 +39,20 @@ public final class LsfFrameOutboundHandler extends ChannelOutboundHandlerAdapter
         } finally {
             ReferenceCountUtil.release(buf);
         }
+        StreamType multiStreamSelection = context.isMultiStream()
+                ? LsfOutboundRouting.takeSelection(ctx.channel())
+                : null;
         try {
             ParsedPacket packet = parsePacket(raw);
-            long sequence = context.allocateOutboundSequence();
-            Frame frame = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.CONTROL, 0,
-                    sequence, Frame.DEPENDENCY_NONE, packet.packetId(), packet.encoded());
+            Frame frame;
+            if (context.isMultiStream()) {
+                frame = context.streamRouter().newOutboundPacketFrame(
+                        multiStreamSelection, packet.packetId(), packet.encoded());
+            } else {
+                long sequence = context.allocateOutboundSequence();
+                frame = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.CONTROL, 0,
+                        sequence, Frame.DEPENDENCY_NONE, packet.packetId(), packet.encoded());
+            }
             byte[] wire = FrameCodec.encode(frame, context.limits());
             ByteBuf out = ctx.alloc().buffer(wire.length);
             out.writeBytes(wire);
