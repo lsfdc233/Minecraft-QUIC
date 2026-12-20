@@ -1,14 +1,17 @@
-# Phase 3 — 调度、背压、依赖与安全合并 测试记录（进行中）
+# Phase 3 — 调度、背压、依赖与安全合并 测试记录（里程碑）
+
+> 状态：Phase 3 四块核心（WDRR、队列/背压/flow、Sequence/Dependency/Ordering、安全 Coalescing 白名单）与 WDRR/背压的 relay upload 接入已交付；**接收端 ordering/dependency、pre-chain coalescing 接线、online smoke、高负载/多玩家/长时验收尚未完成**，不宣称 Phase 3 全量验收通过。
 
 - 分支：`feature/phase-3-scheduler`（未合并 main）；当前代码基线 `da6813e`。
-- 本轮 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,727,238 bytes**，SHA-256 `97A21766201B8001E9491CC49BD14B2F4BBF4449FCEE681D03C26B1AEBD820A3`（`gradlew build` 2026-12-20 23:49，134 tests 通过）。
+- 本轮 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,727,238 bytes**，SHA-256 `97A21766201B8001E9491CC49BD14B2F4BBF4449FCEE681D03C26B1AEBD820A3`（`gradlew build` 2026-12-20 23:49；之后新增 relay 顺序 stress 测试，主代码/JAR 未变，2026-12-21 00:01 全量 135 tests 通过）。
 - 说明：此 JAR 包含 WDRR/队列/flow 已接入 `MultiStreamRelay` upload 路径，以及尚未接线的 ordering/coalescing 纯核心；不包含任何真实 Packet 合并注册、非零 dependency 或接收端 ordering 接线。
 
 ## 1. 自动化（2026-12-20）
 
-- 全量：**134 tests，0 failures/errors，27 个测试类**。
-- Phase 3 新增：WDRR 7、队列/背压/flow 9、Sequence/Dependency/Ordering 17、Coalescing 10、relay 非 HOL 1。
+- 全量：**135 tests，0 failures/errors，27 个测试类**（2026-12-21 00:01）。
+- Phase 3 新增：WDRR 7、队列/背压/flow 9、Sequence/Dependency/Ordering 17、Coalescing 10、relay 非 HOL/顺序 2。
 - relay 测试覆盖：BULK writer 的 OutputStream 被人为阻塞时 REALTIME 仍可写出并被读到；本地 EOF 时 BULK 仍阻塞，解除后排队的 REALTIME 仍能写完；本地/对端 clean EOF 与单流提前 EOF 失败（原 3 个 2D teardown 测试）。
+- 新增 relay 顺序 stress：交错发送 64 帧 × 5 流 = 320 帧，逐流验证全部按原 sequence 顺序到达、无丢帧/串流（`manyInterleavedFramesKeepExactPerStreamOrderThroughQueuesSchedulerAndWriters`，通过）。
 - **尚未做**：真实 Kwik/网络级阻塞与 MAX_DATA 反馈、压力、多玩家、长时稳定性、泄漏计量；ordering/coalescing 无集成测试。
 - 2C `/2` 与 Phase 1 `/1` 在当前 Phase 3 构建上已另行实机回归，见 §2b（offline dev 单次连接）。
 
@@ -65,3 +68,9 @@
 - [ ] online-mode/正版 smoke（如需维持 2D online 行为结论）。
 - [ ] 接收端 ordering/dependency 接入与 sender dependency 标注；pre-sequence coalescing 接入（默认空 registry）。
 - [ ] 高负载/丢包/慢 writer/多玩家/长时稳定性与 WDRR 实际效果；2D 客户端 teardown relay error 诊断问题仍未解。
+## 5. 里程碑收尾（2026-12-21 00:01）
+
+- 自动化：135 tests，0 failures，27 个测试类；JAR 9,727,238 bytes SHA-256 `97A21766…820A3`（main 代码与 da6813e 相同；后续只有测试与文档提交）。
+- 实机：同构建 offline dev 单次 2D /3 smoke（加入、W 移动、Disconnect、server group closed、帧数镜像），以及同构建 2C /2、Phase1 /1 各一次回归（均进服；2C 旧 relay error 标签仍在）。
+- 未完成/明确不算通过：2D online smoke；高负载/多玩家/长时/真实网络拥塞/性能；客户端 Disconnect relay error 根因；接收端 ordering/dependency 与 pre-sequence coalescing 接线（registry 仍为空）；`LsfBackpressureController.evaluate` 完整决策接口未接线上。
+- 所有纯核心与 relay 更改位于 `feature/phase-3-scheduler`，未合并 main；`main` = `c6e0eae`（Phase2D）。25565 未触碰。

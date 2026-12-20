@@ -51,7 +51,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
 
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
-- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**134 个 JUnit 测试全部通过**（27 个测试类；Phase 2D 的 90 个 + Phase 3 WDRR 7 个 + 队列/背压/flow 9 个 + Sequence/Dependency/Ordering 17 个 + Coalescing 10 个 + relay 非 HOL 1 个；纯状态机/编解码单测 + 本地 loopback/transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
+- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**135 个 JUnit 测试全部通过**（27 个测试类；Phase 2D 的 90 个 + Phase 3 WDRR 7 个 + 队列/背压/flow 9 个 + Sequence/Dependency/Ordering 17 个 + Coalescing 10 个 + relay 非 HOL/顺序 2 个；纯状态机/编解码单测 + 本地 loopback/transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
 ### 安装与配置 pin

@@ -207,6 +207,55 @@ class MultiStreamRelayTest {
     }
 
     @Test
+    @Timeout(30)
+    void manyInterleavedFramesKeepExactPerStreamOrderThroughQueuesSchedulerAndWriters() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ExecutorService pumpExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "relay-test-pump-caller-order");
+                thread.setDaemon(true);
+                return thread;
+            });
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
+                        fixture.abortAction(), "relay-test-order"));
+                int framesPerStream = 64;
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                for (int i = 0; i < framesPerStream; i++) {
+                    for (StreamType type : StreamType.values()) {
+                        byte[] payload = new byte[64];
+                        payload[0] = (byte) type.ordinal();
+                        payload[1] = (byte) i;
+                        Frame frame = new Frame(FrameType.MINECRAFT_PACKET, 0, type, type.defaultPriority(),
+                                2L + i, 0L, 0, payload);
+                        localOut.write(FrameCodec.encode(frame, LIMITS));
+                    }
+                }
+                localOut.flush();
+                fixture.localPeer.shutdownOutput();
+                for (PipedOutputStream remoteWriter : fixture.remoteWriters.values()) {
+                    remoteWriter.close();
+                }
+                assertFalse(result.get(10, TimeUnit.SECONDS), "ordered multi-stream transfer should finish cleanly");
+                for (StreamType type : StreamType.values()) {
+                    FrameInputStream peerIn = new FrameInputStream(fixture.peerInputs.get(type), LIMITS);
+                    for (int i = 0; i < framesPerStream; i++) {
+                        Frame received = peerIn.readFrame();
+                        assertNotNull(received, "missing frame " + i + " on " + type);
+                        assertEquals(type, received.streamType());
+                        assertEquals(2L + i, received.sequence(), "per-stream sequence order changed on " + type);
+                        assertEquals((byte) type.ordinal(), received.payload()[0]);
+                        assertEquals((byte) i, received.payload()[1]);
+                    }
+                    assertTrue(peerIn.readFrame() == null, "no extra frames expected on " + type);
+                }
+            } finally {
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
     @Timeout(20)
     void singleRemoteStreamEofBeforeLocalTeardownFailsAndAbortsWholeSession() throws Exception {
         try (Fixture fixture = new Fixture()) {
