@@ -43,8 +43,10 @@ INTERACTION |        128 |         0 |          0 |       128
 ENTITY      |          0 |        35 |         35 |          0
 BULK        |         63 |       209 |        209 |        63
 
-Interpretation: authenticated online-mode client used all five streams on ALPN lsf-quic/3; cipher skip executed on both sides (client setEncryptionKey / Youer setupEncryption, encrypted=true), compression skip on both sides, and custom payload packets in both directions stayed on CONTROL per classifier. Login/Configuration/Play succeeded. Counts mirror exactly.
-Disconnect note: after the user clicked Disconnect, the client helper logged 'relay error' as on the existing 2C single-stream disconnect, while the server group ended 'closed' and logged normal lost-connection / quit lines; no exception stack or residual session.
+Interpretation: authenticated online-mode client used all five streams on ALPN lsf-quic/3; CONTROL/REALTIME/BULK had frames in both directions, INTERACTION only client→server (128), ENTITY only server→client (35). Cipher skip executed on both sides (client setEncryptionKey / Youer setupEncryption, encrypted=true), compression skip on both sides. CustomPayload was observed in CONFIGURATION in both directions (classification logs only) and classified CONTROL. Login/Configuration/Play succeeded. Counts mirror exactly.
+Disconnect note: after the user clicked Disconnect, the client helper recorded `relay error` (MultiStreamRelay.pump returned failed=true; the caught Throwable is not logged with a stack trace, so the cause is undetermined), while the server group ended 'closed' and logged lost-connection / quit lines. The same client label occurred in the 2C single-stream regression. This teardown-path observation is not proven harmless; fault-injection/leak testing remains pending.
+# online-mode=true is a runtime server.property setting, not logged verbatim; evidence is PCL MSA launch setting, User Authenticator UUID and successful online-mode join.
+# Raw client shows no /tp,/summon,/data get,W interactions; those are offline-run actions. Online run: join, /Tpsbar commands, movement/interaction/entity/bulk traffic in counter logs.
 
 # Raw logs (ignored copies): .research/logs/pcl-client-2d-online-final.log, .research/logs/youer-2d-online-final.log.
 # Earlier online attempt log: .research/logs/pcl-client-2d-online.log (before final summary line).

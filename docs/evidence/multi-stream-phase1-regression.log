@@ -1,7 +1,7 @@
 # Phase 2D branch Phase 1 tunnel live regression — 2026-12-20 22:59 (Asia/Hong_Kong)
 # Same Phase 2D JAR (9,675,640 bytes SHA F356...CC4C) installed in isolated Youer b85b26e0 (127.0.0.1:25570, offline-mode).
 # Dev client switched to client.packet_aware=false so the Phase 1 raw QUIC tunnel path (ALPN lsf-quic/1) is selected;
-# server kept packet_aware=true/multi_stream=true but the client only offered ALPN lsf-quic/1. No packet-aware/multi-stream log appeared.
+# server kept packet_aware=true/multi_stream=true but the client only offered ALPN lsf-quic/1. No per-connection packet-aware/multi-stream session log appeared; server startup still printed multi_stream enabled + clamp WARN lines as configured.
 
 == Client (client-phase1-2d-regression.log) ==
 [22:59:15] [modloading-worker-0/INFO] [lsf_quic/]: LSF QUIC Transport loaded: LSF-QUIC/1 (Phase 1 tunnel + opt-in Phase 2C packet-aware Frame v2)
@@ -15,4 +15,6 @@
 [22:59:47] [Server thread/INFO]: Dev lost connection: 连接中断
 [22:59:47] [Server thread/INFO]: Dev退出了游戏
 
-Phase 1 TCP-byte-stream tunnel still connects, joins and cleans up with the multi-stream-capable JAR. After the test client.packet_aware was restored to true (and multi_stream to true).
+Phase 1 TCP-byte-stream tunnel still connects, joins, and the tunnel session logs ended (closed); server logged lost connection/quit.
+# Gradle wrapper caveat: raw client-phase1-2d-regression.log ends with '> Task :runClientJoinTest FAILED' / exit -1 / BUILD FAILED. After the disconnect and screenshot, the still-running dev client JVM was force-stopped during our cleanup to release Gradle; therefore the Gradle task exit was non-zero. The tunnel 'ended (closed)' and server left lines were logged before/around the disconnect; this was a test-harness teardown, not a tunnel failure.
+After the test client.packet_aware was restored to true (and multi_stream to true).

@@ -1,6 +1,7 @@
 # Phase 2D end-to-end multi-stream validation — 2026-12-20 22:44-22:45 (Asia/Hong_Kong)
-# Build: feature/phase-2d-multi-stream a30fbcc; JAR 9,675,205 bytes SHA-256 7E7B551F6F342F047C22F84707B867272602795059AA1CAA19F832BD8CD6C312.
-# Server: isolated real Youer 1.21.1-b85b26e0 (NeoForge 21.1.264), 127.0.0.1:25570, offline-mode=false, prevent-proxy-connections=false,
+# Run build: working tree matching later commit a30fbcc (JAR built 22:41, commit made 22:46); JAR 9,675,205 bytes SHA-256 7E7B551F6F342F047C22F84707B867272602795059AA1CAA19F832BD8CD6C312.
+# That JAR was replaced by the final clean rebuild; offline run was not repeated on the later final JAR (core behavior unchanged; extra diagnostic logging only).
+# Server: isolated real Youer 1.21.1-b85b26e0 (NeoForge 21.1.264), 127.0.0.1:25570, online-mode=false, prevent-proxy-connections=false,
 #   only lsf_quic-0.1.0-alpha.1.jar (new build), 0 plugins. server.packet_aware=true, server.multi_stream=true.
 #   Config had max_bidirectional_streams=1 and connection_buffer_bytes=4,194,304; startup raised effective values to 8 / 8,388,608 (warnings below).
 # Client: normal NeoForge 21.1.264 dev client, MC 1.21.1, gradlew runClientJoinTest, client.packet_aware=true, client.multi_stream=true.
@@ -34,6 +35,8 @@
 - /data get entity @e[type=minecraft:armor_stand,limit=1] Pos -> [5007.578452624664d, -60.0d, 5014.844016856235d] (22:44:57); F3 entity count became 2.
 - /tp Dev 5035 -60 5035 -> client 'Teleported Dev to 5035.500000, -60.000000, 5035.500000' (22:45:03), F3 coords updated; chunk column 314,314 loaded.
 - One mouse click sent an interaction/swing frame (INTERACTION outFrames=1).
+- After /tp the Youer raw log contains two 'Dev moved too quickly!' WARN lines — the vanilla command-teleport movement check, unrelated to transport.
+- /help was observed in the earlier first 2D run (22:38), not in this counter run.
 - Screenshots in docs/evidence: multi-stream-ingame.png, multi-stream-f3-moved.png, multi-stream-armor-stand-query.png, multi-stream-teleport.png.
 
 == Per-stream data frame counters at session end (same data on both sides, out/in swapped) ==
@@ -49,12 +52,12 @@ INTERACTION |          1 |         0 |          0 |         1
 ENTITY      |          0 |        14 |         14 |         0
 BULK        |         46 |       130 |        130 |        46
 
-Interpretation: all five logical streams carried real Minecraft packets in both directions; counters are identical on both endpoints with sender/receiver directions swapped.
+Interpretation: all five logical streams carried real Minecraft packets; CONTROL/REALTIME/BULK had frames in both directions, INTERACTION only client→server (1), ENTITY only server→client (14). Counters are identical on both endpoints with sender/receiver directions swapped.
 REALTIME carried player movement and teleport; INTERACTION carried the click; ENTITY carried the summoned armor stand; BULK carried chunk/light batches; CONTROL carried Login/Configuration/Play control.
 
 == Disconnect / cleanup note ==
-After normal Disconnect the server logged '[22:45:16] Dev lost connection: 连接中断' and '[22:45:17] Dev退出了游戏'; its group ended 'closed'.
-The client helper labelled its own normal disconnect 'relay error' (same label in existing Phase 2C single-stream disconnect; see second section). No client/server exception stack, leak, or reconnect was observed. This is a pre-existing client-side close-label quirk, not a transport error.
+After the user clicked Disconnect the server logged '[22:45:16] Dev lost connection: 连接中断' and '[22:45:17] Dev退出了游戏'; its group ended 'closed'.
+The client helper's MultiStreamRelay.pump returned failed=true and logged 'relay error' (source: a caught Throwable sets failed; the catch does not print a stack trace). The same label appeared in the 2C single-stream regression. The cause of this teardown-path failure was NOT determined from these logs; it is an unresolved observation, not proven harmless. Server side ended closed without a logged exception; resource-leak/fault-injection testing remains pending.
 
 == Phase 2C single-stream regression (same server still offered ALPN lsf-quic/2) ==
 # dev client temporarily set client.multi_stream=false (packet_aware=true); after the run restored to true.

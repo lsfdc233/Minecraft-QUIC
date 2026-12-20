@@ -1,6 +1,6 @@
-# Phase 2D — LSF Multi-Stream Routing 协议（设计稿 v1）
+# Phase 2D — LSF Multi-Stream Routing 协议（设计与验收记录 v1.1）
 
-- 状态：Phase 2D.1 协议设计；后续实现以本文为约束。
+- 状态：§1–§9 为协议设计/约束；§10–§14 为实现、验收与独立 review 修复记录（2026-12-20 晚）。
 - 适用于 Minecraft 1.21.1 / NeoForge 21.1.264 / Youer b85b26e0；Frame 线格式仍是 `docs/protocol/lsf-quic-v2.md` 的 Frame v2。
 - 本文只定义 **逻辑五 Stream 的创建、绑定、初始化、生命周期与路由规则**；不做 WDRR、依赖屏障、压缩或状态合并（Phase 3+）。
 
@@ -18,7 +18,7 @@
 
 | StreamType（wire id） | 名称 | 默认 priority | 主要用途 |
 |---:|---|---:|---|
-| 0 CONTROL | S0 Control | 0 (P0) | 登录、Configuration、控制、KeepAlive、PING/PONG/GO_AWAY、未分类保守流量 |
+| 0 CONTROL | S0 Control | 0 (P0) | 登录、Configuration、控制、KeepAlive、未分类保守流量（PING/PONG/GO_AWAY 仅预留，2D 未实现） |
 | 1 REALTIME | S1 Realtime | 0 (P0) | 玩家输入/移动等实时状态 |
 | 2 INTERACTION | S2 Interaction | 1 (P1) | 攻击、交互、使用物品、玩家操作结果 |
 | 3 ENTITY | S3 Entity | 2 (P2) | 实体/玩家状态更新 |
@@ -53,7 +53,7 @@
 3. 服务端在同一个 QUIC Connection（由传输层 `ApplicationProtocolConnection` 实例标识）上接受 Stream。每条新 Stream 在绑定前只允许 HANDSHAKE REQUEST；服务端验证 magic/版本/type/nonce/priority/flags/sequence 后，将该 QUIC Stream 绑定到 group 的 `StreamType`，回 HANDSHAKE ACCEPT。
 4. 一个 QUIC Connection 的第一个 REQUEST 定义该 group 的 ConnectionNonce；后续 Stream 的 nonce 必须相同；不同 nonce 的 REQUEST 返回 REJECT `NONCE_MISMATCH`。一个 Connection 不允许出现第二个 group 或第二套五条 Stream。
 5. 服务端在五个 StreamType 均绑定后进入 READY，并应在此前准备好后端 Minecraft Connection；客户端只有在五条 Stream 都收到 ACCEPT 后才进入 READY 并开始 Minecraft Login。这样 Login 的第一个包不会早于服务端后端就绪。
-6. READY 后：每条 Stream 只能使用其绑定的 StreamType、默认 priority；`MINECRAFT_PACKET` 才能承载包数据。S0 还可以承载 PING/PONG/GO_AWAY；S1–S4 不接受这些控制帧（2D 简化）。
+6. READY 后：每条 Stream 只能使用其绑定的 StreamType、默认 priority；`MINECRAFT_PACKET` 才能承载包数据。PING/PONG/GO_AWAY 为预留控制帧，2D 的 router/入站 adapter 目前直接拒绝；后续阶段再实现。
 7. 任何 Stream 在 init 之后再次出现 HANDSHAKE，或 `streamType`/priority 与绑定不一致，都按协议错误处理。
 
 ### 3.3 Stream 状态（每 Stream，每方向）
@@ -81,7 +81,9 @@ NEW → INITIALIZING (REQUEST sent/received) → OPEN (ACCEPT received/sent) →
 | 7 | INVALID_STATE | group 已 READY 或进入关闭流程，不再接受新 Stream |
 | 8 | INTERNAL_ERROR | 服务端内部失败；该 Stream 不进入 READY |
 
-REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、服务端 sequence=1、status=码）发出，随后只关闭该 Stream。对**畸形/无法解析**的初始化（bad magic/长度/未知 type/sequence 不为 1/priority 错误），服务端不猜、不回显正常响应，直接用传输层 stream error 中止该 Stream；不触及 group 其他 Stream（恶意重复由上层限流/关连接）。
+REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、服务端 sequence=1、status=码）发出，随后只关闭该 Stream：实现先半关闭发送方向（FIN），再 abort 读取方向，**不立即 resetStream**（Kwik reset 会丢弃发送缓冲，可能冲掉尚未被对端读取的 REJECT）。对**畸形/无法解析**的初始化（bad magic/长度/未知 type/sequence 不为 1/priority 错误），服务端不猜、不回显正常响应，直接用传输层 stream error 中止该 Stream；不触及 group 其他 Stream（恶意重复由上层限流/关连接）。
+
+实现现状：服务端当前实际会生成 `ALREADY_BOUND`、`NONCE_MISMATCH`、`INVALID_STATE` 三种 REJECT；`UNSUPPORTED_INIT_VERSION`/`UNSUPPORTED_FRAME_VERSION`/`UNSUPPORTED_STREAM_TYPE`/`TOO_MANY_STREAMS`/`INTERNAL_ERROR` 仅为协议保留枚举，当前在 decode 阶段抛错时直接 abort 该 Stream，不发送 REJECT。
 
 ## 4. Frame 路由规则（2D 阶段）
 
@@ -95,7 +97,7 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 
 - **正常关闭**：Minecraft 会话结束时关闭五条 Stream 的输出并关闭 QUIC Connection；每个 `LsfStreamContext` 变 CLOSED，释放其排队状态。
 - **独立 Stream 关闭**：只把目标 context 标 CLOSED/释放；其他 context 在 manager 层保持不变；上层 policy 按 §3.3 决定关闭整个会话。
-- **异常**：stream error/reset/FIN 被各自 reader 捕获并标该 context 异常/CLOSED；不泄漏 buffer/线程；把失败通知上层。未知/未绑定 Stream 的 Frame 永不进入 Minecraft dispatcher。
+- **异常**：stream error/reset/FIN 由 MultiStreamRelay 的 reader 捕获；正常收尾前任何单条远端流提前 EOF/FIN 都会关闭整个会话（本地上传先 EOF 才是 clean 路径）。设计上必须释放 buffer/线程并通知上层；本轮仅做了单元覆盖，未做故障注入与严格泄漏计量（见 §11 与 testing-phase2d §2）。未知/未绑定 Stream 的 Frame 永不进入 Minecraft dispatcher。
 - **重建**：不允许在同一个活跃 QUIC Connection / Minecraft 会话内静默重建某条逻辑 Stream（丢包/重排风险）；QUIC 断开后客户端必须建立**新的** QUIC Connection、生成新 nonce、重新创建并初始化五条 Stream，并重新做完整的 Minecraft Login。旧 manager/context 必须关闭丢弃。
 - **未知 Stream ID**：QUIC 数值 Stream ID 不是绑定；没有对应 group 绑定或未完成 HANDSHAKE 的 QUIC Stream 不路由到 Minecraft。新的未知 bidi Stream 的首帧不是合法 REQUEST 时，仅中止该 Stream；重复类型/超出五条返回 §3.4。
 - **非法 StreamType**：Frame decoder 对未知枚举已拒绝；已知但未绑定/与绑定不一致的类型是协议错误，按 Stream 异常处理，不交给 PacketDispatcher。
@@ -103,7 +105,7 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 
 ## 6. 资源与上限
 
-- server 的同 QUIC Connection 允许的 client-initiated bidi Stream 上限必须 ≥5；当前 Phase 2C 默认 `max_bidirectional_streams=1`，Phase 2D 启用多流时需提高到至少 5（并更新默认/配置说明）。客户端不得在 2D 模式创建超过五条的 LSF 逻辑 Stream。
+- 服务端默认保持 `max_bidirectional_streams=1`、`connection_buffer_bytes=4 MiB`（不放大 Phase 1/2C 的资源面）。仅当 `server.multi_stream=true` 时启动把 effective max streams 提高到至少 8（五条流 + 留一条测试拒绝余量），effective connection buffer 至少 `max(8 MiB, 5 × stream_buffer_bytes)` 且不超过 64 MiB；若配置的 per-stream buffer 超过 64 MiB/5，则 effective per-stream 夹紧到 64 MiB/5 并打 WARN。客户端不得在 2D 模式创建超过五条的 LSF 逻辑 Stream。
 - 每条 Stream 保留自己的 sequence 与队列上限；沿用 `ProtocolLimits`（2C 的 `PACKET_TRANSPORT`：maxPacketSize=2,097,151、maxFrameSize=2,097,176）；总连接预算仍按连接计，不能把五条 Stream 当作五份独立带宽。
 - 服务端 group 以传输层连接实例 + 显式 nonce 关联；不能只依赖猜测的 Stream 数值 ID 或创建顺序。
 
@@ -142,43 +144,55 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 - 首版不把 BlockUpdate/SectionBlocksUpdate/BlockEntityData 等独立放 S2/S3（与区块顺序耦合），仍走 S0；车辆/PlayerLookAt 等候选也留 S0。
 - 已确认的跨流风险（需要集成时显式处理/实测）：bundle 必须整组同流（delimiter + children 全部强制 S0）；Login/Respawn/StartConfiguration 状态切换屏障；S4 chunk vs S3 entity spawn、S0 block update；S1 teleport vs S4 chunk；S0 与 S1–S4 间无全局顺序。未解决前不得声称“多流不会破坏游戏状态”。
 
-## 11. 实现进度（2026-12-20 22:45）
+## 11. 实现进度（review 修复后，2026-12-20 深夜）
 
 - 核心：`StreamType` 默认 priority；`StreamInit` 25 字节 codec；`LsfStreamContext`/`LsfStreamManager`；`LsfPacketClassifier`；`LsfStreamRouter`；`FrameInputStream`/`FrameStreams`；`LsfOutboundRouting`。
-- 传输：connection-aware `QuicServerTransport.ConnectionStreamHandler`、`LsfServerStreamGroup`、`QuicClientTransport.connectMultiStream` + `QuicMultiStreamSession`、`QuicServerTransport` 真实 Kwik 集成测试。
-- Minecraft 集成：`TransportMode.QUIC_MULTISTREAM_V2` + `LsfConnectionContext.negotiatingMultiStream`；`PacketEncoderMixin` 在 encode HEAD 按真实 ProtocolInfo 状态/方向分类并写入 hint；bundle delimiter+children 强制 S0；`LsfFrameInboundHandler`/`LsfFrameOutboundHandler` 多流分支使用 per-stream sequence 与 `LsfStreamRouter` 校验；`LsfPacketPipeline.onPacketEncoderHead`。
-- 端到端接入：`QuicConnectionNegotiator.negotiateMultiStreamV2`；`QuicClientBridge` 多流预检/回退和 `MultiStreamRelay`；`QuicServerService` 按 `QuicConnection` 维护 `LsfServerStreamGroup`，一组一个 backend/context/slot；`QuicConfig` 增加 `client.multi_stream`/`server.multi_stream`（默认 false），服务端默认 max_bidirectional_streams=8、connection_buffer_bytes=8 MiB，并对旧配置在线程启动时提高 effective 值；会话结束按 StreamType 输出帧计数。
-- 自动化：全量 `gradlew build`（2026-12-20 22:51）：**85 tests，0 failures/errors**。当前 JAR：9,675,640 bytes，SHA-256 `F356CA69D07FB74FB465B285CC3FE4B320E5E4FC37130B803A638E87D4ACCC4C`。
-- 已实机验证 offline-mode（dev client ↔ 隔离 Youer b85b26e0）：ALPN `lsf-quic/3`、五条 stream 0/4/8/12/16、同一 group、Login/Configuration/Play、W 移动、/help、/summon armor_stand + 查询、/tp、左键点击、断开；五条流均有真实双向帧。2C 单流回归（ALPN lsf-quic/2）也通过。详见 `docs/evidence/multi-stream-youer-offline.log`。
-- 已实机验证 online-mode（PCL 正版账号 `LiSFeDCo_`，普通 NeoForge 21.1.264 客户端 ↔ 隔离 Youer b85b26e0）：ALPN `lsf-quic/3` + 5 条流，登录成功；客户端 `setEncryptionKey` 与 Youer `setupEncryption` 的 cipher skip 均命中；自定义 payload 分类日志显示 `ServerboundCustomPayloadPacket` / `ClientboundCustomPayloadPacket` 在 CONFIGURATION 下走 CONTROL；五条流统计双向镜像（见 §13）。
-- 剩余非 gate 项：真实流 reset/异常故障注入与严格泄漏度量、多玩家/性能/带插件；不影响本轮 2D 核心验收。详见 `docs/testing-phase2d.md`。
+- 传输：connection-aware `QuicServerTransport.ConnectionStreamHandler`（含 `onConnectionClosed`）、`LsfServerStreamGroup`、`QuicClientTransport.connectMultiStream` + `QuicMultiStreamSession`。
+- Minecraft 集成：`TransportMode.QUIC_MULTISTREAM_V2` + `LsfConnectionContext.negotiatingMultiStream`；`PacketEncoderMixin` 在 encode HEAD 按真实 ProtocolInfo 状态/方向分类并写 hint；bundle delimiter+children 强制 S0；`LsfFrameInboundHandler`/`LsfFrameOutboundHandler` 的多流分支用 per-stream sequence + `LsfStreamRouter`；`LsfPacketPipeline.onPacketEncoderHead`；自定义 payload 首次按方向分类日志。
+- 端到端：`QuicConnectionNegotiator.negotiateMultiStreamV2`；`QuicClientBridge` 多流预检（实现 `/3`→`/2`→TCP 选择路径，未专门实测回退）；`MultiStreamRelay`；`QuicServerService` 按 `QuicConnection` 维护 group，一组一个 backend/context/slot，断连/晚到流清理。
+- 资源默认：`QuicConfig` 默认保持 `max_bidirectional_streams=1`、`connection_buffer_bytes=4 MiB`；仅 `server.multi_stream=true` 启动时把 effective 提高到至少 8 / 8 MiB（per-stream > 64 MiB/5 时夹紧并 WARN）；`multi_stream` 默认 false。
+- 自动化：最终 clean build `2026-12-20 23:20 clean rebuild；gradlew clean build --no-build-cache 从已提交源码生成最终 JAR；test 任务首次因 Gradle in-progress-results-generic.bin 缺失异常，随后 gradlew test --rerun-tasks --no-build-cache 通过 90 tests，gradlew build 再跑 BUILD SUCCESSFUL`，**90 tests，0 failures/errors**；最终 JAR **9,679,056 bytes**，SHA-256 `856DB1C10BB3D5E699ED58F5C1722C8282218B02F38B79400DEFEE69E33ECAEA`。
+- 已实机验证（均在 review 修复前的 feature 构建；clean rebuild 后未重复完整实机）：
+  - offline dev client ↔ 隔离 Youer b85b26e0（online-mode=false）：ALPN `lsf-quic/3`、stream 0/4/8/12/16、group streams=5、Login/Configuration/Play、W 移动、`/help`（首轮）、`/summon armor_stand` + `/data get`、`/tp`、左键点击、断开；五条流均承载真实帧。
+  - online PCL 正版账号 `LiSFeDCo_` ↔ 隔离 Youer b85b26e0（online-mode=true）：ALPN `/3` + 5 条流登录进服，两端 cipher skip 与 compression skip 均命中；CONFIGURATION 双向 CustomPayload 分类为 CONTROL 后进服成功；五条流均承载真实帧。
+  - 2C `/2` 单流与 Phase1 `/1` 原始隧道在 multi-enabled 服务端上实机回归通过（均为 offline dev；2C 用上一版构建，Phase1 用 pre-clean final-build；Phase1 的 Gradle wrapper 因我们断开后强制停止 dev client 而以失败码结束）。
+- 逐流事实：offline `CONTROL 24/755, REALTIME 167/7, INTERACTION 1/0, ENTITY 0/14, BULK 46/130`；online `CONTROL 35/977, REALTIME 613/3, INTERACTION 128/0, ENTITY 0/35, BULK 63/209`（client out/in，server 镜像）。**S2 只有 client→server，S3 只有 server→client；其余三条双向。**
+- Review 修复（`8ea2d49` + `19a0fa3`）：README/证据审阅发现 overclaim，已按 `docs/testing-phase2d.md` §4 修正；代码 review 的 B1（含插入/断连竞态）、H1/H2/H3/H4、M1、M2、L1 均已处理，新增 bundle/relay/close 回调测试。最终复审 `.research/review-phase2d-rereview2.md` 结论：**代码层面可合并 main，无剩余 Blocker/High**；残余部分验证项与未做的故障注入/压力/性能见 `docs/testing-phase2d.md` §1–§2，**2D 合并不等于这些残余项已完成**。
 
 ## 12. 首次端到端实机验证（offline-mode，已通过）
 
-- 环境：Youer 1.21.1-b85b26e0，127.0.0.1:25570，offline-mode，仅 lsf_quic 0 插件；server.packet_aware=true、server.multi_stream=true；配置 max streams=1 / connection buffer=4 MiB，启动时提高到 effective 8 / 8 MiB（WARN 日志确认）。
+- 环境：Youer 1.21.1-b85b26e0，127.0.0.1:25570，online-mode=false，仅 lsf_quic 0 插件；server.packet_aware=true、server.multi_stream=true；配置 max streams=1 / connection buffer=4 MiB，启动时提高到 effective 8 / 8 MiB（WARN 日志确认）。
 - 客户端：普通 NeoForge 21.1.264 dev 客户端；client.packet_aware=true、client.multi_stream=true。Preflight：`ALPN lsf-quic/3; streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}`；服务端：`multi-stream group 1 accepted ... streams=5`。
-- 游戏动作：W 移动（F3 z 5007.608→5012.844）、/summon armor_stand、/data get entity、/tp Dev 5035 -60 5035、一次鼠标左键点击、正常断开。
+- 游戏动作：W 移动（F3 z 5007.608→5012.844）、`/summon armor_stand`、`/data get entity`、`/tp Dev 5035 -60 5035`、一次鼠标左键点击。`/help` 来自更早的第一轮 2D run。
 - 帧计数（客户端 out/in 与 Youer out/in 完全镜像）：
 
 | Stream | client out | client in | server out | server in |
-|---|---:|---:|---:|---:|
+|---|---:|---:|---:|---:|---:|
 | CONTROL | 24 | 755 | 755 | 24 |
 | REALTIME | 167 | 7 | 7 | 167 |
 | INTERACTION | 1 | 0 | 0 | 1 |
 | ENTITY | 0 | 14 | 14 | 0 |
 | BULK | 46 | 130 | 130 | 46 |
 
-- 结论：五条逻辑 Stream 都承载了真实 Minecraft 数据；S1 移动、S2 点击、S3 实体、S4 区块/光照、S0 Login/Configuration/Play 控制均符合分类。服务端 group 结束日志为 `closed`；客户端 helper 在正常断开时沿用既有 2C 的 'relay error' 标签（同样出现在 2C 回归的客户端日志），无异常栈，不是协议失败。
-- 2C 回归：client.multi_stream=false、packet_aware=true 时，同一服务端以 `ALPN lsf-quic/2 (stream 0)` 登录进服成功；服务端没有创建 multi-stream group。
+- 结论：五条逻辑 Stream 都承载了真实 Minecraft 数据；S1 移动、S2 点击、S3 实体、S4 区块/光照、S0 Login/Configuration/Play 控制均符合分类。服务端 group 结束日志为 `closed`；客户端 helper 走了 `MultiStreamRelay` 的 failed=true 分支并记录 `relay error`（pump 当时不打印异常栈，原因未定位；2C 回归同样如此；不能宣称无害）。
+- 2C 回归：client.multi_stream=false、packet_aware=true 时，同一服务端以 `ALPN lsf-quic/2 (stream 0)` 登录进服成功；服务端没有创建 multi-stream group。（上一版 9,675,205 JAR）
 - 证据：`docs/evidence/multi-stream-youer-offline.log`；截图 `docs/evidence/multi-stream-*.png`；ignored 原始日志 `.research/logs/*-2d-*-success.log` / `*-2c-regression-2d.log`。
-- 尚未验证：2D online-mode、显式自定义 payload、独立 stream 异常/重建压力、多玩家/性能；见 §11 的未完成列表。
-## 13. Online-mode 正版验收与自定义 Payload（已通过）
 
-- 环境：隔离 Youer b85b26e0，`127.0.0.1:25570`，`online-mode=true`、`prevent-proxy-connections=false`，仅 lsf_quic、0 插件；`server.packet_aware=true`、`server.multi_stream=true`，effective max streams=8 / connection buffer=8,388,608。
-- 客户端：PCL 启动的普通 1.21.1 / NeoForge 21.1.264，账号 `LiSFeDCo_`（User Authenticator UUID `6a92ebb8-2813-4899-84b9-6e54289f9023`）；同一 JAR/config（`client.packet_aware=true`、`client.multi_stream=true`）。
-- 客户端：`ALPN lsf-quic/3` preflight streams 0/4/8/12/16 成功；`skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true`；`skipped vanilla compression setup (validate=false)`；`custom payload ServerboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=SERVERBOUND)`。
+## 13. Online-mode 正版验收与 CustomPayload（有限证据）
+
+- 环境：隔离 Youer b85b26e0，`127.0.0.1:25570`，`online-mode=true`（运行设置，不在日志文本中直接打印）、`prevent-proxy-connections=false`，仅 lsf_quic、0 插件；`server.packet_aware=true`、`server.multi_stream=true`，effective max streams=8 / connection buffer=8,388,608。
+- 客户端：PCL 启动的普通 1.21.1 / NeoForge 21.1.264，账号 `LiSFeDCo_`（User Authenticator UUID `6a92ebb8-2813-4899-84b9-6e54289f9023`）；`client.packet_aware=true`、`client.multi_stream=true`。
+- 客户端：`ALPN lsf-quic/3` preflight streams 0/4/8/12/16；`skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true`；`skipped vanilla compression setup (validate=false)`；`custom payload ServerboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=SERVERBOUND)`。
 - 服务端：`multi-stream group 1 accepted ... streams=5`；`skipped Minecraft stream cipher setup via setupEncryption; Connection.encrypted=true`；`UUID of player LiSFeDCo_ is 6a92...`；`skipped vanilla compression setup (validate=true)`；`custom payload ClientboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=CLIENTBOUND)`；`LiSFeDCo_加入了游戏`。
-- 五条流计数（客户端 out/in；server 为镜像）：CONTROL 35/977、REALTIME 613/3、INTERACTION 128/0、ENTITY 0/35、BULK 63/209；server 对应 out/in：977/35、3/613、0/128、35/0、209/63。
-- 用户点击 Disconnect 后，server group 结束 `closed` 并记录 lost connection / 退出了游戏；客户端仅沿用既有 'relay error' 标签，无异常栈。
-- 证据：`docs/evidence/multi-stream-youer-online.log`、`docs/evidence/multi-stream-online-success.png`；原始日志保存在 ignored `.research/logs/`。账号邮箱未写入仓库。
-- 这说明 online-mode 下 2D 多流与自定义 payload（至少 Configuration 双向）均可正常工作；仍无 WDRR、依赖屏障或状态合并。
+- 五条流计数（客户端 out/in；server 为镜像）：CONTROL 35/977、REALTIME 613/3、INTERACTION 128/0、ENTITY 0/35、BULK 63/209；server 对应 out/in：977/35、3/613、0/128、35/0、209/63。S2 仅 client→server，S3 仅 server→client。
+- Disconnect 后 server group 结束 `closed` 并记录 lost connection/退出了游戏；客户端 helper 记录 `relay error`（failed=true；原因未定位）。
+- 证据：`docs/evidence/multi-stream-youer-online.log`、`docs/evidence/multi-stream-online-success.png`；原始日志在 ignored `.research/logs/`。账号邮箱未写入仓库。
+- **自定义 Payload 仅部分验证**：只有 CONFIGURATION 阶段两方向的分类日志；没有自定义 mod channel、PLAY 阶段 CustomPayload、内容或大包往返断言。仍无 WDRR/依赖屏障/状态合并。
+
+## 14. Independent review 的修复摘要（2026-12-20 深夜）
+
+- Review 基线 `609b7e9`：`.research/review-phase2d.md` 结论为“需修复，不可合并”。修复提交 `8ea2d49`、`19a0fa3`；第一次复审 `.research/review-phase2d-rereview.md` 仍要求修复 B1 窄竞态与 H4 对端正常关闭；第二次复审 `.research/review-phase2d-rereview2.md` 结论为 **代码可合并，无剩余 Blocker/High**。
+- 已修复：READY 前断连 group/slot 泄漏 + 晚到流重建（B1）；REJECT 后立即 reset 致 REJECT 丢失（H1，改 graceful FIN）；ACCEPT 写失败后 group 卡死（H2，关 group）；READY 后单流提前 EOF 被忽略（H3，协调五流 FIN 在 500ms grace 内 clean；单流/部分 FIN 超时失败）；多流 per-stream buffer > 64 MiB/5 预算不变量（M1）；默认资源放大到 /1、/2（M2，默认恢复 1/4 MiB，仅 multi effective 提高）；预留控制帧不一致（L1，明确拒绝）。
+- 新增/调整测试：`LsfOutboundRoutingTest`（bundle 开闭与子包强制 S0）、`MultiStreamRelayTest`（单流 EOF、五流 EOF、本地先 EOF 的 clean 路径）、connection-close 回调断言、延迟读 REJECT、修正 wrongType 测试命名。
+- 文档/证据审阅同时纠正：五条流“双向”的误表述、测试计数 85、bundle 测试、relay error 归因、Phase1 Gradle exit、旧 JAR/commit 时间线、2D fallback 未测、CustomPayload 仅部分验证。
+- 仍未做（不得声称已完成）：真实 reset/故障注入与泄漏计量、ACCEPT 写失败注入单测、多玩家/高负载/长时/性能、重连重建、2D→2C/TCP fallback、带插件 Youer。
