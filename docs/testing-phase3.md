@@ -1,8 +1,8 @@
 # Phase 3 — 调度、背压、依赖与安全合并 测试记录（里程碑）
 
-> 状态：Phase 3 四块核心（WDRR、队列/背压/flow、Sequence/Dependency/Ordering、安全 Coalescing 白名单）与 WDRR/背压的 relay upload 接入已交付；**接收端 ordering/dependency、pre-chain coalescing 接线、online smoke、高负载/多玩家/长时验收尚未完成**，不宣称 Phase 3 全量验收通过。
+> 状态：Phase 3 四块核心（WDRR、队列/背压/flow、Sequence/Dependency/Ordering、安全 Coalescing 白名单）与 WDRR/背压的 relay upload 接入已交付并合并 main；**接收端 ordering/dependency、pre-chain coalescing 接线仍未启用**（packet 语义分析见 §7），高负载/多玩家/长时/性能验收未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
 
-- 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，本次收尾后合并 main。
+- 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，已合并 `main`（fast-forward 到 `46b5bd8`；此后仅文档状态更新）。
 - **最终 clean build（2026-12-21 00:49）**：`gradlew clean build --no-build-cache`，**161 tests / 31 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,729,696 bytes**，SHA-256 `A4A20F9CB33A933BE544A577FA0F774608436AEF7DF89C2A1C4ED4374D89C18C`。
 - 历史构建：c87a8be build 9,729,698 / `CAE0AC79…E0440` 用于 online smoke；teardown 修复 28b7159 JAR 9,727,718 / `1BD0F6E8…24FA`；da6813e 9,727,238 / `97A2…0A3`。
 - 说明：此 JAR 包含 WDRR/队列/flow 已接入 `MultiStreamRelay` upload 路径，以及尚未接线的 ordering/coalescing 纯核心；不包含任何真实 Packet 合并注册、非零 dependency 或接收端 ordering 接线。
