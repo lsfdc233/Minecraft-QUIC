@@ -38,7 +38,13 @@ public final class QuicConnectionNegotiator {
 
         @Override
         public void close() {
-            context.close();
+            try {
+                context.close();
+            } finally {
+                if (session.isOpen()) {
+                    session.close();
+                }
+            }
         }
     }
 
@@ -51,7 +57,13 @@ public final class QuicConnectionNegotiator {
 
         @Override
         public void close() {
-            context.close();
+            try {
+                context.close();
+            } finally {
+                if (session.isOpen()) {
+                    session.close();
+                }
+            }
         }
     }
 
@@ -102,6 +114,7 @@ public final class QuicConnectionNegotiator {
         try {
             LsfConnectionContext context = LsfConnectionContext.negotiatingMultiStream(
                     logicalHost, logicalPort, limits, session.router(), session::close);
+            context.deferTransportCloseOnChannelInactive();
             context.markActive();
             return new NegotiatedMulti(session, context);
         } catch (RuntimeException e) {
@@ -141,6 +154,7 @@ public final class QuicConnectionNegotiator {
         try {
             LsfConnectionContext context = LsfConnectionContext.negotiating(
                     TransportMode.QUIC_PACKET_V2, logicalHost, logicalPort, limits, session::close);
+            context.deferTransportCloseOnChannelInactive();
             context.markActive();
             return new Negotiated(session, context);
         } catch (RuntimeException e) {

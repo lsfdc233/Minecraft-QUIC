@@ -77,6 +77,26 @@ class QuicConnectionNegotiatorTest {
     }
 
     @Test
+    @Timeout(40)
+    void relayManagedChannelInactiveClosesPipelineStateButKeepsSessionOpenUntilNegotiatedClose() throws Exception {
+        try (ServerHandle server = startServer(stream -> { }, stream -> { })) {
+            QuicConnectionNegotiator.Negotiated negotiated = QuicConnectionNegotiator.negotiatePacketV2(
+                    "play.example.test", 25565, "localhost", server.port(), identity.pin(),
+                    Duration.ofSeconds(3), Duration.ofSeconds(10), ProtocolLimits.DEFAULT);
+            try {
+                assertTrue(negotiated.session().isOpen());
+                negotiated.context().onChannelInactive(); // what LsfFrameInboundHandler.channelInactive calls
+                assertTrue(negotiated.context().isClosed(), "Minecraft pipeline context is closed immediately");
+                assertTrue(negotiated.session().isOpen(),
+                        "client relay must still be able to drain and FIN after the Minecraft channel goes inactive");
+            } finally {
+                negotiated.close();
+            }
+            assertFalse(negotiated.session().isOpen(), "Negotiated.close closes the session once pump() has returned");
+        }
+    }
+
+    @Test
     @Timeout(30)
     void pinMismatchIsASecurityFailureAndNotAFallback() throws Exception {
         AtomicInteger v2Calls = new AtomicInteger();

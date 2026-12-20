@@ -351,8 +351,18 @@ public final class MultiStreamRelay {
                                 }
                             }
                         } catch (Throwable t) {
-                            LOGGER.warn("LSF QUIC multi-stream relay {} download stream {} failed: {}", threadName, type, t.toString(), t);
-                            fail.run();
+                            if (localEof.get()) {
+                                // Local Minecraft closed first (normal Disconnect). Its receive socket may
+                                // reject remaining writes; the local side is gone, so do not relabel the
+                                // whole session as a transport failure. Other stream/download readers still
+                                // observe the peer's FINs and finish normally; upload has already closed
+                                // all five outputs after draining queued work.
+                                LOGGER.debug("LSF QUIC multi-stream relay {} download stream {} ended after local EOF: {}",
+                                        threadName, type, t.toString());
+                            } else {
+                                LOGGER.warn("LSF QUIC multi-stream relay {} download stream {} failed: {}", threadName, type, t.toString(), t);
+                                fail.run();
+                            }
                         } finally {
                             finished.countDown();
                         }

@@ -37,6 +37,8 @@ public final class LsfConnectionContext implements AutoCloseable {
     private final AtomicLong nextOutboundSequence = new AtomicLong(Frame.SEQUENCE_START);
     private final AtomicLong expectedInboundSequence = new AtomicLong(Frame.SEQUENCE_START);
     private final AtomicBoolean closeActionRan = new AtomicBoolean(false);
+    /** Client relay contexts keep the QUIC session alive after the Minecraft channel closes so the relay can drain/FIN. */
+    private volatile boolean deferTransportCloseOnChannelInactive;
 
     private LsfConnectionContext(
             TransportMode mode,
@@ -208,6 +210,25 @@ public final class LsfConnectionContext implements AutoCloseable {
         if (isClosed()) {
             throw new IllegalStateException("Connection context " + id + " is closed");
         }
+    }
+
+    /** Marks a client relay-owned context: channelInactive closes only pipeline state, not the QUIC transport. */
+    void deferTransportCloseOnChannelInactive() {
+        this.deferTransportCloseOnChannelInactive = true;
+    }
+
+    /**
+     * Called by the inbound adapter on Netty channelInactive. For client relay-owned contexts the
+     * QUIC session must stay open until the loopback relay drains outbound queues and sends FINs;
+     * QuicConnectionNegotiator's Negotiated.close()/serve finally closes the session after pump()
+     * returns. All other contexts keep the original immediate close behavior.
+     */
+    public void onChannelInactive() {
+        if (deferTransportCloseOnChannelInactive) {
+            state.set(State.CLOSED);
+            return;
+        }
+        close();
     }
 
     /** Closes the context and runs its close action at most once; safe in any state. */

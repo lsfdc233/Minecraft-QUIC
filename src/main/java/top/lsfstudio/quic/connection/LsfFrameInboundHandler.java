@@ -111,7 +111,7 @@ public final class LsfFrameInboundHandler extends ByteToMessageDecoder {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-        context.close();
+        context.onChannelInactive();
         super.channelInactive(ctx);
     }
 }
