@@ -144,6 +144,6 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 
 ## 11. 实现进度（2026-12-20 22:20）
 
-- 已完成并通过单测：`StreamType` 默认 priority；`StreamInit` 25 字节 codec（`StreamInitTest`）；`LsfStreamContext` / `LsfStreamManager`（`LsfStreamManagerTest`）；`LsfPacketClassifier`（`LsfPacketClassifierTest`）；`LsfStreamRouter`（`LsfStreamRouterTest`）。本轮新增 27 个测试；后续需全量回归。
+- 已完成并通过单测：`StreamType` 默认 priority；`StreamInit` 25 字节 codec（`StreamInitTest`）；`LsfStreamContext` / `LsfStreamManager`（`LsfStreamManagerTest`）；`LsfPacketClassifier`（`LsfPacketClassifierTest`）；`LsfStreamRouter`（`LsfStreamRouterTest`）。本轮新增 27 个测试；全量 `gradlew test` 为 **76 tests，0 failures/errors**（2026-12-20 22:21）。
 - 尚未实现/接入：connection-aware server handler（同一 ApplicationProtocolConnection 的 per-connection group）、客户端 5 条 bidi stream 创建与等待全部 ACCEPT、PacketEncoder mixin/分类 hint/bundle 状态、5 条 stream 的 relay 与 backend 1:1 分组、ALPN `lsf-quic/3` 注册与配置开关、server max streams/connection buffer 默认值调整、多人/实机多流验收。
 - 因此 Phase 2D 目前只有协议与核心状态机/分类器，**尚未完成多流数据传输，不应视为验收通过**。
