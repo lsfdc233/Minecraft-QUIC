@@ -29,9 +29,11 @@ import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,10 +55,15 @@ public final class QuicServerService {
     private static final int MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT = 8;
     private static final long MULTI_STREAM_EFFECTIVE_MIN_CONNECTION_BUFFER = 8L * 1024L * 1024L;
     private static final long MAX_EFFECTIVE_CONNECTION_BUFFER = 64L * 1024L * 1024L;
+    private static final long MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER =
+            MAX_EFFECTIVE_CONNECTION_BUFFER / StreamType.values().length;
 
     private static final Set<Socket> BACKEND_SOCKETS = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<QuicConnection, LsfServerStreamGroup> MULTI_GROUPS = new ConcurrentHashMap<>();
     private static final Set<LsfServerStreamGroup> MULTI_GROUP_SLOTS = ConcurrentHashMap.newKeySet();
+    /** Weak markers for QUIC connections already torn down; late stream callbacks must not create a new group. */
+    private static final Set<QuicConnection> CLOSED_MULTI_CONNECTIONS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private static final AtomicInteger TUNNEL_IDS = new AtomicInteger();
     private static volatile boolean stopping;
     private static volatile boolean shutdownHookInstalled;
@@ -133,10 +140,12 @@ public final class QuicServerService {
                                 maxBidirectionalStreams, MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT);
                         maxBidirectionalStreams = MULTI_STREAM_EFFECTIVE_MIN_CONCURRENT;
                     }
-                    long requiredBuffer = Math.max(MULTI_STREAM_EFFECTIVE_MIN_CONNECTION_BUFFER, streamBufferBytes * 5L);
-                    if (requiredBuffer > MAX_EFFECTIVE_CONNECTION_BUFFER) {
-                        requiredBuffer = MAX_EFFECTIVE_CONNECTION_BUFFER;
+                    if (streamBufferBytes > MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER) {
+                        LOGGER.warn("LSF QUIC Phase 2D: server.stream_buffer_bytes={} cannot fit five streams in the 64 MiB connection budget; using effective {}",
+                                streamBufferBytes, MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER);
+                        streamBufferBytes = MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER;
                     }
+                    long requiredBuffer = Math.max(MULTI_STREAM_EFFECTIVE_MIN_CONNECTION_BUFFER, streamBufferBytes * 5L);
                     if (connectionBufferBytes < requiredBuffer) {
                         LOGGER.warn("LSF QUIC Phase 2D: server.connection_buffer_bytes={} is below the five-stream safe budget; using effective {}",
                                 connectionBufferBytes, requiredBuffer);
@@ -161,7 +170,17 @@ public final class QuicServerService {
                 }
                 if (multiStream) {
                     endpointBuilder.additionalProtocol(QuicProtocol.ALPN_MULTI_STREAM_V2,
-                            (QuicConnection connection, QuicStream stream) -> handleMultiStream(connection, stream));
+                            new QuicServerTransport.ConnectionStreamHandler() {
+                                @Override
+                                public void accept(QuicConnection connection, QuicStream stream) {
+                                    handleMultiStream(connection, stream);
+                                }
+
+                                @Override
+                                public void onConnectionClosed(QuicConnection connection) {
+                                    handleMultiConnectionClosed(connection);
+                                }
+                            });
                     LOGGER.info("LSF QUIC Phase 2D multi-stream enabled: alpn={}, effective max_bidirectional_streams={}, connection_buffer_bytes={}",
                             QuicProtocol.ALPN_MULTI_STREAM_V2, maxBidirectionalStreams, connectionBufferBytes);
                 }
@@ -242,6 +261,7 @@ public final class QuicServerService {
         }
         MULTI_GROUPS.clear();
         MULTI_GROUP_SLOTS.clear();
+        CLOSED_MULTI_CONNECTIONS.clear();
         for (Socket socket : BACKEND_SOCKETS) {
             try {
                 socket.close();
@@ -390,13 +410,16 @@ public final class QuicServerService {
     }
     /** Phase 2D: connection-aware entry; one group and one backend per QUIC connection. */
     private static void handleMultiStream(QuicConnection connection, QuicStream stream) {
-        if (stopping || streamExecutor == null) {
+        if (stopping || streamExecutor == null || CLOSED_MULTI_CONNECTIONS.contains(connection)) {
             abortStream(stream);
             return;
         }
         LsfServerStreamGroup group;
         try {
             group = MULTI_GROUPS.computeIfAbsent(connection, c -> {
+                if (CLOSED_MULTI_CONNECTIONS.contains(c)) {
+                    return null;
+                }
                 if (!streamSlots.tryAcquire()) {
                     LOGGER.warn("LSF QUIC multi-stream connection limit reached; rejecting a stream");
                     return null;
@@ -426,6 +449,33 @@ public final class QuicServerService {
             return;
         }
         group.acceptStream(stream);
+    }
+
+    /**
+     * Kwik's per-connection callback thread: only look up and schedule cleanup. If a QUIC
+     * connection dies before all five StreamInit requests arrive, no readyFuture completion
+     * would otherwise release this group's map entry and streamSlots permit.
+     */
+    private static void handleMultiConnectionClosed(QuicConnection connection) {
+        CLOSED_MULTI_CONNECTIONS.add(connection);
+        LsfServerStreamGroup group = MULTI_GROUPS.get(connection);
+        if (group == null) {
+            return;
+        }
+        Runnable cleanup = () -> {
+            group.close(RELAY_ERROR, "QUIC connection closed");
+            cleanupMultiGroup(connection, group);
+        };
+        ExecutorService executor = streamExecutor;
+        if (executor != null) {
+            try {
+                executor.execute(cleanup);
+                return;
+            } catch (RuntimeException rejected) {
+                // fall through to inline best-effort cleanup
+            }
+        }
+        cleanup.run();
     }
 
     private static void cleanupMultiGroup(QuicConnection connection, LsfServerStreamGroup group) {

@@ -28,8 +28,8 @@ class LsfStreamRouterTest {
         LsfStreamRouter router = new LsfStreamRouter(readyClient());
         assertEquals(StreamType.BULK, router.route(FrameType.MINECRAFT_PACKET, StreamType.BULK));
         assertEquals(StreamType.CONTROL, router.route(FrameType.MINECRAFT_PACKET, null));
-        for (FrameType control : new FrameType[]{FrameType.PING, FrameType.PONG, FrameType.GO_AWAY}) {
-            assertEquals(StreamType.CONTROL, router.route(control, StreamType.BULK));
+        for (FrameType reserved : new FrameType[]{FrameType.PING, FrameType.PONG, FrameType.GO_AWAY}) {
+            assertThrows(IllegalArgumentException.class, () -> router.route(reserved, StreamType.BULK));
         }
         assertThrows(IllegalArgumentException.class, () -> router.route(FrameType.HANDSHAKE, StreamType.CONTROL));
         assertThrows(NullPointerException.class, () -> router.route(null, StreamType.CONTROL));
@@ -76,7 +76,8 @@ class LsfStreamRouterTest {
         LsfStreamContext context = router.validateInboundData(StreamType.BULK, bulkData);
         assertEquals(StreamType.BULK, context.streamType());
         Frame ping = new Frame(FrameType.PING, 0, StreamType.CONTROL, 0, 2L, 0, 0, new byte[0]);
-        assertEquals(StreamType.CONTROL, router.validateInboundData(StreamType.CONTROL, ping).streamType());
+        // Phase 2D reserves PING/PONG/GO_AWAY but does not implement them in the data path.
+        assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.CONTROL, ping));
         assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.BULK, ping));
         assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.ENTITY,
                 new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.ENTITY, 0, 2L, 0, 0x58, new byte[]{0x58})));

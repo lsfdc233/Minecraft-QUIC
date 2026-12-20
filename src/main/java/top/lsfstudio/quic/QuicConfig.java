@@ -108,8 +108,8 @@ public final class QuicConfig {
                 .comment("QUIC idle timeout in milliseconds.")
                 .defineInRange("idle_timeout_ms", 30000, 5000, 300000);
         SERVER_MAX_BIDIRECTIONAL_STREAMS = builder
-                .comment("Maximum concurrent client-initiated bidirectional streams per QUIC connection. Phase 1/2C use one stream; Phase 2D needs at least 5 and uses 8 by default to leave one stream for an application-level REJECT.")
-                .defineInRange("max_bidirectional_streams", 8, 1, 64);
+                .comment("Maximum concurrent client-initiated bidirectional streams per QUIC connection. Phase 1/2C use one stream; Phase 2D needs at least 5 and, when server.multi_stream=true, the effective value is raised to at least 8 (leaving one stream for an application-level REJECT).")
+                .defineInRange("max_bidirectional_streams", 1, 1, 64);
         SERVER_MAX_CONNECTIONS = builder
                 .comment("Maximum simultaneously bridged QUIC streams/connections. Further streams are refused without affecting TCP.")
                 .defineInRange("max_connections", 256, 1, 10000);
@@ -117,8 +117,8 @@ public final class QuicConfig {
                 .comment("Per-stream receive buffer in bytes. Larger values allow more in-flight data per stream.")
                 .defineInRange("stream_buffer_bytes", 1048576, 65536, 16777216);
         SERVER_CONNECTION_BUFFER_BYTES = builder
-                .comment("Per-connection total receive buffer in bytes. Phase 2D's five streams share this budget; default 8 MiB covers five 1 MiB stream buffers with margin.")
-                .defineInRange("connection_buffer_bytes", 8388608, 131072, 67108864);
+                .comment("Per-connection total receive buffer in bytes. Phase 2D's five streams share this budget; when server.multi_stream=true the effective value is raised to at least 8 MiB (and capped/stream-clamped so five streams fit).")
+                .defineInRange("connection_buffer_bytes", 4194304, 131072, 67108864);
         builder.pop();
 
         SPEC = builder.build();

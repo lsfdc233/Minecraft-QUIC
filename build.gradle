@@ -74,6 +74,8 @@ dependencies {
     // EmbeddedChannel unit tests for the LSF frame adapters need the same Netty line as Minecraft.
     testImplementation 'io.netty:netty-transport:4.1.97.Final'
     testImplementation 'io.netty:netty-codec:4.1.97.Final'
+    // MultiStreamRelay logs failure causes through SLF4J; unit tests run without the Minecraft classpath.
+    testImplementation 'org.slf4j:slf4j-api:2.0.9'
 }
 
 tasks.withType(JavaCompile).configureEach {

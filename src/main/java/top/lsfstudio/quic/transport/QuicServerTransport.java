@@ -1,5 +1,7 @@
 package top.lsfstudio.quic.transport;
 
+import tech.kwik.core.ConnectionListener;
+import tech.kwik.core.ConnectionTerminatedEvent;
 import tech.kwik.core.QuicConnection;
 import tech.kwik.core.QuicStream;
 import tech.kwik.core.log.NullLogger;
@@ -53,6 +55,14 @@ public final class QuicServerTransport implements AutoCloseable {
     @FunctionalInterface
     public interface ConnectionStreamHandler {
         void accept(QuicConnection connection, QuicStream stream);
+
+        /**
+         * Called once on Kwik's per-connection callback thread when the QUIC connection
+         * terminates. Implementations must be non-blocking (schedule cleanup on their
+         * own executor). Default no-op preserves lambda handlers.
+         */
+        default void onConnectionClosed(QuicConnection connection) {
+        }
     }
 
     public static final int DEFAULT_MAX_BIDIRECTIONAL_STREAMS = 16;
@@ -232,6 +242,16 @@ public final class QuicServerTransport implements AutoCloseable {
         public ApplicationProtocolConnection createConnection(String protocol, QuicConnection connection) {
             final QuicConnection owner = Objects.requireNonNull(connection, "connection");
             if (connectionHandler != null) {
+                owner.setConnectionListener(new ConnectionListener() {
+                    @Override
+                    public void disconnected(ConnectionTerminatedEvent event) {
+                        try {
+                            connectionHandler.onConnectionClosed(owner);
+                        } catch (RuntimeException ignored) {
+                            // Listener callback must never fail the Kwik event thread.
+                        }
+                    }
+                });
                 return new ApplicationProtocolConnection() {
                     @Override
                     public void acceptPeerInitiatedStream(QuicStream stream) {

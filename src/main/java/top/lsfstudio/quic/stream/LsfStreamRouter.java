@@ -33,7 +33,7 @@ public final class LsfStreamRouter {
         Objects.requireNonNull(frameType, "frameType");
         return switch (frameType) {
             case MINECRAFT_PACKET -> classifierSelection == null ? StreamType.CONTROL : classifierSelection;
-            case PING, PONG, GO_AWAY -> StreamType.CONTROL;
+            case PING, PONG, GO_AWAY -> throw new IllegalArgumentException(frameType + " is reserved but not implemented in the Phase 2D data path");
             case HANDSHAKE -> throw new IllegalArgumentException("StreamInit HANDSHAKE is owned by LsfStreamManager, not data routing");
         };
     }
@@ -86,11 +86,8 @@ public final class LsfStreamRouter {
         }
         switch (frame.frameType()) {
             case MINECRAFT_PACKET -> { }
-            case PING, PONG, GO_AWAY -> {
-                if (boundStreamType != StreamType.CONTROL) {
-                    throw new IllegalArgumentException(frame.frameType() + " is only allowed on S0 CONTROL");
-                }
-            }
+            case PING, PONG, GO_AWAY -> throw new IllegalArgumentException(frame.frameType()
+                    + " is reserved but not implemented in the Phase 2D data path");
             case HANDSHAKE -> throw new IllegalArgumentException("Duplicate StreamInit/HANDSHAKE after initialization");
         }
         return context;

@@ -1,5 +1,7 @@
 package top.lsfstudio.quic.bridge;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.FrameCodec;
 import top.lsfstudio.quic.protocol.v2.FrameFormatException;
@@ -26,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * are written to the local socket atomically under one lock.
  */
 public final class MultiStreamRelay {
+    private static final Logger LOGGER = LoggerFactory.getLogger("lsf_quic");
     private static final long RELAY_ERROR = 0x50L;
 
     private MultiStreamRelay() {
@@ -59,12 +62,12 @@ public final class MultiStreamRelay {
         Runnable abort = remoteAbort == null ? () -> { } : remoteAbort;
         AtomicBoolean failed = new AtomicBoolean(false);
         AtomicBoolean localEof = new AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicInteger remoteEofCount = new java.util.concurrent.atomic.AtomicInteger();
         CountDownLatch finished = new CountDownLatch(1 + StreamType.values().length);
         OutputStream localOut;
         try {
             localOut = local.getOutputStream();
         } catch (IOException e) {
+            LOGGER.warn("LSF QUIC multi-stream relay {} could not open the local socket output: {}", threadName, e.toString());
             closeQuietly(local);
             runQuietly(abort);
             return true;
@@ -103,6 +106,7 @@ public final class MultiStreamRelay {
                     }
                 }
             } catch (Throwable t) {
+                LOGGER.warn("LSF QUIC multi-stream relay {} upload failed: {}", threadName, t.toString(), t);
                 fail.run();
             } finally {
                 finished.countDown();
@@ -118,17 +122,17 @@ public final class MultiStreamRelay {
                             while (true) {
                                 Frame frame = reader.readFrame();
                                 if (frame == null) {
-                                    // Five stream FINs are the normal remote half-close. Do not fail on
-                                    // the first EOF; once all five ended, propagate EOF to the local TCP
-                                    // peer so it closes cleanly. A single-ended stream would instead
-                                    // leave the session until idle timeout/abort, which is reported as failure.
-                                    if (remoteEofCount.incrementAndGet() == StreamType.values().length) {
-                                        try {
-                                            local.shutdownOutput();
-                                        } catch (IOException ignored) {
-                                        }
+                                    // A local upload EOF (user disconnect/teardown) is the only clean
+                                    // half-close path: upload first sets localEof and FINs all remote
+                                    // outputs. Before that normal local close, ANY single remote stream
+                                    // EOF/early FIN means a required logical stream is gone; per
+                                    // docs/protocol/stream-routing.md §3.3 the whole Minecraft session
+                                    // must close instead of silently continuing with four streams.
+                                    if (localEof.get()) {
+                                        return;
                                     }
-                                    return;
+                                    throw new IOException("Peer closed its " + type
+                                            + " stream before the local session teardown");
                                 }
                                 if (frame.frameType() != FrameType.MINECRAFT_PACKET) {
                                     throw new IOException("Peer sent non-MINECRAFT_PACKET on " + type + ": "
@@ -150,6 +154,7 @@ public final class MultiStreamRelay {
                                 }
                             }
                         } catch (Throwable t) {
+                            LOGGER.warn("LSF QUIC multi-stream relay {} download stream {} failed: {}", threadName, type, t.toString(), t);
                             fail.run();
                         } finally {
                             finished.countDown();

@@ -174,8 +174,10 @@ class LsfMultiStreamAdapterTest {
         Frame wrongSequence = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK, 3, 3L, 0, 0x27, payload);
         assertRejectedWithoutAdvance(wrongSequence, StreamType.BULK);
 
-        Frame wrongType = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.REALTIME, 3, 2L, 0, 0x27, payload);
-        assertRejectedWithoutAdvance(wrongType, StreamType.REALTIME);
+        // REALTIME requires priority 0, so this is rejected by router priority validation.
+        // Physical streamType-vs-binding mismatch is enforced in MultiStreamRelay and tested in LsfStreamRouterTest.
+        Frame wrongPriorityForRealtime = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.REALTIME, 3, 2L, 0, 0x27, payload);
+        assertRejectedWithoutAdvance(wrongPriorityForRealtime, StreamType.REALTIME);
 
         Frame pingOnControl = new Frame(FrameType.PING, 0, StreamType.CONTROL, 0, 2L, 0, 0, new byte[0]);
         assertRejectedWithoutAdvance(pingOnControl, StreamType.CONTROL);

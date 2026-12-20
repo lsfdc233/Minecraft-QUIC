@@ -173,19 +173,25 @@ public final class LsfServerStreamGroup implements AutoCloseable {
         boolean accepted = StreamInit.decodeFromFrame(response).messageType() == StreamInit.MessageType.ACCEPT;
         try {
             FrameStreams.writeFrameAndFlush(stream.getOutputStream(), response, limits);
-        } catch (IOException e) {
-            synchronized (lock) {
-                if (accepted) {
-                    streams.remove(request.streamType());
-                    inputs.remove(request.streamType());
-                    manager.closeStream(request.streamType());
-                }
+        } catch (IOException | RuntimeException e) {
+            if (accepted) {
+                // The manager already marked the fifth context OPEN/READY before the ACCEPT
+                // bytes were written. If writing that ACCEPT fails, merely closing this one
+                // context would leave the group permanently READY-but-not-all-open with no
+                // readyFuture completion. Close the whole connection/group so cleanup releases
+                // its map entry, stream slots and backend.
+                close(PROTOCOL_ERROR, "failed to write StreamInit ACCEPT");
+            } else {
+                abortStreamQuietly(stream);
             }
-            abortStreamQuietly(stream);
             return;
         }
         if (!accepted) {
-            abortStreamQuietly(stream);
+            // Send HANDSHAKE REJECT followed by a graceful FIN. Do NOT reset the send
+            // direction here: Kwik reset() discards queued output, which can race away the
+            // structured REJECT before the peer reads it. Only malformed/unanswerable
+            // streams use resetStream directly.
+            closeRejectedStream(stream);
             return;
         }
         synchronized (lock) {
@@ -237,5 +243,16 @@ public final class LsfServerStreamGroup implements AutoCloseable {
 
     private static void abortStreamQuietly(QuicStream stream) {
         abortStream(stream);
+    }
+
+    private static void closeRejectedStream(QuicStream stream) {
+        try {
+            stream.getOutputStream().close();
+        } catch (IOException | RuntimeException ignored) {
+        }
+        try {
+            stream.abortReading(PROTOCOL_ERROR);
+        } catch (RuntimeException ignored) {
+        }
     }
 }

@@ -52,6 +52,8 @@ class QuicMultiStreamIntegrationTest {
             return thread;
         });
         Map<QuicConnection, LsfServerStreamGroup> groups = new ConcurrentHashMap<>();
+        java.util.Set<QuicConnection> closedOwners = ConcurrentHashMap.newKeySet();
+        java.util.concurrent.atomic.AtomicInteger closeEvents = new java.util.concurrent.atomic.AtomicInteger();
         QuicServerTransport transport = null;
         QuicMultiStreamSession session = null;
         try {
@@ -62,10 +64,19 @@ class QuicMultiStreamIntegrationTest {
                     .keyMaterial(identity)
                     .executor(executor)
                     .streamHandler(stream -> { })
-                    .additionalProtocol(QuicProtocol.ALPN_MULTI_STREAM_V2, (QuicConnection connection, QuicStream stream) -> {
-                        LsfServerStreamGroup group = groups.computeIfAbsent(connection,
-                                c -> new LsfServerStreamGroup(c, LIMITS));
-                        group.acceptStream(stream);
+                    .additionalProtocol(QuicProtocol.ALPN_MULTI_STREAM_V2, new QuicServerTransport.ConnectionStreamHandler() {
+                        @Override
+                        public void accept(QuicConnection connection, QuicStream stream) {
+                            LsfServerStreamGroup group = groups.computeIfAbsent(connection,
+                                    c -> new LsfServerStreamGroup(c, LIMITS));
+                            group.acceptStream(stream);
+                        }
+
+                        @Override
+                        public void onConnectionClosed(QuicConnection connection) {
+                            closedOwners.add(connection);
+                            closeEvents.incrementAndGet();
+                        }
                     })
                     .maxBidirectionalStreams(8)
                     .maxTotalBidirectionalStreams(8)
@@ -123,11 +134,27 @@ class QuicMultiStreamIntegrationTest {
             Frame extraRequest = StreamInit.request(StreamType.CONTROL, session.manager().connectionNonce()).toFrame(1L);
             FrameStreams.writeFrameAndFlush(extra.getOutputStream(), extraRequest, LIMITS);
             FrameInputStream extraInput = new FrameInputStream(extra.getInputStream(), LIMITS);
+            // Delay reading the structured REJECT: an immediate resetStream of the send direction
+            // could otherwise discard the queued HANDSHAKE REJECT and race this assertion.
+            Thread.sleep(250);
             StreamInit extraReply = StreamInit.decodeFromFrame(extraInput.readRequired());
             assertEquals(StreamInit.MessageType.REJECT, extraReply.messageType());
             assertEquals(StreamInit.Status.INVALID_STATE, extraReply.status());
             assertTrue(group.isReady(), "rejecting the extra stream must not damage the ready group");
             assertEquals(5, group.streams().size());
+
+            // Closing the connection must fire the connection-aware close callback exactly once
+            // for the owner object shared by all five stream callbacks.
+            QuicConnection owner = groups.keySet().iterator().next();
+            session.close();
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while (closeEvents.get() == 0 && System.nanoTime() < deadline) {
+                Thread.sleep(25);
+            }
+            assertEquals(1, closeEvents.get(), "onConnectionClosed must fire once for this QUIC connection");
+            assertTrue(closedOwners.contains(owner), "close callback must receive the same connection owner object");
+            group.close();
+            session = null;
         } finally {
             if (session != null) {
                 session.close();
