@@ -1,6 +1,6 @@
 # Phase 3 — 调度、背压、依赖与安全合并 测试记录（里程碑）
 
-> 状态：Phase 3 四块核心与 WDRR/背压 relay upload 已合并 main。**Phase 3.7（§9）已接 S2→S1 单依赖 pilot 与 relay 接收端 ordering（含真实 ServerboundSwing dependency 实机证据）**；pre-chain coalescing、多先决/epoch、严格 WDRR/高负载/多玩家/长时/性能验收仍未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
+> 状态：Phase 3 四块核心与 WDRR/背压 relay upload 已合并 main。**Phase 3.7（§9）已接 S0/S1/S2 hot 流因果链接线（单 dependency）与 relay 接收端 ordering（含真实 ServerboundSwing dependency 实机证据）**；pre-chain coalescing、多先决/epoch、严格 WDRR/高负载/多玩家/长时/性能验收仍未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
 
 - 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，已合并 `main`（fast-forward 到 `46b5bd8`）；其后 writer stall watchdog 收尾提交 `a6408a7` 也已合并 main。
 - **最终 clean build（2026-12-21 00:54）**：`gradlew clean build --no-build-cache`，**162 tests / 31 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,730,944 bytes**，SHA-256 `C005367CC8B2D60E90897964D7E5EFDF8F1655FB6CF647CD83F35BF28D64AD1A`。
@@ -111,10 +111,10 @@
 
 ## 9. Phase 3.7：真实 dependency 接线 pilot（2026-12-21 01:30–01:40）
 
-- 出站 `LsfStreamRouter`：给 `INTERACTION` outbound frame 加 `dependency = encode(REALTIME, latestRealtimeSeq)`（S1 分配时更新 latest；无 S1 则 0；29-bit 编码溢出 fail-closed）。`validateInboundData` 允许语法合法跨流 dependency；同流 target≥frame.sequence 仍拒绝。
+- 出站 `LsfStreamRouter`：对 hot 流（CONTROL/S0、REALTIME/S1、INTERACTION/S2）的新帧，若上一已分配 hot 帧在不同流，则 `dependency=encode(prevHot.stream, prevHot.seq)`；同流跳过（per-stream序号已约束）但仍更新链；S3/S4 无 dependency。初版 S2→S1 单边试点后升级为此 hot 因果链，覆盖同 tick S0 先决。29-bit 编码溢出 fail-closed。`validateInboundData` 允许语法合法跨流 dependency；同流 target≥frame.sequence 仍拒绝。
 - 入站 `MultiStreamRelay`：download 线程共享 `LsfPacketOrderingManager`，每流首帧从2起 prime（handshake seq1已消费）；`inboundWriteLock` 内 submit+按返回交付列表写 local socket；新增 ordering timeout watchdog（5s，25ms轮询）；所有 remote EOF 后 pending未解且非 localEof→fail。首帧序非2被 sequence 校验拒绝。
-- 测试新增（162→168）：router 依赖目标/递增/无S1/29-bit溢出 2；manager prime及S2→S1 2；relay 真实入站 dependency 等待后顺序 REALTIME→INTERACTION 1、未解依赖 timeout fail 1；更新旧“合法跨流dependency被拒”断言。全量 **168 tests / 31 suites / 0 failures**。
+- 测试新增（162→168）：router hot因果链（跨流相连、同流跳过、S3/S4不参与、29-bit溢出fail-closed）2；manager prime及跨流wait 2；relay 真实入站 dependency 等待后顺序 REALTIME→INTERACTION 1、未解依赖 timeout fail 1；更新旧“合法跨流dependency被拒”断言。全量 **168 tests / 31 suites / 0 failures**。
 - 实机（offline isolated Youer 25570, dev client `/3`）：quick join 后 W ~1s + left click（ServerboundSwingPacket→INTERACTION），pause-menu Disconnect；Youer 日志：`relay lsf-quic-multi-server-1 ended (clean): inboundOrderedFrames=160, inboundDependencyFrames=1`，group INTERACTION inFrames=1；client relay `ended (clean): inboundOrderedFrames=714, inboundDependencyFrames=0`。证据 `docs/evidence/phase3.7-dependency-wire-smoke.log` + `.png`。
-- 构建：dev JAR 9,733,760 bytes SHA-256 35DA0478525412BCEAE546498C354831EE7EEDBFE2BA4BAD3787AF195A5EF304（未 clean、待最终）。
-- 边界：仅 S2→S1 单依赖 pilot，不覆盖同 tick S0 先决/epoch/chunk；不宣称端到端游戏结果完全安全。coalescing/registry 仍空；严格 WDRR/pressure/perf 未完成。
+- 构建：初版实机用 dev JAR 9,733,760 / 35DA…5EF304；升级 hot链后全量测试通过、build JAR 9,733,888 / A88688F0A4B675411C8AA88A59816816561460CCE0B35BD4B4FFA79241BD5647（未 clean、待最终）；hot链版实机重跑待办（初版实机仅证明 S2→S1 单边试点）。
+- 边界：hot 流因果链（S0/S1/S2）已接并覆盖同 tick S0 先决；S3/S4 与 hot 流之间、epoch/chunk 等依赖仍未表达；不宣称端到端游戏结果完全安全。coalescing/registry 仍空；严格 WDRR/pressure/perf 未完成。
 - 注意：本轮运行 dev client/Youer 期间线上 25565 于01:38:20 shut down并由其 supervisor 自动重启，01:43:04 恢复 Done/当前监听 PID21700（非原 PID3688）；本轮未对线上 server 发 kill 指令，原因未完全确认。后续测试需避开内存/资源压力并监控其状态。

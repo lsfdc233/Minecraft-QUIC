@@ -6,7 +6,7 @@ import top.lsfstudio.quic.protocol.v2.FrameType;
 import top.lsfstudio.quic.protocol.v2.StreamType;
 
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Phase 2D data-plane router. The Packet classifier chooses a StreamType; the router
@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class LsfStreamRouter {
     private final LsfStreamManager manager;
-    /** Latest outbound S1 (REALTIME) sequence this connection allocated, updated on the sending side only. */
-    private final AtomicLong lastOutboundRealtimeSequence = new AtomicLong(0L);
+    /** Latest outbound hot-stream (CONTROL/REALTIME/INTERACTION) frame, updated on the sending side only. */
+    private final AtomicReference<LsfFrameRef> lastHotOutboundFrame = new AtomicReference<>();
 
     public LsfStreamRouter(LsfStreamManager manager) {
         this.manager = Objects.requireNonNull(manager, "manager");
@@ -58,28 +58,35 @@ public final class LsfStreamRouter {
         }
         long sequence = context.allocateOutboundSequence();
         context.recordOutboundDataFrame(encodedPacket.length);
-        // Phase 3.7 semantic dependency pilot: an outbound S2 (INTERACTION) frame records the
-        // latest previously-sent S1 (REALTIME) sequence as its single dependency. This makes
-        // the receiver wait for that position snapshot before executing the interaction.
-        // It does not cover same-tick S0 preconditions; see docs/research/phase3-packet-semantics.md.
+        // Phase 3.7 hot-stream causal chain: the previous allocated frame among the three
+        // latency-sensitive streams (CONTROL=S0, REALTIME=S1, INTERACTION=S2), across a
+        // stream boundary, is the single dependency target. This preserves original send
+        // order among S0/S1/S2 (including same-tick S0 preconditions before S1/S2) while
+        // S3/S4 remain free to overtake. Same-stream targets are skipped because per-stream
+        // sequence order already enforces them; the latest sequence still advances the chain.
+        // Requires the 29-bit dependency target and fails closed beyond that.
         long dependency = Frame.DEPENDENCY_NONE;
-        if (target == StreamType.INTERACTION) {
-            long targetSequence = lastOutboundRealtimeSequence.get();
-            if (targetSequence != 0L) {
+        if (isHotStream(target)) {
+            LsfFrameRef current = new LsfFrameRef(target, sequence);
+            LsfFrameRef previous = lastHotOutboundFrame.get();
+            if (previous != null && previous.streamType() != target) {
                 try {
-                    dependency = LsfFrameRef.encodeDependency(StreamType.REALTIME, targetSequence);
+                    dependency = previous.dependencyId();
                 } catch (IllegalArgumentException e) {
-                    throw new IllegalStateException("Cannot encode latest S1 sequence " + targetSequence
+                    throw new IllegalStateException("Cannot encode hot-stream predecessor " + previous
                             + " as a dependency (29-bit target limit); failing closed", e);
                 }
             }
+            lastHotOutboundFrame.set(current);
         }
         Frame frame = new Frame(FrameType.MINECRAFT_PACKET, 0, target, target.defaultPriority(),
                 sequence, dependency, packetId, encodedPacket);
-        if (target == StreamType.REALTIME) {
-            lastOutboundRealtimeSequence.set(sequence);
-        }
         return frame;
+    }
+
+    /** Hot streams are ordered causally among themselves; S3/S4 are intentionally excluded. */
+    private static boolean isHotStream(StreamType type) {
+        return type == StreamType.CONTROL || type == StreamType.REALTIME || type == StreamType.INTERACTION;
     }
 
     /**

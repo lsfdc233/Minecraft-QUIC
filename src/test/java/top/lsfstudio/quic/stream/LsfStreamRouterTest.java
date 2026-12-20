@@ -103,39 +103,50 @@ class LsfStreamRouterTest {
     }
 
     @Test
-    void outboundInteractionDependsOnLatestRealtimeSequenceOnly() {
+    void outboundHotStreamsChainAcrossStreamsWhileEntityAndBulkStayIndependent() {
         LsfStreamRouter router = new LsfStreamRouter(readyClient());
-        Frame interactionBeforeRealtime = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
-        assertEquals(Frame.DEPENDENCY_NONE, interactionBeforeRealtime.dependency(),
-                "no S1 has been allocated yet, so there is no dependency target");
-        Frame firstRealtime = router.newOutboundPacketFrame(StreamType.REALTIME, 0x1A, new byte[]{0x1A});
-        assertEquals(Frame.DEPENDENCY_NONE, firstRealtime.dependency());
-        Frame firstInteraction = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
-        assertEquals(LsfFrameRef.encodeDependency(StreamType.REALTIME, firstRealtime.sequence()),
-                firstInteraction.dependency());
-        // S0/CONTROL and S3/ENTITY do not receive this pilot dependency.
-        assertEquals(Frame.DEPENDENCY_NONE,
-                router.newOutboundPacketFrame(StreamType.CONTROL, 0x00, new byte[]{0x00}).dependency());
-        assertEquals(Frame.DEPENDENCY_NONE,
-                router.newOutboundPacketFrame(StreamType.ENTITY, 0x58, new byte[]{0x58}).dependency());
-        Frame secondRealtime = router.newOutboundPacketFrame(StreamType.REALTIME, 0x1A, new byte[]{0x1A});
-        Frame secondInteraction = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
-        assertEquals(LsfFrameRef.encodeDependency(StreamType.REALTIME, secondRealtime.sequence()),
-                secondInteraction.dependency(), "dependency follows the latest allocated S1 sequence");
+        Frame interaction0 = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
+        assertEquals(Frame.DEPENDENCY_NONE, interaction0.dependency(), "first hot frame has no predecessor");
+        Frame realtime1 = router.newOutboundPacketFrame(StreamType.REALTIME, 0x1A, new byte[]{0x1A});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.INTERACTION, interaction0.sequence()),
+                realtime1.dependency(), "S1 waits for the immediately preceding hot S2 frame");
+        Frame control1 = router.newOutboundPacketFrame(StreamType.CONTROL, 0x00, new byte[]{0x00});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.REALTIME, realtime1.sequence()),
+                control1.dependency(), "S0 waits for preceding S1; this also preserves same-tick S0 before later S1/S2");
+        Frame entity = router.newOutboundPacketFrame(StreamType.ENTITY, 0x58, new byte[]{0x58});
+        assertEquals(Frame.DEPENDENCY_NONE, entity.dependency(), "ENTITY is not part of the hot causal chain");
+        Frame bulk = router.newOutboundPacketFrame(StreamType.BULK, 0x27, new byte[]{0x27});
+        assertEquals(Frame.DEPENDENCY_NONE, bulk.dependency(), "BULK is not part of the hot causal chain");
+        Frame realtime2 = router.newOutboundPacketFrame(StreamType.REALTIME, 0x1A, new byte[]{0x1A});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.CONTROL, control1.sequence()),
+                realtime2.dependency(), "a later S1 waits for the preceding S0 (not just the last S1)");
+        Frame interaction2 = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.REALTIME, realtime2.sequence()),
+                interaction2.dependency());
+        Frame control2 = router.newOutboundPacketFrame(StreamType.CONTROL, 0x00, new byte[]{0x00});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.INTERACTION, interaction2.sequence()),
+                control2.dependency());
+        Frame control3 = router.newOutboundPacketFrame(StreamType.CONTROL, 0x00, new byte[]{0x00});
+        assertEquals(Frame.DEPENDENCY_NONE, control3.dependency(),
+                "same-stream successor relies on per-stream sequence order, not a dependency field");
+        Frame interaction3 = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.CONTROL, control3.sequence()),
+                interaction3.dependency(), "chain advances through same-stream frames as well");
     }
 
     @Test
-    void outboundInteractionFailsClosedWhenLatestRealtimeSequenceCannotBeEncoded() throws Exception {
+    void outboundHotPredecessorFailsClosedWhenItsSequenceCannotBeEncoded() throws Exception {
         LsfStreamRouter router = new LsfStreamRouter(readyClient());
-        java.lang.reflect.Field field = LsfStreamRouter.class.getDeclaredField("lastOutboundRealtimeSequence");
+        java.lang.reflect.Field field = LsfStreamRouter.class.getDeclaredField("lastHotOutboundFrame");
         field.setAccessible(true);
-        java.util.concurrent.atomic.AtomicLong latest =
-                (java.util.concurrent.atomic.AtomicLong) field.get(router);
-        latest.set(LsfFrameRef.MAX_DEPENDENCY_SEQUENCE + 1);
+        @SuppressWarnings("unchecked")
+        java.util.concurrent.atomic.AtomicReference<LsfFrameRef> latest =
+                (java.util.concurrent.atomic.AtomicReference<LsfFrameRef>) field.get(router);
+        latest.set(new LsfFrameRef(StreamType.REALTIME, LsfFrameRef.MAX_DEPENDENCY_SEQUENCE + 1));
         RuntimeException failure = assertThrows(RuntimeException.class,
                 () -> router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36}));
         assertTrue(failure instanceof IllegalStateException, "must fail closed on unencodable dependency target");
-        assertTrue(failure.getMessage().contains("Cannot encode latest S1 sequence"));
+        assertTrue(failure.getMessage().contains("Cannot encode hot-stream predecessor"));
     }
 
     @Test

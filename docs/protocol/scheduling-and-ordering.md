@@ -75,7 +75,7 @@
 
 ### 4.5 尚未完成（不得声称已验收）
 
-- Phase 3.7 已接线上：`LsfStreamRouter` 为 outbound INTERACTION 写最新 REALTIME dependency；`MultiStreamRelay` 的 download 线程在 `inboundWriteLock` 内调用共享 `LsfPacketOrderingManager` 并按其交付列表写 local socket（与 `LsfFrameInboundHandler` 的 context sequence 验证兼容；初始数据从 seq 2 起用 `primeInboundStream` 对齐）。范围仅 S2→S1 单依赖 pilot；多先决/S0 先决/epoch 仍未解决。
+- Phase 3.7 已接线上：`LsfStreamRouter` 为 outbound hot 流（S0/S1/S2）写上一已分配 hot 帧 dependency（同流跳过）；`MultiStreamRelay` 的 download 线程在 `inboundWriteLock` 内调用共享 `LsfPacketOrderingManager` 并按其交付列表写 local socket（与 `LsfFrameInboundHandler` 的 context sequence 验证兼容；初始数据从 seq 2 起用 `primeInboundStream` 对齐）。范围是 S0/S1/S2 hot 流因果链（覆盖同 tick S0 先决）；S3/S4 与 hot 流间、epoch/chunk 依赖仍未解决。
 - 未把 `LsfStreamContext` 的现有序号检查迁移/委托给 tracker；两者目前并存（2D context 仍在线上工作，纯核心未影响它）。
 - 未设置任何真实 Packet 的 dependency；未验证高负载、S2→S1 或 S4→S3 的发送端标注策略与实机顺序。
 
@@ -104,20 +104,20 @@
 
 - 目标（部分未达成/未验收）：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞（**仅限有界缓冲内，见 H1；高水位后停读全部流，未达验收**）、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验（核心已有）、跨 Stream 依赖（未接线）、高负载游戏状态一致（未验收）。
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
-- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、coalescing、连续 MAX_DATA 事件或高负载/长时/多玩家验证；接收端 ordering 已在 Phase 3.7 接入 S2→S1 pilot（见 §3.7）。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。H1：持续阻塞 writer + 高水位会停读全部 upload；writer 有默认 30s stall watchdog（fail→remoteAbort，必要前提是 abort 能解除 writer 阻塞），在超时前仍全部停读，不能称为严格非 HOL。
+- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、coalescing、连续 MAX_DATA 事件或高负载/长时/多玩家验证；接收端 ordering 已在 Phase 3.7 接入 hot 流因果链（见 §3.7）。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。H1：持续阻塞 writer + 高水位会停读全部 upload；writer 有默认 30s stall watchdog（fail→remoteAbort，必要前提是 abort 能解除 writer 阻塞），在超时前仍全部停读，不能称为严格非 HOL。
 
 ## 7. 已交付纯核心（3.2 + 3.3 + 3.4 + 3.5，2026-12-20 晚）
 
 - **3.2 调度**：`top.lsfstudio.quic.scheduler.LsfSchedulingPolicy`、`LsfDeficitState`、`LsfScheduler`、`LsfStreamScheduler` 纯 Java 核心；7 个单测覆盖默认权重、每权重字节预算、多帧轮转、单活跃大帧进度、低优先级不饥饿、空队列复位、reset。
 - **3.3 队列/背压/flow 核心**：`top.lsfstudio.quic.backpressure.LsfQueuedFrame`、`LsfQueueManager`（4 MiB/流、16 MiB/总草案默认；encode-on-offer；按字节计数/限额）、`LsfBackpressureController`（高水位 75%）、`LsfFlowController`（连接+单流 writable/blocked）；9 个单测覆盖 FIFO/字节释放、每流/总超限拒绝不改状态、超大帧拒绝、水位 DELAY、硬限 REJECT、不可写 DELAY、flow 状态、clear/age。
 - **3.3b 接线（本轮）**：`MultiStreamRelay.pump` 的 upload 已改成 queue-only reader（高水位 75% 合作式暂停、硬限拒绝关会话）；scheduler 线程用 WDRR 选择非 blocked 队首；每 stream 独立 writer；mailbox 4 帧/1 MiB 满则 flow.block，写完后解除；本地 EOF 先等 queues+mailboxes 全空再关闭五个输出，writer 仅当 localInputDone 且全局 outbound 清零才退出（避免 EOF 期间 scheduler 还没交接完就退出 writer 的竞态）。新增 relay 测试：BULK writer 被人为阻塞时 REALTIME 仍能被写出并读到；本地 EOF + BULK 仍阻塞时排队的 REALTIME 也能在解除后写完且 teardown clean。既有 3 个 2D teardown 测试仍通过。
-- **未接入/未验证**：没有使用 Kwik 非阻塞 API 或真实 MAX_DATA/可写事件；每 stream writer 并行写，WDRR 只是准入/交接顺序（非严格线速）；无实机、长时间、多玩家、单流大量积压或高丢包验证；Phase 3.7 已接 S2→S1 单依赖 pilot（sender+relay receiver）；coalescing、多先决/epoch 仍未接线上，严格验收仍无。
+- **未接入/未验证**：没有使用 Kwik 非阻塞 API 或真实 MAX_DATA/可写事件；每 stream writer 并行写，WDRR 只是准入/交接顺序（非严格线速）；无实机、长时间、多玩家、单流大量积压或高丢包验证；Phase 3.7 已接 S0/S1/S2 hot 流因果链（sender+relay receiver）；coalescing、S3/S4与hot流间和 epoch/chunk 依赖仍未接线上，严格验收仍无。
 - **3.4 补充**：`top.lsfstudio.quic.ordering.LsfFrameRef`、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>` 纯核心与 17 个单测；不在线上路径，未改 Frame wire/sender dependency。
 - **3.5 补充**：`top.lsfstudio.quic.coalescing.LsfPacketSemantics`、`LsfPacketDescriptor`、`LsfPacketSemanticRegistry`、`LsfCoalescingPolicy`、`LsfPendingPacket<T>`、`LsfPacketCoalescer<T>` 纯核心与 10 个单测；registry 无生产注册，未接线上 staging/sequence。
 
 ## 3.7 Phase 3.7 真实依赖 pilot（已验证）
 
-- outbound `LsfStreamRouter.newOutboundPacketFrame`: 对 `INTERACTION` 目标（client→server 的 `ServerboundSwingPacket`/UseItem/PlayerAction 等）若已有 outbound REALTIME，则 `dependency = LsfFrameRef.encodeDependency(REALTIME, latestS1Seq)`；S1 更新 latest；超 29-bit 目标 fail-closed 抛错。
+- outbound `LsfStreamRouter.newOutboundPacketFrame`: 对 hot 流（CONTROL/REALTIME/INTERACTION）新帧，记录上一个已分配 hot 帧 `lastHotOutboundFrame`；若跨流则 `dependency=prev.dependencyId()`，同流跳过但更新；ENTITY/BULK 不设置。29-bit 目标不可编码时 fail-closed 抛错。本链恢复 S0/S1/S2 原始发送顺序，覆盖同 tick S0 先决。
 - receiver `MultiStreamRelay.pump`: 每条 download 线程从 seq 2 开始（`primeInboundStream`，handshake seq1 已消费）；`inboundWriteLock` 内 `submit` + 写 localOut，避免另一线程看到依赖已满足后抢写；timeout watchdog 每25ms `checkTimeouts`，未解决依赖5s→fail；全部 remote EOF 仍有 pending 且非 local EOF → fail。
-- 适用边界：仅单依赖 pilot，**不声称**同 tick S0 先决、epoch、chunk 或完整游戏结果安全；尚未 coalescing。
-- 实机：2026-12-21 01:38–01:39 offline isolated Youer 25570，dev client /3，W+left click(ServerboundSwingPacket)→Disconnect；server relay `inboundOrderedFrames=160, inboundDependencyFrames=1`、INTERACTION inFrames=1；client relay 同时 clean；证据 `docs/evidence/phase3.7-dependency-wire-smoke.log` + `.png`。
+- 适用边界：仅 hot 流因果链，**不声称** S3/S4 与 hot 流之间、epoch、chunk 或完整游戏结果安全；尚未 coalescing。
+- 实机：2026-12-21 01:38–01:39（初版 S2→S1 单边试点，后续 hot 链变更新版需重跑）offline isolated Youer 25570，dev client /3，W+left click(ServerboundSwingPacket)→Disconnect；server relay `inboundOrderedFrames=160, inboundDependencyFrames=1`、INTERACTION inFrames=1；client relay 同时 clean；证据 `docs/evidence/phase3.7-dependency-wire-smoke.log` + `.png`。
