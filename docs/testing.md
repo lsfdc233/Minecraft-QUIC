@@ -191,7 +191,7 @@ PONG_MATCH=true
 - `LsfPacketPipeline.onChannelActive` 增加了 loopback 地址检查，`install` 要求 context 处于 ACTIVE；`QuicClientBridge` 在 thread start 失败时移除已登记的 loopback handoff；这些对应 review 的 context handoff 风险。后续 §11 把 registry key 从 port-only 升级为完整 resolved loopback endpoint。
 - Phase 2C 改用 `ProtocolLimits.PACKET_TRANSPORT`（`maxPacketSize=2,097,151`，`maxFrameSize=2,097,176`），覆盖完整 Varint21 wire packet 长度，避免无压缩下超过旧的 1MiB 硬上限（review H3）。
 - 新增诊断日志：`skipped vanilla compression setup`、`skipped Minecraft stream cipher setup via setEncryptionKey/setupEncryption`；并增加 protocol limits 单测（+1）。
-- 最终：`gradlew build` 成功；**49 tests，0 failures/0 errors**。JAR：9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`。
+- 此时（§8 验收时）：`gradlew build` 成功；**49 tests，0 failures/0 errors**。随后 §11 的 endpoint-key 硬化重新构建，最终 JAR：9,619,833 bytes，SHA-256 `5D9CBDE62238FD0959CB0E92609BA2641AFF766A908BC2FFD361B83A841BE237`。
 - 仍未处理/需排期：`setupCompression` 取消也跳过 Paper 的 COMPRESSION_THRESHOLD_SET/COMPRESSION_DISABLED 事件；插件可在 splitter 前插 handler（`ChannelInitializeListener`）可能与 `lsf_frame_in` 次序冲突；服务端 stop 与 register handoff 的竞态；`prevent-proxy-connections` 必须 false 与真实 IP 语义；带宽/内存/性能与多玩家。
 ## 9. 验收矩阵补测：live 回退与 pin 错误（2026-12-20 晚）
 
@@ -254,4 +254,13 @@ PONG_MATCH=true
 - 两端都没有出现 `packet-aware connected` / `packet-aware pipeline attached`，说明共享的 `ConnectionIntegrationMixin` 在无 packet-aware context 时保持无害，Phase 1 raw tunnel 未被 Phase 2C 改动破坏。
 - 证据：`docs/evidence/phase1-tunnel-regression.log`。客户端配置已恢复 `packet_aware=true`。
 
-> 10.1 的基线证据：`docs/evidence/tcp-baseline-chunk-comparison.log`；Packet-aware 首次传送截图：`docs/evidence/packet-aware-youer-teleport.png`。,## 11. 后续缺陷修复：context handoff 改为完整 endpoint key（2026-12-20 晚）,,- 评审 H2 指出 `LsfConnectionContextRegistry` 只按 port 匹配；在已加 `isLoopbackAddress()` 检查后，仍可能被同 loopback 地址上的另一连接用相同临时端口抢走 context。,- 代码 `b21baa7`：client/server 在登记时传入完整 resolved `InetSocketAddress`（client loopback listener 地址、server backend socket 的 local source endpoint）；`LsfPacketPipeline.onChannelActive` 用 channel 的完整 remote address 查询；registry 拒绝非 loopback 与未解析 endpoint。client `Thread.start` 失败清理改为移除完整 endpoint。,- `LsfConnectionContextTest` 更新：同端口不同地址 `127.0.0.2:40001` 不得取走 `127.0.0.1:40001` 的 context；非 loopback `192.0.2.10` 与 unresolved endpoint 被拒绝。,- 自动化：`gradlew build` 通过，仍 **49 tests，0 失败**；最终 JAR 9,619,833 bytes，SHA-256 `5D9CBDE62238FD0959CB0E92609BA2641AFF766A908BC2FFD361B83A841BE237`。,- 实机复测（最终 JAR，隔离 Youer b85b26e0 offline-mode）：普通 NeoForge 客户端 ALPN `lsf-quic/2` 登录成功，两端 `packet-aware pipeline attached`，两端 `skipped vanilla compression setup`，`Dev joined the game`，正常断开；无异常。证据 `docs/evidence/endpoint-key-hardening.log`。,- live 25565/PID 3688 未触碰；测试 25570 已停止；client config 恢复 `packet_aware=true`。
+> 10.1 的基线证据：`docs/evidence/tcp-baseline-chunk-comparison.log`；Packet-aware 首次传送截图：`docs/evidence/packet-aware-youer-teleport.png`。
+
+## 11. 后续缺陷修复：context handoff 改为完整 endpoint key（2026-12-20 晚）
+
+- 评审 H2 指出 `LsfConnectionContextRegistry` 只按 port 匹配；在已加 `isLoopbackAddress()` 检查后，仍可能被同 loopback 地址上的另一连接用相同临时端口抢走 context。
+- 代码 `b21baa7`：client/server 在登记时传入完整 resolved `InetSocketAddress`（client loopback listener 地址、server backend socket 的 local source endpoint）；`LsfPacketPipeline.onChannelActive` 用 channel 的完整 remote address 查询；registry 拒绝非 loopback 与未解析 endpoint。client `Thread.start` 失败清理改为移除完整 endpoint。
+- `LsfConnectionContextTest` 更新：同端口不同地址 `127.0.0.2:40001` 不得取走 `127.0.0.1:40001` 的 context；非 loopback `192.0.2.10` 与 unresolved endpoint 被拒绝。
+- 自动化：`gradlew build` 通过，仍 **49 tests，0 失败**；最终 JAR 9,619,833 bytes，SHA-256 `5D9CBDE62238FD0959CB0E92609BA2641AFF766A908BC2FFD361B83A841BE237`。
+- 实机复测（最终 JAR，隔离 Youer b85b26e0 offline-mode）：普通 NeoForge 客户端 ALPN `lsf-quic/2` 登录成功，两端 `packet-aware pipeline attached`，两端 `skipped vanilla compression setup`，`Dev joined the game`，正常断开；无异常。证据 `docs/evidence/endpoint-key-hardening.log`。
+- live 25565/PID 3688 未触碰；测试 25570 已停止；client config 恢复 `packet_aware=true`。
