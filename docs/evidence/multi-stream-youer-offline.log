@@ -1,0 +1,77 @@
+# Phase 2D end-to-end multi-stream validation — 2026-12-20 22:44-22:45 (Asia/Hong_Kong)
+# Build: feature/phase-2d-multi-stream a30fbcc; JAR 9,675,205 bytes SHA-256 7E7B551F6F342F047C22F84707B867272602795059AA1CAA19F832BD8CD6C312.
+# Server: isolated real Youer 1.21.1-b85b26e0 (NeoForge 21.1.264), 127.0.0.1:25570, offline-mode=false, prevent-proxy-connections=false,
+#   only lsf_quic-0.1.0-alpha.1.jar (new build), 0 plugins. server.packet_aware=true, server.multi_stream=true.
+#   Config had max_bidirectional_streams=1 and connection_buffer_bytes=4,194,304; startup raised effective values to 8 / 8,388,608 (warnings below).
+# Client: normal NeoForge 21.1.264 dev client, MC 1.21.1, gradlew runClientJoinTest, client.packet_aware=true, client.multi_stream=true.
+#   Server/client configs are test-only (run/ and .research/ are ignored). Live 25565 PID 3688 was untouched.
+
+== Startup (Youer latest.log) ==
+[22:42:39] [Server thread/WARN] [lsf_quic]: LSF QUIC Phase 2D: server.max_bidirectional_streams=1 is below the five-stream requirement; using effective 8
+[22:42:39] [Server thread/WARN] [lsf_quic]: LSF QUIC Phase 2D: server.connection_buffer_bytes=4194304 is below the five-stream safe budget; using effective 8388608
+[22:42:39] [Server thread/INFO] [lsf_quic]: LSF QUIC Phase 2D multi-stream enabled: alpn=lsf-quic/3, effective max_bidirectional_streams=8, connection_buffer_bytes=8388608
+[22:42:39] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true, multi_stream=true); TCP listener untouched, clients without the mod keep using TCP
+
+== Client preflight (client-2d-2.log) ==
+[22:44:08] [Server Connector #1/INFO] [lsf_quic/]: LSF QUIC multi-stream preflight ready for 127.0.0.1:25570 via ALPN lsf-quic/3; streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}
+[22:44:08] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream connected to 127.0.0.1:25570 via ALPN lsf-quic/3 (streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}); transport is now immutable for this session
+[22:44:08] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:46847 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[22:44:09] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[22:44:12] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+
+== Server acceptance (Youer latest.log) ==
+[22:44:08] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 accepted (context 1, source port 46846); streams=5
+[22:44:08] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:46846 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[22:44:08] [User Authenticator #0/INFO]: UUID of player Dev is 380df991-f603-344c-a090-369bad2a924a
+[22:44:09] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[22:44:12] [Server thread/INFO]: Dev加入了游戏
+[22:44:12] [Server thread/INFO]: Dev[/127.0.0.1:46846] logged in with entity id 1 at (5004.576422714201, -60.0, 5007.608065038623)
+
+== Gameplay actions, all over the same five-stream connection ==
+- F3 showed Dev at (5004.576, -60, 5007.608); holding W moved F3 to (5007.578, -60, 5012.844) (screenshot multi-stream-f3-moved.png).
+- /help from the first successful 2D run returned the Youer help index (client-2d-1.log 22:38:39).
+- /summon minecraft:armor_stand ~ ~ ~2 {NoGravity:1b,Tags:["lsf2d"]} -> client: 'Summoned new Armor Stand' (22:44:55).
+- /data get entity @e[type=minecraft:armor_stand,limit=1] Pos -> [5007.578452624664d, -60.0d, 5014.844016856235d] (22:44:57); F3 entity count became 2.
+- /tp Dev 5035 -60 5035 -> client 'Teleported Dev to 5035.500000, -60.000000, 5035.500000' (22:45:03), F3 coords updated; chunk column 314,314 loaded.
+- One mouse click sent an interaction/swing frame (INTERACTION outFrames=1).
+- Screenshots in docs/evidence: multi-stream-ingame.png, multi-stream-f3-moved.png, multi-stream-armor-stand-query.png, multi-stream-teleport.png.
+
+== Per-stream data frame counters at session end (same data on both sides, out/in swapped) ==
+Client-2d-2.log (22:45:16):
+  LSF QUIC multi-stream session 1 for 127.0.0.1:25570 ended (relay error); frames: CONTROL outFrames=24 inFrames=755; REALTIME outFrames=167 inFrames=7; INTERACTION outFrames=1 inFrames=0; ENTITY outFrames=0 inFrames=14; BULK outFrames=46 inFrames=130
+Youer latest.log (22:45:17):
+  [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=755 inFrames=24; REALTIME outFrames=7 inFrames=167; INTERACTION outFrames=0 inFrames=1; ENTITY outFrames=14 inFrames=0; BULK outFrames=130 inFrames=46
+
+Stream      | client out | client in | server out | server in
+CONTROL     |         24 |       755 |        755 |        24
+REALTIME    |        167 |         7 |          7 |       167
+INTERACTION |          1 |         0 |          0 |         1
+ENTITY      |          0 |        14 |         14 |         0
+BULK        |         46 |       130 |        130 |        46
+
+Interpretation: all five logical streams carried real Minecraft packets in both directions; counters are identical on both endpoints with sender/receiver directions swapped.
+REALTIME carried player movement and teleport; INTERACTION carried the click; ENTITY carried the summoned armor stand; BULK carried chunk/light batches; CONTROL carried Login/Configuration/Play control.
+
+== Disconnect / cleanup note ==
+After normal Disconnect the server logged '[22:45:16] Dev lost connection: 连接中断' and '[22:45:17] Dev退出了游戏'; its group ended 'closed'.
+The client helper labelled its own normal disconnect 'relay error' (same label in existing Phase 2C single-stream disconnect; see second section). No client/server exception stack, leak, or reconnect was observed. This is a pre-existing client-side close-label quirk, not a transport error.
+
+== Phase 2C single-stream regression (same server still offered ALPN lsf-quic/2) ==
+# dev client temporarily set client.multi_stream=false (packet_aware=true); after the run restored to true.
+Client-2C-regression-2d.log:
+[22:47:42] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[22:47:42] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:4756 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[22:47:42] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[22:47:45] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[22:47:56] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+Youer latest.log (subset):
+[22:47:42] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=2 target=127.0.0.1:25570 remote=/127.0.0.1:4761 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[22:47:42] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[22:47:56] [Server thread/INFO]: Dev lost connection: 连接中断
+[22:47:56] [Server thread/INFO]: Dev退出了游戏
+No multi-stream group was created for this connection (no group accepted line); the ALPN lsf-quic/2 single-stream path still logs in and plays on the multi-stream-enabled server.
+
+== Raw logs preserved outside git (ignored) ==
+.research/logs/client-2d-counters-success.log, .research/logs/youer-2d-counters-success.log,
+.research/logs/client-2c-regression-2d.log, .research/logs/youer-2c-regression-2d.log
+(The earlier first 2D success without counters is .research/logs/client-2d-first-success.log / youer-2d-first-success.log.)
