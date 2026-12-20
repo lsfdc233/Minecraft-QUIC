@@ -4,6 +4,8 @@ Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务
 
 > **当前状态：Phase 1 可构建原型（0.1.0-alpha.1）**。已经实现证书指纹校验的 QUIC 握手、单条 QUIC 双向流承载 Minecraft 字节流、TCP 回退、服务端自动证书、客户端连接入口接管。已在开发环境用真实 Minecraft 1.21.1 客户端经 QUIC 进入 dedicated server 并正常退出。
 > **还没有实现**方案.md 的 Phase 3–6：五条逻辑 Stream、Frame 协议、依赖屏障、WDRR/优先级、状态合并、诊断 UI、Youer 核心补丁、生产级证书轮换。不要把这一版当成“多 Stream 加速已完成”。
+>
+> **下一阶段进展（2026-12-20）**：已完成 `git init` 与 Phase 1 基线首次提交；Phase 2A 源码审计见 `docs/research/minecraft-network-pipeline.md`；Phase 2B 的 Frame 协议 v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个新增测试）已落地，但**尚未接入 Minecraft pipeline**，运行时行为仍是 Phase 1 的单流 QUIC。
 
 ## 这一版做了什么
 
@@ -124,6 +126,9 @@ D:\lsfdc\Projects\Youer\.agents\worktrees\fix-clip-overload-compat
 ## 文档
 
 - [方案.md](方案.md)：用户提供的设计基线
+- [docs/plans/next-phase.md](docs/plans/next-phase.md)：下一阶段实施计划（用户提供）
+- [docs/research/minecraft-network-pipeline.md](docs/research/minecraft-network-pipeline.md)：Phase 2A 网络栈审计与 Packet-aware 接入结论
+- [docs/protocol/lsf-quic-v2.md](docs/protocol/lsf-quic-v2.md)：Frame 协议 v2 / 校验规则 / 当前 codec API
 - [docs/research/baseline.md](docs/research/baseline.md)：Youer 源码↔JAR、Mixin、事件、Netty 版本证据
 - [docs/research/kwik-api.md](docs/research/kwik-api.md)：Kwik 0.12.5 API、超时、流与证书行为实测
 - [docs/research/transport-api.md](docs/research/transport-api.md)：传输内核 API 与用法

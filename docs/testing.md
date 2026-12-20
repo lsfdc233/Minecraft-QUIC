@@ -8,7 +8,7 @@
 - 该工作树的 `projects/youer/build/libs/youer-1.21.1-b85b26e0-server.jar` 与 `D:\lsfdc\Services\神秘红薯服务器\youer-1.21.1-b85b26e0-server.jar` 的 SHA-256 都是 `C91552AA68FB998979A17B6DF2AED3817BD29280266B16630DBD31BCCE351767`。
 - 证据索引：`docs/research/baseline.md`、`docs/research/kwik-api.md`、`docs/research/transport-api.md`。
 
-## 2. 自动化测试（最终 Gradle build）
+## 2. 自动化测试（Phase 1 基线）
 
 命令：
 
@@ -84,6 +84,14 @@ PONG_MATCH=true
 
 ## 4. 产物与证据清单
 
-- 模组 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,572,130 bytes，SHA-256 `A94701D4154BC2526D7525084D389896EB40785A37CF79570FBA796FABEA8F43`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
+- 模组 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,591,186 bytes，SHA-256 `99E0FAC3E03D2CAD175E486E2289E9FE0330F7C53364C78AEBF4DE4D99215DB9`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整；已包含 Phase 2 Frame codec 类）。
 - 测试 XML：`build/test-results/test/TEST-*.xml`（13 tests / 0 failures）。
 - 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`。
+## 5. 下一阶段增量（2026-12-20）
+
+- Git：`main` 分支；`52349ac` 初始 Phase 1 提交，`34fa7cd` 下一阶段计划，`ee9712b` Phase 2A 审计。初次提交前确认 `.research/`、`build/`、`run/`、`ce.lsfstudio.top_nginx/` 未被纳入。
+- Phase 2A：`docs/research/minecraft-network-pipeline.md` 完成四条调用链、状态切换、加密/压缩时序、threading、Youer 差异与方案 A/B 取舍。静态审计；未做 online-mode 实测。
+- Phase 2B 基础：新增 `top.lsfstudio.quic.protocol.v2` 的 Frame/FrameDecoder/FrameCodec/FrameType/StreamType/ProtocolLimits/PacketEnvelope/ProtocolVersion 及 `docs/protocol/lsf-quic-v2.md`。
+- 新增测试：`FrameCodecTest` 11、`FrameDecoderTest` 9；全量 `gradlew build` 通过，共 **33 个测试，0 失败**（Phase 1 的 13 + Frame v2 的 20）。
+- 新 JAR 大小 9,591,186 bytes，SHA-256 `99E0FAC3E03D2CAD175E486E2289E9FE0330F7C53364C78AEBF4DE4D99215DB9`。
+- **尚未做**：Frame 尚未接入 Minecraft；未修改 ALPN/运行时默认行为；未做 2B 的 cipher-skip、pipeline 集成、online-mode 测试、多 Stream/WDRR/依赖。
