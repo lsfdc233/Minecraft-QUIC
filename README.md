@@ -10,6 +10,8 @@ Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务
 > **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已实测普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）与 **Youer 1.21.1-b85b26e0 实服（offline-mode，隔离 25570 测试实例）** 的登录、Configuration、Play、移动；两端日志确认跳过原版压缩，运行时 handler 顺序符合设计；并实测 QUIC 不可用→TCP 回退、错误 pin 拒绝回退。**online-mode 正版登录已通过（2026-12-20）**：通过 PCL 启动的已认证正版账号（`LiSFeDCo_`）经普通 NeoForge 21.1.264 客户端连接隔离 Youer b85b26e0 online-mode 实服；两端日志确认跳过 Minecraft cipher（客户端 `setEncryptionKey`、Youer `setupEncryption`）并设 `encrypted=true`，随后正常进入世界与断开。仍默认关闭、属实验功能。详见 `docs/testing.md` §7–§12 与 `docs/research/packet-pipeline-integration.md`。
 >
 > **Phase 2D Multi-Stream（`feature/phase-2d-multi-stream` 分支，默认关闭）**：在 `packet_aware=true` 基础上，**客户端和服务端都再设 `multi_stream=true`** 才使用 ALPN `lsf-quic/3` 与五条逻辑 Stream（S0 Control、S1 Realtime、S2 Interaction、S3 Entity、S4 Bulk）。客户端在 Login 前完成五条流的显式 StreamInit(nonce+type) 握手；PacketEncoder mixin 按真实协议状态/方向/Packet 类分类，bundle 整组与所有 CustomPayload 走 S0；每条流独立序号。已用普通 NeoForge 21.1.264 客户端 × 隔离 Youer b85b26e0 实服验证：**offline-mode** 下 Login/Configuration/Play、W 移动、`/help`、`/summon armor_stand` + `/data get`、`/tp`、左键点击与断开；**online-mode 正版账号（PCL，LiSFeDCo_）** 下五流登录进服、两端 cipher/compression skip，并观察到 CONFIGURATION 双向 CustomPayload 分类日志。两端逐流帧计数镜像：**五条流均承载真实帧；CONTROL/REALTIME/BULK 双向有帧，INTERACTION 仅 client→server，ENTITY 仅 server→client**。2C `/2` 与 Phase1 `/1` 实机回归通过。**尚无 WDRR、依赖屏障、状态合并；跨流无全局顺序风险仍在**，也不宣称比 TCP 快。独立 code review 后修复了断连/拒绝/资源预算问题（`8ea2d49`、`19a0fa3`），复审结论为代码可合并；详见 `docs/testing-phase2d.md` 与 `docs/protocol/stream-routing.md`。
+>
+> **Phase 3（`feature/phase-3-scheduler` 分支，开发中）**：Phase 2D 已合并 `main`（`c6e0eae`）；Phase 3 已写 `docs/protocol/scheduling-and-ordering.md`，并加入纯 WDRR 核心（`LsfSchedulingPolicy`/`LsfDeficitState`/`LsfScheduler`/`LsfStreamScheduler`；权重 100/80/60/30/10；7 个单测）。**尚未接入 MultiStreamRelay/QUIC IO**；字节队列/背压、Sequence/Dependency、安全 Coalescing 仍待实现，不能宣称调度或性能已在实机生效。
 
 ## 这一版做了什么
 
@@ -49,7 +51,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
 
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
-- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**90 个 JUnit 测试全部通过**（16 个测试类；纯状态机/编解码单测 + 真实本地 UDP 回环 transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
+- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**97 个 JUnit 测试全部通过**（17 个测试类；Phase 2D 的 90 个 + Phase 3 WDRR 核心 7 个；纯状态机/编解码单测 + 真实本地 UDP 回环 transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
 ### 安装与配置 pin
