@@ -86,7 +86,7 @@ PONG_MATCH=true
 
 - 模组 JAR（最新，含 Phase 2C 硬化与 Youer 验证）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
 - 测试 XML：`build/test-results/test/TEST-*.xml`（当前 49 tests / 0 failures，见 §7.2 与 §8.4）。
-- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`、`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-armor-stand.png`、`docs/evidence/packet-aware-youer-teleport.png`、`docs/evidence/packet-aware-youer-disconnect.png`、`docs/evidence/tcp-baseline-chunk-comparison.log`、`docs/evidence/tcp-baseline-generated-chunks.png`、`docs/evidence/tcp-baseline-fresh-chunks-waiting.png`。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`、`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-armor-stand.png`、`docs/evidence/packet-aware-youer-teleport.png`、`docs/evidence/packet-aware-youer-disconnect.png`、`docs/evidence/tcp-baseline-chunk-comparison.log`、`docs/evidence/tcp-baseline-generated-chunks.png`、`docs/evidence/tcp-baseline-fresh-chunks-waiting.png`、`docs/evidence/phase1-tunnel-regression.log`。
 
 ## 5. 下一阶段增量（2026-12-20）
 
@@ -245,7 +245,13 @@ PONG_MATCH=true
 ### 10.3 仍未覆盖
 
 - 多个玩家并发、NeoForge payload 通道专项、secure chat/ProfileKeyPair、ServerTransfer；
-- Phase 1 实机回归（本轮已通过 live TCP 回退，但未单独跑一次 Phase 1 全流程）；
 - online-mode 仍被 §8.3 的正版会话条件阻塞。
+
+### 10.4 Phase 1 raw tunnel 实机回归（通过）
+
+- 同一个隔离 Youer b85b26e0（25570，offline-mode），客户端临时设 `client.packet_aware=false`（server 仍 `packet_aware=true`），使用既有 Phase 1 路径（ALPN `lsf-quic/1`、TCP 字节流隧道）。
+- 客户端日志：`LSF QUIC connected to 127.0.0.1:25570 via QUIC (127.0.0.1:25570); stream 0` → `Dev joined the game` → 关闭后 `LSF QUIC session 1 ... ended (closed)`；服务端 `Dev加入了游戏`/`Dev退出了游戏`。
+- 两端都没有出现 `packet-aware connected` / `packet-aware pipeline attached`，说明共享的 `ConnectionIntegrationMixin` 在无 packet-aware context 时保持无害，Phase 1 raw tunnel 未被 Phase 2C 改动破坏。
+- 证据：`docs/evidence/phase1-tunnel-regression.log`。客户端配置已恢复 `packet_aware=true`。
 
 > 10.1 的基线证据：`docs/evidence/tcp-baseline-chunk-comparison.log`；Packet-aware 首次传送截图：`docs/evidence/packet-aware-youer-teleport.png`。

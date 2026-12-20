@@ -1,0 +1,24 @@
+# Phase 1 raw-QUIC-tunnel live regression against isolated Youer b85b26e0 (offline-mode) — 2026-12-20 21:41-21:42
+# Same test server (127.0.0.1:25570, Youer b85b26e0, only lsf_quic). server.packet_aware=true stayed enabled.
+# Client run config temporarily set client.packet_aware=false (then restored to true) => client must use the Phase 1 lsf-quic/1 raw tunnel.
+# Normal NeoForge 21.1.264 dev client; client.prefer_quic=true, fallback_tcp=true.
+
+== CLIENT ==
+[21:42:30] [modloading-worker-0/INFO] [lsf_quic/]: LSF QUIC Transport loaded: LSF-QUIC/1 (Phase 1 tunnel + opt-in Phase 2C packet-aware Frame v2)
+[21:42:37] [Render thread/INFO] [minecraft/ConnectScreen]: Connecting to 127.0.0.1, 25570
+[21:42:38] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC connected to 127.0.0.1:25570 via QUIC (127.0.0.1:25570); stream 0
+[21:42:41] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[21:42:52] [Render thread/INFO] [minecraft/Minecraft]: Stopping!
+[21:42:52] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC session 1 for 127.0.0.1:25570 ended (closed)
+
+== SERVER ==
+[21:41:30] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true); TCP listener untouched, clients without the mod keep using TCP
+[21:42:41] [Server thread/INFO]: Dev加入了游戏
+[21:42:41] [Server thread/INFO]: Dev[/127.0.0.1:11083] logged in with entity id 1 at (5000.5, -60.0, 5000.5)
+[21:42:52] [Server thread/INFO]: Dev lost connection: 连接中断
+[21:42:52] [Server thread/INFO]: Dev退出了游戏
+
+# Observations: no 'packet-aware connected' / 'packet-aware pipeline attached' lines on either side; client used the existing
+# 'LSF QUIC connected ... via QUIC' Phase 1 log and session closed cleanly. The old raw tunnel path still works on Youer after
+# the Phase 2C changes (shared mixin does nothing without a packet-aware context). Client config was restored to packet_aware=true.
+# Raw logs: .research/logs/client-2c-phase1-1.log, .research/logs/youer-phase1-regression-latest.log (ignored).
