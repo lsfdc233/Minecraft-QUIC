@@ -39,8 +39,8 @@ public final class LsfPacketPipeline {
             return;
         }
         LsfConnectionContext context = connection.getDirection() == PacketFlow.CLIENTBOUND
-                ? LsfConnectionContextRegistry.takeClientLoopback(address.getPort())
-                : LsfConnectionContextRegistry.takeServerBackend(address.getPort());
+                ? LsfConnectionContextRegistry.takeClientLoopback(address)
+                : LsfConnectionContextRegistry.takeServerBackend(address);
         if (context == null) {
             return;
         }

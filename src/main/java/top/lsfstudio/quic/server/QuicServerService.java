@@ -281,6 +281,7 @@ public final class QuicServerService {
         int id = TUNNEL_IDS.incrementAndGet();
         Socket backend = null;
         int sourcePort = -1;
+        InetSocketAddress sourceEndpoint = null;
         LsfConnectionContext context = null;
         try {
             context = LsfConnectionContext.negotiating(
@@ -294,9 +295,10 @@ public final class QuicServerService {
             backend.setTcpNoDelay(true);
             backend.bind(new InetSocketAddress(backendAddress, 0));
             sourcePort = backend.getLocalPort();
+            sourceEndpoint = (InetSocketAddress) backend.getLocalSocketAddress();
             // Must be visible before connect(): channelActive for the server Connection can
             // run as soon as the kernel completes the loopback handshake.
-            LsfConnectionContextRegistry.registerServerBackend(sourcePort, context);
+            LsfConnectionContextRegistry.registerServerBackend(sourceEndpoint, context);
             backend.connect(new InetSocketAddress(backendAddress, backendPort), BACKEND_CONNECT_TIMEOUT_MS);
             BACKEND_SOCKETS.add(backend);
             LOGGER.debug("LSF QUIC packet-aware stream {} accepted (context {}, source port {})", id, context.id(), sourcePort);
@@ -322,10 +324,10 @@ public final class QuicServerService {
             }
             abortStream(stream);
         } finally {
-            if (sourcePort > 0) {
+            if (sourceEndpoint != null) {
                 // No-op if channelActive already consumed it. Otherwise this prevents a stale
                 // hand-off from binding to a future, unrelated loopback connection.
-                LsfConnectionContextRegistry.takeServerBackend(sourcePort);
+                LsfConnectionContextRegistry.takeServerBackend(sourceEndpoint);
             }
             if (context != null) {
                 context.close();

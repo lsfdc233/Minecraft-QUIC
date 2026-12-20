@@ -5,6 +5,7 @@ import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 
 import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -121,20 +122,30 @@ class LsfConnectionContextTest {
         LsfConnectionContext client = context(TransportMode.QUIC_PACKET_V2, null);
         LsfConnectionContext server = context(TransportMode.QUIC_PACKET_V2, null);
         try {
-            LsfConnectionContextRegistry.registerClientLoopback(40001, client);
-            LsfConnectionContextRegistry.registerServerBackend(40002, server);
+            InetSocketAddress clientEndpoint = new InetSocketAddress("127.0.0.1", 40001);
+            InetSocketAddress serverEndpoint = new InetSocketAddress("127.0.0.1", 40002);
+            LsfConnectionContextRegistry.registerClientLoopback(clientEndpoint, client);
+            LsfConnectionContextRegistry.registerServerBackend(serverEndpoint, server);
             assertEquals(1, LsfConnectionContextRegistry.pendingClientHandoffs());
             assertEquals(1, LsfConnectionContextRegistry.pendingServerHandoffs());
-            assertSame(client, LsfConnectionContextRegistry.takeClientLoopback(40001));
-            assertNull(LsfConnectionContextRegistry.takeClientLoopback(40001));
-            assertSame(server, LsfConnectionContextRegistry.takeServerBackend(40002));
-            assertNull(LsfConnectionContextRegistry.takeServerBackend(40002));
+            // The complete endpoint is the key: same port on another loopback address must not claim it.
+            assertNull(LsfConnectionContextRegistry.takeClientLoopback(new InetSocketAddress("127.0.0.2", 40001)));
+            assertSame(client, LsfConnectionContextRegistry.takeClientLoopback(clientEndpoint));
+            assertNull(LsfConnectionContextRegistry.takeClientLoopback(clientEndpoint));
+            assertSame(server, LsfConnectionContextRegistry.takeServerBackend(serverEndpoint));
+            assertNull(LsfConnectionContextRegistry.takeServerBackend(serverEndpoint));
             assertEquals(0, LsfConnectionContextRegistry.pendingClientHandoffs());
             assertEquals(0, LsfConnectionContextRegistry.pendingServerHandoffs());
-            LsfConnectionContextRegistry.registerClientLoopback(40003, client);
-            assertThrows(IllegalStateException.class, () -> LsfConnectionContextRegistry.registerClientLoopback(40003, client));
-            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerClientLoopback(40004, context(TransportMode.TCP, null)));
-            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerServerBackend(0, server));
+            LsfConnectionContextRegistry.registerClientLoopback(clientEndpoint, client);
+            assertThrows(IllegalStateException.class, () -> LsfConnectionContextRegistry.registerClientLoopback(clientEndpoint, client));
+            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerClientLoopback(
+                    new InetSocketAddress("127.0.0.1", 40004), context(TransportMode.TCP, null)));
+            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerServerBackend(
+                    new InetSocketAddress("127.0.0.1", 0), server));
+            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerServerBackend(
+                    new InetSocketAddress("192.0.2.10", 40005), server));
+            assertThrows(IllegalArgumentException.class, () -> LsfConnectionContextRegistry.registerServerBackend(
+                    InetSocketAddress.createUnresolved("localhost", 40006), server));
         } finally {
             LsfConnectionContextRegistry.clear();
             client.close();
