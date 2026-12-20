@@ -1,0 +1,309 @@
+package top.lsfstudio.quic.transport;
+
+import org.junit.jupiter.api.BeforeAll;
+import tech.kwik.core.QuicStream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Random;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Real loopback tests over Kwik 0.12.5 UDP sockets. No insecure option is used:
+ * certificate checking is always enabled and identity is enforced by a SHA-256 pin.
+ */
+class QuicTransportIntegrationTest {
+
+    private static final InetAddress LOOPBACK_V4;
+
+    static {
+        try {
+            LOOPBACK_V4 = InetAddress.getByName("127.0.0.1");
+        } catch (Exception e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static QuicTls.KeyMaterial identity;
+
+    @BeforeAll
+    static void generateIdentity() throws Exception {
+        identity = QuicTls.generateSelfSigned("localhost", Duration.ofDays(7));
+        System.out.println("[transport-test] self-signed pin=" + identity.sha256Hex());
+    }
+
+    @Test
+    @Timeout(45)
+    void echoesMultiMegabytePayloadOverRealKwikBidirectionalStream() throws Exception {
+        byte[] payload = new byte[4 * 1024 * 1024 + 137];
+        new Random(0x515151L).nextBytes(payload);
+
+        try (ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, echoHandler());
+             QuicClientSession session = QuicClientTransport.connect("localhost", server.port(), identity.pin())) {
+            assertTrue(session.isOpen());
+            assertTrue(session.stream().isBidirectional());
+            assertTrue(session.stream().isClientInitiatedBidirectional());
+            assertEquals(0, session.streamId());
+            byte[] echoed = exchange(session, payload);
+            assertArrayEquals(payload, echoed);
+            assertTrue(session.isOpen());
+            System.out.println("[transport-test] echoed " + echoed.length + " bytes over stream id " + session.streamId());
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void pinIsTheIdentitySoOtherHostNamesStillConnectWithCorrectPin() throws Exception {
+        // The generated certificate has CN=localhost and SAN dNSName=localhost only.
+        assertFalse(identity.certificate().getSubjectAlternativeNames().stream()
+                        .anyMatch(entry -> "127.0.0.1".equals(entry.get(1))),
+                "precondition: certificate must not be valid for 127.0.0.1 under hostname verification");
+
+        try (ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, echoHandler());
+             QuicClientSession session = QuicClientTransport.connect(
+                     "127.0.0.1", server.port(), identity.pin())) {
+            assertTrue(session.isOpen());
+            byte[] payload = "hello via an IP host with a localhost certificate".getBytes();
+            assertArrayEquals(payload, exchange(session, payload));
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void wrongPinIsASecurityFailureThatForbidsFallback() throws Exception {
+        try (ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, echoHandler())) {
+            CertificatePin wrongPin = CertificatePin.forEndpoint("127.0.0.1", server.port(), "00".repeat(32));
+            QuicClientOptions options = QuicClientOptions.builder()
+                    .connectTimeout(Duration.ofSeconds(3))
+                    .build();
+
+            QuicSecurityException failure = assertThrows(QuicSecurityException.class,
+                    () -> QuicClientTransport.connect("127.0.0.1", server.port(), wrongPin, options));
+
+            assertEquals(SecurityFailureReason.PIN_MISMATCH, failure.reason());
+            assertEquals(QuicTransportException.Category.SECURITY, failure.category());
+            assertTrue(failure.isSecurityFailure());
+            assertFalse(failure.fallbackAllowed(), "a pinned identity mismatch must never allow TCP fallback");
+            assertNotNull(failure.getCause());
+
+            // The same server is still usable with the correct pin after the failed attempt.
+            byte[] payload = "after wrong pin".getBytes();
+            try (QuicClientSession session = QuicClientTransport.connect(
+                    "127.0.0.1", server.port(), identity.pin(), options)) {
+                assertArrayEquals(payload, exchange(session, payload));
+            }
+
+            // A pin scoped to another endpoint is a configuration/identity failure, also non-fallback.
+            CertificatePin otherEndpointPin = CertificatePin.forEndpoint(
+                    "another.example", server.port(), identity.pin().hex());
+            QuicSecurityException scopeFailure = assertThrows(QuicSecurityException.class,
+                    () -> QuicClientTransport.connect("127.0.0.1", server.port(), otherEndpointPin, options));
+            assertEquals(SecurityFailureReason.PIN_SCOPE_MISMATCH, scopeFailure.reason());
+            assertFalse(scopeFailure.fallbackAllowed());
+            assertTrue(scopeFailure.isSecurityFailure());
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void noListenerIsClassifiedUnavailableAndAllowsFallback() throws Exception {
+        int silentPort;
+        try (DatagramSocket silent = new DatagramSocket(0, LOOPBACK_V4)) {
+            silentPort = silent.getLocalPort();
+            QuicClientOptions options = QuicClientOptions.builder()
+                    .connectTimeout(Duration.ofMillis(300))
+                    .build();
+            long started = System.nanoTime();
+            QuicUnavailableException failure = assertThrows(QuicUnavailableException.class,
+                    () -> QuicClientTransport.connect("127.0.0.1", silentPort, identity.pin(), options));
+            long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+
+            assertEquals(QuicTransportException.Category.UNAVAILABLE, failure.category());
+            assertTrue(failure.fallbackAllowed());
+            assertFalse(failure.isSecurityFailure());
+            assertTrue(elapsedMs >= 200, "should have waited for the handshake timeout, elapsed=" + elapsedMs);
+            assertTrue(elapsedMs < 8000, "handshake timeout took too long: " + elapsedMs);
+            assertTrue(failure.getMessage().contains("unavailable"), failure.getMessage());
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void alpnMismatchIsUnavailableForFallbackPurposes() throws Exception {
+        try (ServerHandle server = startServer("some-other-protocol/1", echoHandler())) {
+            QuicClientOptions options = QuicClientOptions.builder()
+                    .alpn(QuicServerTransport.DEFAULT_ALPN)
+                    .connectTimeout(Duration.ofMillis(500))
+                    .build();
+            QuicUnavailableException failure = assertThrows(QuicUnavailableException.class,
+                    () -> QuicClientTransport.connect("127.0.0.1", server.port(), identity.pin(), options));
+            assertEquals(QuicTransportException.Category.UNAVAILABLE, failure.category());
+            assertTrue(failure.fallbackAllowed());
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void closeStopsSessionAndServerAndReleasesUdpPort() throws Exception {
+        ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, echoHandler());
+        int port = server.port();
+        QuicClientSession session = QuicClientTransport.connect("localhost", port, identity.pin());
+        try {
+            assertTrue(session.isOpen());
+            byte[] small = "before close".getBytes();
+            assertArrayEquals(small, exchange(session, small));
+            session.close();
+            assertFalse(session.isOpen());
+            server.close();
+            assertTrue(server.transport().isClosed());
+            server.close(); // idempotent
+            server.executor().shutdownNow();
+
+            try (DatagramSocket rebound = new DatagramSocket(new InetSocketAddress(LOOPBACK_V4, port))) {
+                assertTrue(rebound.isBound());
+            }
+
+            QuicClientOptions options = QuicClientOptions.builder()
+                    .connectTimeout(Duration.ofMillis(300))
+                    .build();
+            QuicUnavailableException failure = assertThrows(QuicUnavailableException.class,
+                    () -> QuicClientTransport.connect("localhost", port, identity.pin(), options));
+            assertTrue(failure.fallbackAllowed());
+        } finally {
+            session.close();
+            server.close();
+            server.executor().shutdownNow();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void unsupportedUnidirectionalStreamIsRefusedByTheTransportLimit() throws Exception {
+        // Server advertises zero unidirectional stream credits and also has a direction check in
+        // acceptPeerInitiatedStream. createStream(false) must therefore never reach the handler.
+        int[] handlerCalls = new int[1];
+        try (ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, stream -> handlerCalls[0]++);
+             QuicClientSession session = QuicClientTransport.connect("localhost", server.port(), identity.pin())) {
+            ExecutorService one = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "uni-stream-probe");
+                t.setDaemon(true);
+                return t;
+            });
+            try {
+                Future<?> uni = one.submit(() -> {
+                    var stream = session.connection().createStream(false);
+                    stream.getOutputStream().write('x');
+                    stream.getOutputStream().flush();
+                    return null;
+                });
+                try {
+                    uni.get(300, TimeUnit.MILLISECONDS);
+                    // If it ever gets a stream (e.g. limits change), the direction check must still reject it.
+                    Thread.sleep(200);
+                } catch (java.util.concurrent.TimeoutException expected) {
+                    // Zero stream credits: Kwik blocks createStream before a stream can even be opened.
+                    uni.cancel(true);
+                }
+                Thread.sleep(200);
+                assertEquals(0, handlerCalls[0], "a unidirectional stream must never reach the bidirectional handler");
+            } finally {
+                one.shutdownNow();
+            }
+        }
+    }
+
+    private static Consumer<QuicStream> echoHandler() {
+        return stream -> {
+            try {
+                InputStream in = stream.getInputStream();
+                OutputStream out = stream.getOutputStream();
+                byte[] buffer = new byte[32 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+                out.close();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        };
+    }
+
+    private static byte[] exchange(QuicClientSession session, byte[] payload) throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> writer = io.submit(() -> {
+                OutputStream out = session.stream().getOutputStream();
+                for (int offset = 0; offset < payload.length; offset += 16 * 1024) {
+                    out.write(payload, offset, Math.min(16 * 1024, payload.length - offset));
+                }
+                out.close();
+                return null;
+            });
+            Future<byte[]> reader = io.submit(() -> session.stream().getInputStream().readAllBytes());
+            try {
+                writer.get(20, TimeUnit.SECONDS);
+                return reader.get(20, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof Exception exception) {
+                    throw exception;
+                }
+                throw e;
+            }
+        } finally {
+            io.shutdownNow();
+        }
+    }
+
+    private static ServerHandle startServer(String alpn, Consumer<QuicStream> handler) throws Exception {
+        ExecutorService executor = Executors.newCachedThreadPool(r -> {
+            Thread thread = new Thread(r, "transport-test-stream-handler");
+            thread.setDaemon(true);
+            return thread;
+        });
+        QuicServerTransport transport = QuicServerTransport.builder()
+                .port(0)
+                .bindAddress(LOOPBACK_V4)
+                .alpn(alpn)
+                .keyMaterial(identity)
+                .executor(executor)
+                .streamHandler(handler)
+                .handshakeTimeout(Duration.ofSeconds(3))
+                .idleTimeout(Duration.ofSeconds(15))
+                .start();
+        return new ServerHandle(transport, executor);
+    }
+
+    private record ServerHandle(QuicServerTransport transport, ExecutorService executor) implements AutoCloseable {
+        int port() {
+            return transport.port();
+        }
+
+        @Override
+        public void close() {
+            transport.close();
+            executor.shutdownNow();
+        }
+    }
+}

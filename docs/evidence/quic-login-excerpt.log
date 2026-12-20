@@ -1,0 +1,24 @@
+LSF QUIC Transport - local dedicated-server smoke evidence (dev run, Minecraft 1.21.1 / NeoForge 21.1.264)
+NOTE: dev test server is offline-mode on port 25570; certificate pin below is a disposable self-signed test cert.
+
+--- server: startup and listener ---
+[19:41:48] [Server thread/INFO] [lsf_quic/]: LSF QUIC generated self-signed certificate at D:\lsfdc\Projects\Minecraft-QUIC\run\config\lsf_quic\server-cert.pem (key: D:\lsfdc\Projects\Minecraft-QUIC\run\config\lsf_quic\server-key.pem). Publish only its SHA-256 pin to clients
+[19:41:48] [Server thread/INFO] [lsf_quic/]: LSF QUIC server certificate SHA-256: 023a19080955f507e1b993b2e8bbaf8e3283c224b2126d32d4daf929fc1116c1
+[19:41:48] [Server thread/INFO] [lsf_quic/]: Add a client pin line: <server-host>:25570=023a19080955f507e1b993b2e8bbaf8e3283c224b2126d32d4daf929fc1116c1 (in config/lsf_quic-common.toml, [client] trusted_server_pins)
+[19:41:48] [Server thread/INFO] [lsf_quic/]: LSF QUIC listening on udp:///[0:0:0:0:0:0:0:0]:25570:25570 (alpn=lsf-quic/1); TCP listener untouched, clients without the mod keep using TCP
+
+--- client: pinned QUIC connect through Mixin-driven bridge ---
+[19:46:58] [Render thread/INFO] [minecraft/ConnectScreen]: Connecting to 127.0.0.1, 25570
+[19:46:59] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC connected to 127.0.0.1:25570 via QUIC (127.0.0.1:25570); stream 0
+[19:47:45] [Render thread/INFO] [minecraft/Minecraft]: Stopping!
+[19:47:45] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC session 1 for 127.0.0.1:25570 ended (closed)
+
+--- server: player joined (login/config/play all via bridge) ---
+[19:47:02] [Server thread/INFO] [minecraft/PlayerList]: Dev[/127.0.0.1:51779] logged in with entity id 1 at (4.5, -60.0, -3.5)
+[19:47:02] [Server thread/INFO] [minecraft/MinecraftServer]: Dev joined the game
+[19:47:45] [Server thread/INFO] [minecraft/ServerGamePacketListenerImpl]: Dev lost connection: Disconnected
+[19:47:45] [Server thread/INFO] [minecraft/MinecraftServer]: Dev left the game
+
+--- plus: raw 1.21.1 status + ping probe over QUIC (docs/evidence/quic-status-probe.log) ---
+STATUS_JSON={"isModded":true,"description":"LSF QUIC Dedicated Test Server","players":{"max":4,"online":0},"version":{"name":"1.21.1","protocol":767}}
+PONG_MATCH=true

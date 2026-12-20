@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="All-Rights-Reserved"
+
+[[mods]]
+modId="lsf_quic"
+version="0.1.0-alpha.1"
+displayName="LSF QUIC Transport"
+authors="LSF Studio"
+description='''LSF QUIC Transport: optional QUIC transport for Minecraft.'''
+
+[[dependencies.lsf_quic]]
+    modId="neoforge"
+    type="required"
+    versionRange="[21.1.264,)"
+    ordering="NONE"
+    side="BOTH"
+
+[[dependencies.lsf_quic]]
+    modId="minecraft"
+    type="required"
+    versionRange="[1.21.1,1.21.2)"
+    ordering="NONE"
+    side="BOTH"
+[[mixins]]
+    config = "lsf_quic.mixins.json"

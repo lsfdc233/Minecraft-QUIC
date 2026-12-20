@@ -1,0 +1,90 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.148'
+    id 'idea'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+neoForge {
+    version = project.neo_version
+
+    runs {
+        client {
+            client()
+        }
+        server {
+            server()
+            programArgument '--nogui'
+        }
+        // Development-only smoke-test entry: auto-joins the local dedicated test server.
+        clientJoinTest {
+            client()
+            programArgument '--quickPlayMultiplayer'
+            programArgument '127.0.0.1:25570'
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+repositories {
+    maven { url = 'https://bmclapi2.bangbang93.com/maven/' }
+    mavenCentral()
+}
+
+// The jarJar configuration is added by ModDevGradle and embedded inside the final mod jar.
+// Kwik's three runtime dependencies and BouncyCastle's two companions are listed explicitly
+// because the jarJar configuration is intentionally non-transitive.
+def bundledLibraries = [
+        'tech.kwik:kwik:0.12.5',
+        'tech.kwik:agent15:4.0',
+        'at.favre.lib:hkdf:2.0.0',
+        'com.io7m.repackage.io.whitfin:io.whitfin.siphash:2.0.1',
+        'org.bouncycastle:bcpkix-jdk18on:1.78.1',
+        'org.bouncycastle:bcprov-jdk18on:1.78.1',
+        'org.bouncycastle:bcutil-jdk18on:1.78.1',
+]
+
+dependencies {
+    implementation 'tech.kwik:kwik:0.12.5'
+    implementation 'org.bouncycastle:bcpkix-jdk18on:1.78.1'
+
+    bundledLibraries.each { dependency ->
+        jarJar(dependency)
+        // NeoForge 1.21.8 and below: libraries not listed here are hidden from mods in dev runs.
+        // See https://docs.neoforged.net/toolchain/docs/dependencies/nonmclibs/
+        additionalRuntimeClasspath(dependency)
+    }
+
+    testImplementation platform('org.junit:junit-bom:5.10.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
+}
+
+idea {
+    module {
+        downloadSources = true
+        downloadJavadoc = false
+    }
+}

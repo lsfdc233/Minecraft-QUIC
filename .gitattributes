@@ -1,0 +1,6 @@
+# Normalize source/doc line endings; keep binary artifacts untouched
+* text=auto eol=lf
+*.jar binary
+*.png binary
+*.bat text eol=crlf
+gradlew text eol=lf

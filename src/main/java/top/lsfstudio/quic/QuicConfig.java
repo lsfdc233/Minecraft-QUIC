@@ -1,0 +1,126 @@
+package top.lsfstudio.quic;
+
+import net.neoforged.neoforge.common.ModConfigSpec;
+import net.neoforged.fml.loading.FMLPaths;
+
+import java.nio.file.Path;
+import java.util.List;
+
+/**
+ * Common config shared by the client and server halves of the optional mod.
+ *
+ * <p>The file is {@code config/lsf_quic-common.toml}. Keeping one file for the
+ * first milestone avoids config-sync questions and lets a single dedicated
+ * server file describe both endpoints.</p>
+ */
+public final class QuicConfig {
+    public static final ModConfigSpec SPEC;
+
+    public static final ModConfigSpec.BooleanValue CLIENT_ENABLED;
+    public static final ModConfigSpec.BooleanValue CLIENT_PREFER_QUIC;
+    public static final ModConfigSpec.BooleanValue CLIENT_FALLBACK_TCP;
+    public static final ModConfigSpec.IntValue CLIENT_CONNECT_TIMEOUT_MS;
+    public static final ModConfigSpec.IntValue CLIENT_IDLE_TIMEOUT_MS;
+    public static final ModConfigSpec.ConfigValue<List<? extends String>> CLIENT_TRUSTED_SERVER_PINS;
+
+    public static final ModConfigSpec.BooleanValue SERVER_ENABLED;
+    public static final ModConfigSpec.BooleanValue SERVER_INTEGRATED_ENABLED;
+    public static final ModConfigSpec.ConfigValue<String> SERVER_BIND_ADDRESS;
+    public static final ModConfigSpec.ConfigValue<String> SERVER_BACKEND_ADDRESS;
+    public static final ModConfigSpec.ConfigValue<String> SERVER_CERTIFICATE_PATH;
+    public static final ModConfigSpec.ConfigValue<String> SERVER_PRIVATE_KEY_PATH;
+    public static final ModConfigSpec.BooleanValue SERVER_AUTO_GENERATE_CERTIFICATE;
+    public static final ModConfigSpec.IntValue SERVER_HANDSHAKE_TIMEOUT_MS;
+    public static final ModConfigSpec.IntValue SERVER_IDLE_TIMEOUT_MS;
+    public static final ModConfigSpec.IntValue SERVER_MAX_BIDIRECTIONAL_STREAMS;
+    public static final ModConfigSpec.IntValue SERVER_MAX_CONNECTIONS;
+    public static final ModConfigSpec.IntValue SERVER_STREAM_BUFFER_BYTES;
+    public static final ModConfigSpec.IntValue SERVER_CONNECTION_BUFFER_BYTES;
+
+    static {
+        ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
+
+        builder.comment("Client transport selection. QUIC is only attempted when a matching certificate pin is configured.")
+                .push("client");
+        CLIENT_ENABLED = builder
+                .comment("Enable client-side QUIC transport selection. When false every connection uses plain TCP.")
+                .define("enabled", true);
+        CLIENT_PREFER_QUIC = builder
+                .comment("Try QUIC before TCP for servers that have a configured certificate pin.")
+                .define("prefer_quic", true);
+        CLIENT_FALLBACK_TCP = builder
+                .comment("Use plain TCP when QUIC is unavailable or fails for a non-security reason. Certificate pin failures never fall back.")
+                .define("fallback_tcp", true);
+        CLIENT_CONNECT_TIMEOUT_MS = builder
+                .comment("QUIC handshake timeout in milliseconds before deciding to use the TCP fallback.")
+                .defineInRange("connect_timeout_ms", 1500, 100, 30000);
+        CLIENT_IDLE_TIMEOUT_MS = builder
+                .comment("QUIC idle timeout in milliseconds.")
+                .defineInRange("idle_timeout_ms", 30000, 5000, 300000);
+        CLIENT_TRUSTED_SERVER_PINS = builder
+                .comment("Pinned server certificate SHA-256 values: host:port=64-hex-chars. Host must match the address entered in Minecraft. Example: 127.0.0.1:25565=AB12...")
+                .defineList("trusted_server_pins", List.of(), () -> "", value -> value instanceof String);
+        builder.pop();
+
+        builder.comment("Dedicated server QUIC listener. The vanilla TCP listener stays active.")
+                .push("server");
+        SERVER_ENABLED = builder
+                .comment("Start the QUIC listener on dedicated servers. Disable to opt out without removing the mod.")
+                .define("enabled", true);
+        SERVER_INTEGRATED_ENABLED = builder
+                .comment("Also start the listener for the integrated single-player/LAN server. Experimental; disabled by default.")
+                .define("integrated_enabled", false);
+        SERVER_BIND_ADDRESS = builder
+                .comment("UDP bind address for the QUIC endpoint. Use 0.0.0.0 to listen on all interfaces.")
+                .define("bind_address", "0.0.0.0");
+        SERVER_BACKEND_ADDRESS = builder
+                .comment("Loopback address used to hand accepted QUIC sessions to the normal Minecraft TCP listener.")
+                .define("backend_address", "127.0.0.1");
+        SERVER_CERTIFICATE_PATH = builder
+                .comment("PEM certificate path, relative to the config directory unless absolute.")
+                .define("certificate_path", "lsf_quic/server-cert.pem");
+        SERVER_PRIVATE_KEY_PATH = builder
+                .comment("PEM PKCS#8 private key path, relative to the config directory unless absolute.")
+                .define("private_key_path", "lsf_quic/server-key.pem");
+        SERVER_AUTO_GENERATE_CERTIFICATE = builder
+                .comment("Generate a local self-signed certificate and key on first start if they are missing. Clients must still pin its SHA-256 fingerprint.")
+                .define("auto_generate_certificate", true);
+        SERVER_HANDSHAKE_TIMEOUT_MS = builder
+                .comment("Maximum time allowed for a QUIC/TLS handshake.")
+                .defineInRange("handshake_timeout_ms", 3000, 250, 30000);
+        SERVER_IDLE_TIMEOUT_MS = builder
+                .comment("QUIC idle timeout in milliseconds.")
+                .defineInRange("idle_timeout_ms", 30000, 5000, 300000);
+        SERVER_MAX_BIDIRECTIONAL_STREAMS = builder
+                .comment("Maximum concurrent client-initiated bidirectional streams per QUIC connection. Phase 1 carries the Minecraft byte stream on one bidirectional stream; it is deliberately 1.")
+                .defineInRange("max_bidirectional_streams", 1, 1, 64);
+        SERVER_MAX_CONNECTIONS = builder
+                .comment("Maximum simultaneously bridged QUIC streams/connections. Further streams are refused without affecting TCP.")
+                .defineInRange("max_connections", 256, 1, 10000);
+        SERVER_STREAM_BUFFER_BYTES = builder
+                .comment("Per-stream receive buffer in bytes. Larger values allow more in-flight data per stream.")
+                .defineInRange("stream_buffer_bytes", 1048576, 65536, 16777216);
+        SERVER_CONNECTION_BUFFER_BYTES = builder
+                .comment("Per-connection total receive buffer in bytes.")
+                .defineInRange("connection_buffer_bytes", 4194304, 131072, 67108864);
+        builder.pop();
+
+        SPEC = builder.build();
+    }
+
+    private QuicConfig() {
+    }
+
+    public static Path resolveConfigPath(String configured) {
+        Path path = Path.of(configured);
+        return path.isAbsolute() ? path.normalize() : FMLPaths.CONFIGDIR.get().resolve(path).normalize();
+    }
+
+    public static Path certificatePath() {
+        return resolveConfigPath(SERVER_CERTIFICATE_PATH.get());
+    }
+
+    public static Path privateKeyPath() {
+        return resolveConfigPath(SERVER_PRIVATE_KEY_PATH.get());
+    }
+}

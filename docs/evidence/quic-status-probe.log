@@ -1,0 +1,5 @@
+SECURITY WARNING: INSECURE configuration! Server hostname verification is disabled; QUIC connections may be subject to man-in-the-middle attacks!
+QUIC_CONNECTED host=127.0.0.1 port=25570 stream=0 connectMs=1153
+STATUS_PACKET_ID=0 JSON_LENGTH=138
+STATUS_JSON={"isModded":true,"description":"LSF QUIC Dedicated Test Server","players":{"max":4,"online":0},"version":{"name":"1.21.1","protocol":767}}
+PONG_ID=1 PONG_MATCH=true

@@ -1,0 +1,131 @@
+# LSF QUIC Transport (`lsf_quic`)
+
+Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务端都可选的传输模组。
+
+> **当前状态：Phase 1 可构建原型（0.1.0-alpha.1）**。已经实现证书指纹校验的 QUIC 握手、单条 QUIC 双向流承载 Minecraft 字节流、TCP 回退、服务端自动证书、客户端连接入口接管。已在开发环境用真实 Minecraft 1.21.1 客户端经 QUIC 进入 dedicated server 并正常退出。
+> **还没有实现**方案.md 的 Phase 3–6：五条逻辑 Stream、Frame 协议、依赖屏障、WDRR/优先级、状态合并、诊断 UI、Youer 核心补丁、生产级证书轮换。不要把这一版当成“多 Stream 加速已完成”。
+
+## 这一版做了什么
+
+- **可选双端模组**：一个通用 JAR，客户端和服务端都可装/可不装；不改 Minecraft 协议、不改原版 TCP listener、**不注册任何 NeoForge payload channel**。因此“只有一侧装模组”不会触发 required-channel 缺失错误。
+- **客户端接入**：`ConnectScreen.startConnecting` 只记录用户选择的 `host:port`；`Connection.connect` 只把物理 TCP 端点替换为 `127.0.0.1:<临时端口>` 的本机桥。Minecraft 自己的连接流程（界面、登录意图包、transfer、压缩、加密、NeoForge 通道注册）保持原样。
+- **客户端桥**：有对应证书 pin 时，先向已解析出的真实服务端地址发起 QUIC；成功则所有 Minecraft 字节走那一条 QUIC 双向流；普通不可用（超时/无监听/ALPN 不匹配等）按配置回退原版 TCP。证书 pin 等安全失败**绝不**回退。
+- **服务端**：dedicated server 启动时绑定与 Minecraft 同号的 UDP 端口（默认 25565）；UDP 绑定失败只记日志并继续 TCP，不影响开服。每个 QUIC 流通过 `127.0.0.1` 的普通 TCP 连接交给原版 `ServerConnectionListener`，所以登录、Configuration、Play、模组通道都由原版处理。
+- **证书与 pin**：TLS 1.3；首次启动用 BouncyCastle 生成本地自签 RSA-2048 证书并写入 `config/lsf_quic/`。客户端按 `host:port=64位SHA-256` 固定证书；校验 Leaf 指纹与有效期。hostname 校验在 pin 模式下关闭（身份由 pin 承担），不使用 `noServerCertificateCheck`。
+- **资源限制**：每连接只允许 1 条客户端发起的双向流（Phase 1 设计）、每流缓冲区、连接总缓冲区、最大桥接连接数、握手/空闲超时、pin 超时等都可配置。
+- **生命周期**：`ServerStartingEvent` 启动 endpoint；`ServerStoppingEvent` 主要清理，`ServerStoppedEvent` 与 JVM shutdown hook 兜底；停止时关闭 bridge 后端 socket 和虚拟线程执行器。
+
+## 数据路径
+
+```text
+客户端 Minecraft Connection（原版编码/加密/压缩/模组网络）
+        │ 127.0.0.1 临时 TCP
+        ▼
+  QuicClientBridge ──── QUIC/TLS 1.3 · ALPN lsf-quic/1 · SHA-256 pin ──── QuicServerService
+  （失败则回退真实 TCP）                                                │ 127.0.0.1:server-port
+                                                                        ▼
+                                                          原版 Minecraft TCP Listener
+```
+
+这条路径只替换传输字节流。在线模式的 Minecraft 加密、登录验证、Configuration/Play 状态机和所有模组通道仍由客户端与原版服务端端到端完成。
+
+## 快速开始
+
+### 构建
+
+```powershell
+$env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
+.\gradlew.bat build
+```
+
+产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
+
+- 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
+- 完整测试命令：`.\gradlew.bat test`。测试使用真实本地 UDP 回环，不是 mock。本轮 `build` 通过：13 个 JUnit 测试全部通过（6 个 pin/TLS + 7 个 QUIC 回环）。另有开发环境真实客户端登录与状态探针证据，见 [docs/testing.md](docs/testing.md)。
+- 本机网络访问受限时的构建准备见 `docs/testing.md`。
+
+### 安装与配置 pin
+
+1. 服务端和客户端都把这个 JAR 放进 `mods/`。只用一侧时：**只装服务端**，原版客户端仍走 TCP；**只装客户端**，无法连上 QUIC，会超时后回退 TCP。
+2. 启动一次服务端。它生成 `config/lsf_quic-common.toml` 与 `config/lsf_quic/server-cert.pem`、`server-key.pem`，并在日志打印：
+
+   ```text
+   LSF QUIC server certificate SHA-256: <64 hex>
+   Add a client pin line: <server-host>:25570=<64 hex> ...
+   LSF QUIC listening on udp://...:25570 (alpn=lsf-quic/1); ...
+   ```
+
+3. 在客户端 `config/lsf_quic-common.toml` 的 `[client]` 中加入（主机名和端口按你在 Minecraft 多人游戏界面输入的写法）：
+
+   ```toml
+   [client]
+   enabled = true
+   prefer_quic = true
+   fallback_tcp = true
+   connect_timeout_ms = 1500
+   idle_timeout_ms = 30000
+   trusted_server_pins = ["127.0.0.1:25570=粘贴64位SHA256"]
+   ```
+
+   IPv6 地址写成 `[::1]:25570=<hex>`。指纹也接受冒号/空格/短横线分隔，但推荐直接用日志里的连续 64 位小写 hex。
+4. 客户端必须放行出站 UDP；服务端必须放行 **同号的 UDP 端口**。TCP 与 UDP 是独立端点，只开 TCP 只会一直回退 TCP。
+5. 连接后看客户端日志：成功时 `LSF QUIC connected to <host>:<port> via QUIC ...`；回退时 `LSF QUIC unavailable ... falling back to TCP`，之后出现 `LSF TCP fallback connected ...`。
+6. **没有对应 pin 时不会尝试 QUIC**，直接走原版 TCP；pin 错误/证书无效则拒绝连接，不会悄悄回退。
+
+### 服务端配置要点
+
+`config/lsf_quic-common.toml` 主要默认值：
+
+```toml
+[server]
+enabled = true
+integrated_enabled = false
+bind_address = "0.0.0.0"
+backend_address = "127.0.0.1"
+certificate_path = "lsf_quic/server-cert.pem"
+private_key_path = "lsf_quic/server-key.pem"
+auto_generate_certificate = true
+handshake_timeout_ms = 3000
+idle_timeout_ms = 30000
+max_bidirectional_streams = 1
+max_connections = 256
+```
+
+- 端口始终跟随 Minecraft 的 `server.getPort()`，不提供单独的 UDP 端口设置；`server-port=0` 目前不支持（`getPort()` 不回写实际临时端口）。
+- `bind_address` 是 UDP 绑定地址；`backend_address` 是本机桥接目标，须能连到 Minecraft listener（默认 `127.0.0.1`）。
+- 证书路径相对 `config/` 解析，也可填绝对路径。私钥文件请自行限制访问权限，不要发给客户端；客户端只需要 SHA-256 指纹。
+
+## 已知边界与风险
+
+- **Phase 1 只有单流**：一条 QUIC 双向流承载原版 TCP 字节流。它在丢包/大区块流量下依然可能被流内队头阻塞，**不宣称比 TCP 快**。多 Stream 与优先级是后续阶段，需要按包分类并重做加密/压缩/顺序模型。
+- **服务端看到的玩家 IP 是回环地址**（`127.0.0.1`）。`prevent-proxy-connections=true` 会因验证 IP 与连接 IP 不同而踢人；依赖真实 IP 的封禁/地区/审计插件也会受影响。首版未做 IP 伪造或 PROXY protocol。本轮用 offline-mode 服务端验证了完整进服与离开；**online-mode 正版登录尚未实测**。
+- **依赖 QUIC 时两端都必须装模组**；只有一端安装只会走 TCP。pin 配置是必须的显式信任步骤，没有 TOFU 或不安全开关。
+- **只覆盖普通多人游戏、QuickPlay 和服务器 transfer 路径**。Realms 的 `RealmsConnect` 绕过 `ConnectScreen.startConnecting`，不会走 QUIC（继续 TCP）；服务器列表延迟 ping 与单机内存连接不受影响。
+- **只支持 dedicated server 且端口非 0**。整合服/局域网默认关闭。
+- **TCP-only 代理不能转发 QUIC**：Velocity/BungeeCord/FRP 等若只转发 TCP，UDP 流量到不了你的端点；需要 UDP 转发或直连 UDP 入口。Youer 的 Velocity 登录查询等功能未经本轮运行验证。
+- 本轮在 NeoForge 21.1.264 开发服务端 + 开发客户端上完成真实进服/断线 smoke；未在用户实际 Youer 安装上做完整游戏测试；Youer 的源码基线已核对（见下）。
+- 首次自动生成的证书是自签证书，固定有效期 3650 天；没有轮换 UI。要轮换：替换服务端证书/私钥，并把新指纹更新到客户端。当前同一 `host:port` 只使用第一条匹配的 pin。
+- 这是一个新模组，不能安装到原版/仅 Fabric 服来获得 QUIC；也不应期望提高服务端 tick 性能（它优化的是传输，不是服务端主线程）。
+
+## 源码基线：哪套 Youer 才是对的
+
+实际使用的 `youer-1.21.1-b85b26e0-server.jar`（`D:\lsfdc\Services\神秘红薯服务器\...`）与下面的工作树构建产物 SHA-256 完全一致（`C91552AA…E351767`）：
+
+```text
+D:\lsfdc\Projects\Youer\.agents\worktrees\fix-clip-overload-compat
+```
+
+该工作树 `HEAD = b85b26e060279efd8f26bcf751b7a59220c262b7`，`gradle.properties` 中 `minecraft_version=1.21.1`、`neoforge_version=21.1.264`、`java_version=21`。
+
+- `D:\lsfdc\Projects\Youer-1.21.1` 是 `perf/chunk-send-rate` 分支（HEAD `427318644`，早于 b85b26e0，且有未提交改动），**不是**当前 JAR 对应的源码。
+- `D:\lsfdc\Projects\Youer` 是 `26.3` 分支（Minecraft 26.3、Java 25），**与 1.21.1 无关**。
+- 所以：直接看 b85b26e0 工作树，`Youer-1.21.1` 根目录和 `Youer` 根目录都不要当作 1.21.1 当前源码来改。详见 `docs/research/baseline.md`。
+
+## 文档
+
+- [方案.md](方案.md)：用户提供的设计基线
+- [docs/research/baseline.md](docs/research/baseline.md)：Youer 源码↔JAR、Mixin、事件、Netty 版本证据
+- [docs/research/kwik-api.md](docs/research/kwik-api.md)：Kwik 0.12.5 API、超时、流与证书行为实测
+- [docs/research/transport-api.md](docs/research/transport-api.md)：传输内核 API 与用法
+- [docs/testing.md](docs/testing.md)：构建/测试/服务端 smoke 的证据与复现命令
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：随 JAR 分发库的许可证提示

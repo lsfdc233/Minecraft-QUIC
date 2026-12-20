@@ -1,0 +1,25 @@
+# Gradle / build outputs
+.gradle/
+build/
+run/
+run-data/
+out/
+*.log
+# Committed test evidence excerpts (no credentials/certificates)
+!docs/evidence/*.log
+
+# Local research, cache-derived mirrors and test probes
+.research/
+
+# Never commit TLS private material or local certificate bundles
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.csr
+*_nginx/
+
+# IDE
+.idea/
+*.iml

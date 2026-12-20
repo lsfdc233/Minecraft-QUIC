@@ -1,0 +1,89 @@
+# 验证记录
+
+## 1. 基线
+
+- 环境：Windows 11、JDK 21.0.11（`D:\lsfdc\IDE\jdk-21`）、Gradle wrapper 9.8.1、ModDevGradle 2.0.148。
+- 游戏/加载器：Minecraft 1.21.1、NeoForge 21.1.264、Java 21。
+- Youer 对应源码工作树：`D:\lsfdc\Projects\Youer\.agents\worktrees\fix-clip-overload-compat`（HEAD `b85b26e0`）。
+- 该工作树的 `projects/youer/build/libs/youer-1.21.1-b85b26e0-server.jar` 与 `D:\lsfdc\Services\神秘红薯服务器\youer-1.21.1-b85b26e0-server.jar` 的 SHA-256 都是 `C91552AA68FB998979A17B6DF2AED3817BD29280266B16630DBD31BCCE351767`。
+- 证据索引：`docs/research/baseline.md`、`docs/research/kwik-api.md`、`docs/research/transport-api.md`。
+
+## 2. 自动化测试（最终 Gradle build）
+
+命令：
+
+```powershell
+$env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'
+.\gradlew.bat build --no-daemon
+```
+
+结果：`BUILD SUCCESSFUL`；`CertificatePinAndTlsTest` 6/6、`QuicTransportIntegrationTest` 7/7，合计 **13 个测试，0 失败，0 错误**。
+
+覆盖内容：
+
+- pin 字符串解析（裸 hex、`host:port=hex`、IPv6 方括号、列表/注释）、SHA-256、作用域与大小写；
+- RSA-2048 自签证书生成、DNS/IP SAN、PEM 证书/私钥保存和重新加载；
+- PinnedTrustManager 接受匹配证书、拒绝错误 pin、拒绝/记录过期证书、检查有效期；
+- 真实 Kwik 回环：握手 + 客户端发起双向流、4 MiB+137 字节的数据回声逐字节一致；
+- 错误 pin → `QuicSecurityException(PIN_MISMATCH)` 且 `fallbackAllowed=false`；
+- 无监听 UDP 端口 300 ms 超时 → `QuicUnavailableException` 且 `fallbackAllowed=true`（可回退）；
+- ALPN 不匹配 → 不可用/可回退；未授权方向的流被拒绝；close 后 UDP 端口可重新绑定；
+- pin 是身份依据：证书只匹配 localhost 时，通过 `127.0.0.1` + 正确 pin 仍能成功（因此 hostname 匹配不参与判断，证书指纹与 checkValidity 仍然强制执行）。
+
+> 环境备注：本机访问 `maven.neoforged.net` 会超时。仓库配置优先走 BMCLAPI 镜像；本机已缓存的 NeoForged 构件被复制到 `.research/local-maven`，ModDevGradle 2.0.148 本身从 `gradle/local-repo` 解析。`.research/` 是本地缓存、不纳入交付源码；正常公网环境无需这些步骤。
+
+## 3. 真实双端 smoke（开发环境）
+
+开发测试配置：`run/server.properties` 设 `online-mode=false`、`server-port=25570`（25565 已被本机另一 Java 进程占用，未动它）；`run/eula.txt` 为 `eula=true`；超平坦世界。
+
+### 3.1 专用服务端
+
+`gradlew runServer`（NeoForge 21.1.264 / MC 1.21.1）。mod list 包含 `LSF QUIC Transport 0.1.0-alpha.1 (lsf_quic)`；服务端完成启动后产生以下日志：
+
+- 自动生成 `run/config/lsf_quic/server-cert.pem` 与 `server-key.pem`；
+- 打印证书 SHA-256 pin：`023a1908…f1116c1`（仅本次测试证书）；
+- `LSF QUIC listening on ...:25570 (alpn=lsf-quic/1); TCP listener untouched ...`；
+- 原版 TCP listener 同时在 25570 上正常监听（`Starting Minecraft server on *:25570`）。
+
+> 首次启动曾出现 `NoClassDefFoundError: org/bouncycastle/...`。原因：NeoForge 1.21.8 及以下在 dev run 中不会自动加载普通 `implementation` 库；按 NeoForged 文档加入 `additionalRuntimeClasspath`（对每个 jarJar 库）后解决。**生产 JAR 不依赖这项 dev 修复**：BouncyCastle 等 7 个库作为嵌套 JAR 在 `META-INF/jarjar` 中。
+
+### 3.2 用独立探针验证 QUIC 到 Minecraft 服务端
+
+使用 `QuicClientTransport` 连接 `127.0.0.1:25570`，校验证书 pin，然后发送真实 1.21.1 状态握手 + Status Request + Ping Request。
+
+结果：
+
+```text
+STATUS_JSON={"isModded":true,"description":"LSF QUIC Dedicated Test Server","players":{"max":4,"online":0},"version":{"name":"1.21.1","protocol":767}}
+PONG_MATCH=true
+```
+
+证据：`docs/evidence/quic-status-probe.log`。这证明服务端的 QUIC Endpoint → 回环 TCP 桥 → 原版 `ServerConnectionListener` → 原版状态响应/ Pong 的链路，而不是仅有一个能握手的空壳。
+
+### 3.3 真实 Minecraft 客户端登录（Mixin + 客户端桥）
+
+1. 在客户端配置 `trusted_server_pins = ["127.0.0.1:25570=023a1908…f1116c1"]`。
+2. `gradlew runClientJoinTest`（`--quickPlayMultiplayer 127.0.0.1:25570`）启动开发客户端。首次出现的 Minecraft 无障碍欢迎页需在窗口点一次 Continue；之后 QuickPlay 自动加入。
+3. 客户端日志：`ConnectScreen: Connecting to 127.0.0.1, 25570` → `LSF QUIC connected to 127.0.0.1:25570 via QUIC ...; stream 0`。
+4. 服务端日志：`Dev[/127.0.0.1:51779] logged in with entity id 1 ...`、`Dev joined the game`；客户端进入世界并渲染区块/玩家（证据截图：`docs/evidence/client-ingame.png`）。这覆盖了 Handshake / Login / Configuration / Play 的进入世界路径和 NeoForge 通道协商，且 Minecraft 自己的编码、压缩、加密、状态机没有被替换。
+5. 关闭客户端窗口：客户端日志 `Stopping!`、`LSF QUIC session 1 ... ended (closed)`，客户端 Gradle 任务 `BUILD SUCCESSFUL`；服务端日志 `Dev lost connection: Disconnected`、`Dev left the game`。
+
+完整摘录：`docs/evidence/quic-login-excerpt.log`。
+
+> 时间顺序说明：上述真实客户端 smoke 完成后，lead 又收紧了 `QuicClientBridge` 的回退边界（只在 QUIC session 建立前允许 TCP fallback，session 建立后绝不中途回退），随后重新执行 `gradlew build` 通过（13/13 tests）。该安全重构之后没有再次重复完整客户端 smoke。
+
+测试使用了开发客户端默认用户名 `Dev` 和 offline-mode 服务端；**没有用正版账号验证 online-mode 登录**。
+
+### 3.4 本轮没有验证的路径
+
+- 服务端正常停服的 `ServerStoppingEvent` 清理：本轮 smoke 最后强制结束了测试服务端进程（未走停服事件）。客户端关闭的半关闭/清理路径已验证。
+- 真实客户端 Tcp 回退：已验证传输层“无监听/超时/ALPN 不匹配 → fallbackAllowed=true”的单元/集成测试；未再启动一个无 QUIC 的目标做完整客户端回退 smoke。
+- 错误 pin、`fallback_tcp=false`、配置热重载、UDP 被防火墙静默丢弃的延迟体验（客户端会等 `connect_timeout_ms`，默认 1500 ms 后回退）。
+- Youer 实际服务端 JAR 运行、Velocity/代理环境、`prevent-proxy-connections=true`、正版登录。
+- 多 Stream、优先级、性能对比：属于尚未实现的后续阶段。
+
+## 4. 产物与证据清单
+
+- 模组 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,572,130 bytes，SHA-256 `A94701D4154BC2526D7525084D389896EB40785A37CF79570FBA796FABEA8F43`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
+- 测试 XML：`build/test-results/test/TEST-*.xml`（13 tests / 0 failures）。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`。
