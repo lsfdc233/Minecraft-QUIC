@@ -1,0 +1,44 @@
+# Phase 2C Play-phase interactions and mid-session loss on isolated Youer b85b26e0 (offline-mode) — 2026-12-20 21:31-21:35
+# Same isolated test server (127.0.0.1:25570, Youer 1.21.1-b85b26e0, only lsf_quic). Dev was made op in test ops.json (ignored test dir only).
+# Client = normal NeoForge 21.1.264 dev client; ALPN lsf-quic/2 stream 0; handlers attached (see previous evidence).
+#
+# == A. Player command / gamemode, entity spawn & data, teleport ==
+# Screenshots: docs/evidence/packet-aware-youer-armor-stand.png, docs/evidence/packet-aware-youer-teleport.png
+
+[21:31:50] [Server thread/INFO]: Dev issued server command: /gamemode creative
+[21:31:50] [Server thread/INFO]: [Dev: 已将自己的游戏模式设置为创造模式]
+[21:31:50] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Set own game mode to Creative Mode
+[21:32:16] [Server thread/INFO]: Dev issued server command: /summon minecraft:zombie -4.5 -60 7
+[21:32:16] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Summoned new Zombie
+[21:32:24] [Server thread/INFO]: Dev issued server command: /summon minecraft:pig -4.5 -60 7
+[21:32:24] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Summoned new Pig
+[21:32:42] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] No entity was found
+[21:32:50] [Server thread/INFO]: Dev issued server command: /summon minecraft:armor_stand -4.0 -60 6
+[21:32:50] [Server thread/INFO]: [Dev: 召唤了新的盔甲架]
+[21:32:52] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Armor Stand has the following entity data: [-4.0d, -60.0d, 6.5d]
+[21:32:59] [Server thread/INFO]: Dev issued server command: /tp Dev 100 -60 100
+[21:32:59] [Server thread/INFO]: [Dev: 已将Dev传送至100.500000, -60.000000, 100.500000]
+[21:33:00] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Teleported Dev to 100.500000, -60.000000, 100.500000
+[21:33:37] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev has the following entity data: [100.5d, -60.0d, 100.5d]
+
+# Observations:
+# - /gamemode changed the player's mode and the client hotbar/abilities updated; command + state change round-tripped.
+# - Armor stand was rendered client-side at the summoned spot (screenshot packet-aware-youer-armor-stand.png), and its entity data query returned the position.
+#   (Zombie/pig commands reported success but later entity queries found nothing. This test server is difficulty=peaceful; exact removal cause not investigated.)
+# - Teleport command reached the client and /data get returned [100.5,-60.0,100.5]. F3 'Targeted Block' at that location was 100,-61,105 grass_block.
+#   HOWEVER F3 also kept showing 'Waiting for chunk...' for >10 s, and the loaded chunk count did not return to the initial 225.
+#   Therefore far-destination chunk streaming is NOT marked as fully verified; it needs a baseline (plain TCP) comparison.
+#
+# == B. Mid-session server kill ==
+# The Youer test server process was killed (SIGKILL-equivalent Stop-Process) after the teleport command, while the client stayed in game.
+# Client did not reconnect or switch to TCP; after idle detection it reported a normal disconnect:
+
+[21:34:33] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+[21:34:33] [Render thread/WARN] [minecraft/ClientCommonPacketListenerImpl]: Client disconnected with reason: Timed out
+
+# Screenshot: docs/evidence/packet-aware-youer-disconnect.png (Connection Lost / Timed out / Back to Server List).
+# Client log from 21:33:37 to 21:34:33 contains no 'LSF QUIC unavailable', 'falling back', 'LSF TCP fallback' or reconnect lines.
+# The client only opened the disconnect screen after the idle timeout (about 30 s, matching client.idle_timeout_ms=30000).
+# It did not retry or continue the same session over TCP. A manual reconnect would be a brand-new connection.
+
+# Raw logs: .research/logs/youer-interaction-latest.log (copied before kill), .research/logs/client-2c-interaction-1.log (ignored).

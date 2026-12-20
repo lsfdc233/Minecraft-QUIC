@@ -86,7 +86,7 @@ PONG_MATCH=true
 
 - 模组 JAR（最新，含 Phase 2C 硬化与 Youer 验证）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
 - 测试 XML：`build/test-results/test/TEST-*.xml`（当前 49 tests / 0 failures，见 §7.2 与 §8.4）。
-- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`、`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-armor-stand.png`、`docs/evidence/packet-aware-youer-teleport.png`、`docs/evidence/packet-aware-youer-disconnect.png`。
 
 ## 5. 下一阶段增量（2026-12-20）
 
@@ -215,7 +215,32 @@ PONG_MATCH=true
 
 ### 9.3 仍未补测
 
-- QUIC 会话建立后中途断开（不能切换 TCP 继续原会话）实机测试；
-- 玩家交互、实体更新、区块传输/传送、多个玩家；
+- ~~QUIC 会话建立后中途断开~~、~~玩家命令/实体更新/传送基础~~ 已在 §10 补测；
+- 远距离传送后的区块流式加载状态未完全确认（F3 'Waiting for chunk...'）；多个玩家；
 - NeoForge payload 通道专项、安全聊天/ProfileKeyPair、ServerTransfer；
 - online-mode（需有效正版会话，见 §8.3）。
+## 10. 交互、实体、传送与中途断线补测（2026-12-20 晚）
+
+环境同一隔离 Youer b85b26e0（25570，offline-mode，仅 lsf_quic）；测试 `ops.json` 给 Dev op 权限（仅 ignored 测试目录）；客户端仍为普通 NeoForge 21.1.264 dev 客户端，ALPN `lsf-quic/2`。
+
+### 10.1 已观察到的结果
+
+- `/gamemode creative` 成功执行，客户端显示 `Set own game mode to Creative Mode`，快捷栏/能力更新。
+- `/summon minecraft:armor_stand -4.0 -60 6` 后客户端真实显示盔甲架（截图 `packet-aware-youer-armor-stand.png`），`/data get entity ... Pos` 返回 `[-4.0d, -60.0d, 6.5d]`：证明实体 spawn/数据包通过 Frame v2 到达。
+  - 同一测试里 zombie/pig 的 summon 命令成功但随后 `@e[type=...]` 查询不到（测试服 difficulty=peaceful）；原因未深究，不据此判失败。
+- `/tp Dev 100 -60 100` 成功，客户端收到 `Teleported Dev to 100.5,-60,100.5`，随后 `/data get entity @s Pos` 返回新坐标；F3 的 Targeted Block 位于该处（100,-61,105 grass_block）。
+- **但 F3 在传送后持续显示 `Waiting for chunk...`（>10 秒），加载 chunk 数没有回到初始的 225。** 远距离区块流式加载**不能算完全通过**；需要先做同一 Youer 的纯 TCP 基线对比，判断是 Youer/客户端现象还是 Packet-aware 问题。
+
+### 10.2 QUIC 中途断开（通过不回退要求）
+
+- 在客户端仍进服时强制杀掉测试 Youer 进程（Stop-Process），未给服务端发 stop。
+- 客户端没有重连/切 TCP；约 30 秒（等于 `client.idle_timeout_ms=30000`）后 `LSF QUIC packet-aware session 1 ... ended (relay error)`，随后 `Client disconnected with reason: Timed out`，界面 `Connection Lost / Timed out / Back to Server List`。
+- 21:33:37 到 21:34:33 客户端日志中没有 `LSF QUIC unavailable`、`falling back`、`LSF TCP fallback` 或重连行；没有复用旧会话走 TCP。
+- 证据：`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-disconnect.png`。
+
+### 10.3 仍未覆盖
+
+- 远距离区块传送的 F3 `Waiting for chunk...` 原因（见 10.1）；
+- 多个玩家并发、NeoForge payload 通道专项、secure chat/ProfileKeyPair、ServerTransfer；
+- Phase 1 实机回归（本轮已通过 live TCP 回退，但未单独跑一次 Phase 1 全流程）；
+- online-mode 仍被 §8.3 的正版会话条件阻塞。
