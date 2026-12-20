@@ -2,11 +2,11 @@
 
 > 状态：Phase 3 四块核心与 WDRR/背压 relay upload 已合并 main。**Phase 3.7（§9）已接 S0/S1/S2 hot 流因果链接线（单 dependency）与 relay 接收端 ordering（含真实 ServerboundSwing dependency 实机证据）；§10 已注册 exact ClientboundMoveEntityPacket.Rot 并接 pre-sequence staging/容量上限（真实合并机会待实机验证）**；多先决/epoch、严格 WDRR/高负载/多玩家/长时/性能验收仍未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
 
-- 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，已合并 `main`（fast-forward 到 `46b5bd8`）；其后 writer stall watchdog 收尾提交 `a6408a7` 也已合并 main。
+- 分支：`feature/phase-3-scheduler`（Phase3 历史记录；Phase3.7 后续接线在 `feature/phase-3.7-semantic-wiring`，最新 `0b75836`，复审无 Blocker/High 后合 main）。Phase3 收尾复审 `c87a8be` 通过，wrap 边界修复后合并 main（`46b5bd8`），writer stall watchdog `a6408a7` 也已合并。
 - **Phase 3 历史 clean build（2026-12-21 00:54）**：`gradlew clean build --no-build-cache`，**162 tests / 31 suites，0 failures**；JAR 9,730,944 bytes，SHA-256 `C005367CC8B2D60E90897964D7E5EFDF8F1655FB6CF647CD83F35BF28D64AD1A`。
 - **Phase 3.7 最终 clean build（2026-12-21 02:0x，当前）**：`gradlew clean build --no-build-cache`，**175 tests / 33 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,742,738 bytes**，SHA-256 `F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6`（与 online smoke 构建哈希相同）。
 - 历史构建：c87a8be build 9,729,698 / `CAE0AC79…E0440` 用于 online smoke；teardown 修复 28b7159 JAR 9,727,718 / `1BD0F6E8…24FA`；da6813e 9,727,238 / `97A2…0A3`。
-- 说明：此 JAR 包含 WDRR/队列/flow 已接入 `MultiStreamRelay` upload 路径，以及尚未接线的 ordering/coalescing 纯核心；不包含任何真实 Packet 合并注册、非零 dependency 或接收端 ordering 接线。
+- 说明（Phase3 时历史快照；已被 §9–§13 的 Phase3.7 接线取代）：Phase3 JAR 当时包含 WDRR/队列/flow 已接入上传路径与尚未接线的 ordering/coalescing 纯核心，无真实 Packet 合并注册、非零 dependency 或接收端 ordering 接线。
 
 ## 1. 自动化（2026-12-20，2026-12-21 00:35 更新）
 

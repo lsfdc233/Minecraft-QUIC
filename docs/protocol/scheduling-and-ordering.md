@@ -77,7 +77,7 @@
 
 - Phase 3.7 已接线上：`LsfStreamRouter` 为 outbound hot 流（S0/S1/S2）写上一已分配 hot 帧 dependency（同流跳过）；`MultiStreamRelay` 的 download 线程在 `inboundWriteLock` 内调用共享 `LsfPacketOrderingManager` 并按其交付列表写 local socket（与 `LsfFrameInboundHandler` 的 context sequence 验证兼容；初始数据从 seq 2 起用 `primeInboundStream` 对齐）。范围是 S0/S1/S2 hot 流因果链（覆盖同 tick S0 先决）；S3/S4 与 hot 流间、epoch/chunk 依赖仍未解决。
 - 未把 `LsfStreamContext` 的现有序号检查迁移/委托给 tracker；两者目前并存（2D context 仍在线上工作，纯核心未影响它）。
-- 未设置任何真实 Packet 的 dependency；未验证高负载、S2→S1 或 S4→S3 的发送端标注策略与实机顺序。
+- Phase3 研究快照时尚无真实 Packet dependency；此后 Phase3.7 §3.7 已接 S0/S1/S2 hot 因果链并双向实机验证（S3/S4 与 hot 流之间仍未表达），高负载/性能验收仍未完成。
 
 ## 5. 安全 Packet Coalescing（3.5，已交付纯核心）
 
@@ -112,7 +112,7 @@
 - **3.3 队列/背压/flow 核心**：`top.lsfstudio.quic.backpressure.LsfQueuedFrame`、`LsfQueueManager`（4 MiB/流、16 MiB/总草案默认；encode-on-offer；按字节计数/限额）、`LsfBackpressureController`（高水位 75%）、`LsfFlowController`（连接+单流 writable/blocked）；9 个单测覆盖 FIFO/字节释放、每流/总超限拒绝不改状态、超大帧拒绝、水位 DELAY、硬限 REJECT、不可写 DELAY、flow 状态、clear/age。
 - **3.3b 接线（本轮）**：`MultiStreamRelay.pump` 的 upload 已改成 queue-only reader（高水位 75% 合作式暂停、硬限拒绝关会话）；scheduler 线程用 WDRR 选择非 blocked 队首；每 stream 独立 writer；mailbox 4 帧/1 MiB 满则 flow.block，写完后解除；本地 EOF 先等 queues+mailboxes 全空再关闭五个输出，writer 仅当 localInputDone 且全局 outbound 清零才退出（避免 EOF 期间 scheduler 还没交接完就退出 writer 的竞态）。新增 relay 测试：BULK writer 被人为阻塞时 REALTIME 仍能被写出并读到；本地 EOF + BULK 仍阻塞时排队的 REALTIME 也能在解除后写完且 teardown clean。既有 3 个 2D teardown 测试仍通过。
 - **未接入/未验证**：没有使用 Kwik 非阻塞 API 或真实 MAX_DATA/可写事件；每 stream writer 并行写，WDRR 只是准入/交接顺序（非严格线速）；无实机、长时间、多玩家、单流大量积压或高丢包验证；Phase 3.7 已接 S0/S1/S2 hot 流因果链（sender+relay receiver）；coalescing、S3/S4与hot流间和 epoch/chunk 依赖仍未接线上，严格验收仍无。
-- **3.4 补充**：`top.lsfstudio.quic.ordering.LsfFrameRef`、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>` 纯核心与 17 个单测；不在线上路径，未改 Frame wire/sender dependency。
+- **3.4 补充（Phase3 历史快照）**：`top.lsfstudio.quic.ordering.LsfFrameRef`、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>` 纯核心与 17 个单测；当时不在线上路径。Phase3.7 §3.7 已把 ordering manager 接 relay 入站并让 sender 写非零 dependency。
 - **3.5 补充**：`top.lsfstudio.quic.coalescing.LsfPacketSemantics`、`LsfPacketDescriptor`、`LsfPacketSemanticRegistry`、`LsfCoalescingPolicy`、`LsfPendingPacket<T>`、`LsfPacketCoalescer<T>` 纯核心与 10 个单测；registry 无生产注册，未接线上 staging/sequence。
 
 ## 3.7 Phase 3.7 真实依赖 pilot（已验证）
