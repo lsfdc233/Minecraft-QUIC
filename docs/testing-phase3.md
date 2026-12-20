@@ -9,7 +9,8 @@
 - 全量：**134 tests，0 failures/errors，27 个测试类**。
 - Phase 3 新增：WDRR 7、队列/背压/flow 9、Sequence/Dependency/Ordering 17、Coalescing 10、relay 非 HOL 1。
 - relay 测试覆盖：BULK writer 的 OutputStream 被人为阻塞时 REALTIME 仍可写出并被读到；本地 EOF 时 BULK 仍阻塞，解除后排队的 REALTIME 仍能写完；本地/对端 clean EOF 与单流提前 EOF 失败（原 3 个 2D teardown 测试）。
-- **尚未做**：真实 Kwik/网络级阻塞与 MAX_DATA 反馈、压力、多玩家、长时稳定性、泄漏计量；ordering/coalescing 无集成测试；没有 2C/Phase1 在 Phase 3 构建上的新回归结果。
+- **尚未做**：真实 Kwik/网络级阻塞与 MAX_DATA 反馈、压力、多玩家、长时稳定性、泄漏计量；ordering/coalescing 无集成测试。
+- 2C `/2` 与 Phase 1 `/1` 在当前 Phase 3 构建上已另行实机回归，见 §2b（offline dev 单次连接）。
 
 ## 2. Offline 2D multi-stream 实机 smoke（da6813e，2026-12-20 23:51–23:53）
 
@@ -38,20 +39,29 @@
 ### 发现与限制
 
 - 客户端 Disconnect 后仍记录五条 `download stream ... failed: tech.kwik.core.StreamClosedException: Connection closed` WARN，session 结束标签仍是 **relay error**。本次新增的异常日志给出了原因；服务端同刻 group ended **closed** 且玩家正常退出。该客户端标签在 Phase 2D 实机日志中已存在（当时没有栈），属于未解决的既有 teardown 诊断问题，**不能称为无害或 clean client teardown**；本轮未修改接收端关闭流程。
-- 实机仅 offline dev 客户端一轮、约 45s；没有 online 正版、2C `/2` 回归、Phase1 `/1` 回归在本构建上重跑（代码上 2C/1 不经过 `MultiStreamRelay`，但这是推断不是本轮实机证据）。
+- 2D 实机仅 offline dev 客户端一轮、约 45s；没有 online 正版 smoke。2C `/2` 与 Phase 1 `/1` 已在当前构建另行回归，见 §2b（均为 offline dev 单次短连接，非 2D 的 online 证据）。
 - WDRR 目前是准入/交接调度（scheduler→每流 writer），不是线速公平调度；没有性能/压力结论。
 - Sequence/Dependency、安全 Coalescing 仍未接线；`LsfPacketSemanticRegistry` 没有生产 Packet 注册。
+
+## 2b. 同一 Phase 3 构建的 Phase 2C / Phase 1 回归（2026-12-20 23:56–23:58）
+
+- 同一 JAR、同一隔离 Youer 25570 服务端继续运行；仅改 `run/config/lsf_quic-common.toml` 的客户端配置，之后已恢复原值（packet_aware=true、multi_stream=true）。
+- **Phase 2C `/2`**：client.multi_stream=false、packet_aware=true；客户端日志 `LSF QUIC packet-aware connected ... via ALPN lsf-quic/2 (stream 0)`、`packet-aware pipeline attached`、skipped compression，随后 `Dev joined the game`（23:57:00）。Disconnect 后服务端 lost connection/退出；客户端记录 `LSF QUIC packet-aware session 1 ... ended (relay error)` —— 沿用既有 2C teardown 标签（此前 Phase 2C 证据也有 relay error，未解决）。
+- **Phase 1 `/1`**：client.packet_aware=false；客户端日志 `LSF QUIC connected to 127.0.0.1:25570 via QUIC ... stream 0`，随后 `Dev joined the game`（23:58:26）；Disconnect 后客户端 `LSF QUIC session 1 ... ended (closed)`，服务端正常 lost connection/退出。
+- 两种模式都不经过 `MultiStreamRelay`；此结果支持“Phase 3 构建下 1/2C 行为仍可用”，但每种仅一次 offline dev 短连接，未做 online 或压力回归。
+- 证据：`docs/evidence/phase3-regression-2c-phase1.log`；ignored 源日志 `.research/logs/client-phase3-2c-regression.log`、`.research/logs/client-phase3-phase1-regression.log`、`.research/youer-test/logs/latest.log`。
 
 ## 3. 本轮证据文件
 
 - `docs/evidence/phase3-relay-smoke-client.log`：从 `.research/logs/client-phase3-smoke.log` 摘录关键行（preflight/connected/joined/teardown warnings/frame counts）。
 - `docs/evidence/phase3-relay-smoke-server.log`：从 `.research/youer-test/logs/latest.log` 摘录 23:51–23:53 的启动、group、登录与退出行。
 - `docs/evidence/phase3-relay-f3-moved.png`：客户端 F3 位置与区块/实体统计截图。
+- `docs/evidence/phase3-regression-2c-phase1.log`：2C `/2` 与 Phase 1 `/1` 的客户端/服务端关键行（同 Phase 3 构建）。
 - 完整 ignored 源日志：`.research/logs/client-phase3-smoke.log`、`.research/logs/youer-phase3-smoke.out.log`、`.research/youer-test/logs/latest.log`。
 
 ## 4. 继续验收前仍待办
 
-- [ ] Phase 1 `/1` 与 Phase 2C `/2` 在当前 Phase 3 构建上回归（可保留旧证据但目标要求行为可用）。
+- [x] Phase 1 `/1` 与 Phase 2C `/2` 在当前 Phase 3 构建上回归（offline dev 单次，见 §2b；2C 客户端仍打 relay error 标签）。
 - [ ] online-mode/正版 smoke（如需维持 2D online 行为结论）。
 - [ ] 接收端 ordering/dependency 接入与 sender dependency 标注；pre-sequence coalescing 接入（默认空 registry）。
 - [ ] 高负载/丢包/慢 writer/多玩家/长时稳定性与 WDRR 实际效果；2D 客户端 teardown relay error 诊断问题仍未解。

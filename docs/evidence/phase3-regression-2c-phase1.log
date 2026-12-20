@@ -1,0 +1,40 @@
+=== Phase 3 build regression — Phase 2C single-stream (/2) and Phase 1 raw tunnel (/1) ===
+Build: code da6813e; JAR 9,727,238 bytes SHA-256 97A21766201B8001E9491CC49BD14B2F4BBF4449FCEE681D03C26B1AEBD820A3; same isolated Youer 25570 offline server.
+Client config was switched to multi_stream=false (2C, packet_aware=true), then packet_aware=false (Phase 1) and restored afterwards.
+
+=== Phase 2C client (source .research/logs/client-phase3-2c-regression.log) ===
+
+[23:56:56] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[23:56:56] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:39211 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[23:56:56] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[23:57:00] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[23:57:15] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+
+=== Phase 1 client (source .research/logs/client-phase3-phase1-regression.log) ===
+
+[23:58:23] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC connected to 127.0.0.1:25570 via QUIC (127.0.0.1:25570); stream 0
+[23:58:26] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[23:58:57] [lsf-quic-tunnel-1/INFO] [lsf_quic/]: LSF QUIC session 1 for 127.0.0.1:25570 ended (closed)
+
+=== Server (source .research/youer-test/logs/latest.log; 2C session followed by Phase 1 session) ===
+
+[23:55:38] [modloading-worker-0/INFO] [lsf_quic]: LSF QUIC Transport loaded: LSF-QUIC/1 (Phase 1 tunnel + opt-in Phase 2C packet-aware Frame v2)
+[23:55:51] [Server thread/INFO] [lsf_quic]: LSF QUIC server certificate SHA-256: 023a19080955f507e1b993b2e8bbaf8e3283c224b2126d32d4daf929fc1116c1
+[23:55:51] [Server thread/WARN] [lsf_quic]: LSF QUIC Phase 2D: server.max_bidirectional_streams=1 is below the five-stream requirement; using effective 8
+[23:55:51] [Server thread/WARN] [lsf_quic]: LSF QUIC Phase 2D: server.connection_buffer_bytes=4194304 is below the five-stream safe budget; using effective 8388608
+[23:55:51] [Server thread/INFO] [lsf_quic]: LSF QUIC Phase 2D multi-stream enabled: alpn=lsf-quic/3, effective max_bidirectional_streams=8, connection_buffer_bytes=8388608
+[23:55:51] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true, multi_stream=true); TCP listener untouched, clients without the mod keep using TCP
+[23:56:56] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:39215 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[23:56:56] [User Authenticator #0/INFO]: UUID of player Dev is 380df991-f603-344c-a090-369bad2a924a
+[23:56:56] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[23:57:00] [Server thread/INFO]: Dev加入了游戏
+[23:57:00] [Server thread/INFO]: Dev[/127.0.0.1:39215] logged in with entity id 1 at (5037.535076450244, -60.0, 5039.051049978781)
+[23:57:15] [Server thread/INFO]: Dev lost connection: 连接中断
+[23:57:15] [Server thread/INFO]: Dev退出了游戏
+[23:58:23] [User Authenticator #1/INFO]: UUID of player Dev is 380df991-f603-344c-a090-369bad2a924a
+[23:58:26] [Server thread/INFO]: Dev加入了游戏
+[23:58:26] [Server thread/INFO]: Dev[/127.0.0.1:53490] logged in with entity id 3 at (5037.535076450244, -60.0, 5039.051049978781)
+[23:58:57] [Server thread/INFO]: Dev lost connection: 连接中断
+[23:58:57] [Server thread/INFO]: Dev退出了游戏
+
+Note: Phase 1 client reported session ended (closed); Phase 2C client reported ended (relay error) as before (pre-existing Phase 2C teardown label). Server logged normal join/lost connection for both. Neither mode uses MultiStreamRelay.
