@@ -130,3 +130,20 @@ REJECT 也通过 HANDSHAKE Frame（MessageType=3、同 StreamType、同 nonce、
 - **必须调整连接级接收窗口**：当前默认 `stream_buffer_bytes=1 MiB` ×5 = 5,242,880 > `connection_buffer_bytes=4,194,304`；S4 积压会先耗尽共享连接额度，阻塞 S0。2D 默认将 connection buffer 提到至少 8 MiB（或降低 per-stream 缓冲），并保证每条流 reader 持续消费。
 - 单条 stream 只能有一个 reader 和一个 writer；`OutputStream.write` 不能多线程并发调用。每条逻辑流的 QUIC I/O 需要自己的单线程串行写入者。`InputStream.read()` 无数据时无限阻塞且不响应 interrupt；流的取消要用 `abortReading`/`resetStream` 或连接关闭，不要依赖 interrupt。
 - 关闭：`output.close()` 只发本方向 FIN；`resetStream` 只重置发送方向；`abortReading` 只终止读方向。不要重复 `abortReading`（Kwik 0.12.5 无幂等守卫）；group 关闭用 `AtomicBoolean` 保证每条流最多一次 abort/reset，最后 `connection.close()`。只有 connection.close()/对端关闭会中止所有流。
+## 10. 首版 Packet Classifier allowlist（2D.3 已实现）
+
+- 实现 `top.lsfstudio.quic.stream.LsfPacketClassifier`：纯 Java、按 `ProtocolState × Direction × actual runtime Packet class name` 查表，无 Minecraft 类依赖（便于无需游戏 classpath 的单测）；接线时由 `PacketEncoder` 的 `ProtocolInfo.id()`/`flow()` 映射状态/方向并传入 `packet.getClass()`。不得改成全局 packet-ID 表或按大小分类。
+- **非 PLAY（HANDSHAKING / STATUS / LOGIN / CONFIGURATION）→ 全部 S0 CONTROL**；PLAY 下未列入 allowlist 的类（KeepAlive、CustomPayload、未列 vanilla、模组未知类）→ S0 CONTROL。
+- PLAY SERVERBOUND → **S1 REALTIME**：`ServerboundMovePlayerPacket.Pos/PosRot/Rot/StatusOnly`、`ServerboundPlayerInputPacket`、`ServerboundAcceptTeleportationPacket`。
+- PLAY SERVERBOUND → **S2 INTERACTION**：`ServerboundInteractPacket`、`ServerboundSwingPacket`、`ServerboundUseItemPacket`、`ServerboundUseItemOnPacket`、`ServerboundPlayerActionPacket`。
+- PLAY CLIENTBOUND → **S1 REALTIME**：`ClientboundPlayerPositionPacket`（与 accept teleport 配对）。
+- PLAY CLIENTBOUND → **S3 ENTITY**：`ClientboundAddEntityPacket`、`AddExperienceOrbPacket`、`AnimatePacket`、`DamageEventPacket`、`EntityEventPacket`、`HurtAnimationPacket`、`MoveEntityPacket.Pos/PosRot/Rot`、`RemoveEntitiesPacket`、`RemoveMobEffectPacket`、`RotateHeadPacket`、`SetEntityDataPacket`、`SetEntityLinkPacket`、`SetEntityMotionPacket`、`SetEquipmentPacket`、`SetPassengersPacket`、`TeleportEntityPacket`、`UpdateAttributesPacket`、`UpdateMobEffectPacket`（包名均为 net.minecraft.network.protocol.game）。
+- PLAY CLIENTBOUND → **S4 BULK**：`ClientboundLevelChunkWithLightPacket`、`LightUpdatePacket`、`ChunksBiomesPacket`、`ForgetLevelChunkPacket`、`ChunkBatchStartPacket`、`ChunkBatchFinishedPacket`；PLAY SERVERBOUND → S4：`ServerboundChunkBatchReceivedPacket`。
+- 首版不把 BlockUpdate/SectionBlocksUpdate/BlockEntityData 等独立放 S2/S3（与区块顺序耦合），仍走 S0；车辆/PlayerLookAt 等候选也留 S0。
+- 已确认的跨流风险（需要集成时显式处理/实测）：bundle 必须整组同流（delimiter + children 全部强制 S0）；Login/Respawn/StartConfiguration 状态切换屏障；S4 chunk vs S3 entity spawn、S0 block update；S1 teleport vs S4 chunk；S0 与 S1–S4 间无全局顺序。未解决前不得声称“多流不会破坏游戏状态”。
+
+## 11. 实现进度（2026-12-20 22:20）
+
+- 已完成并通过单测：`StreamType` 默认 priority；`StreamInit` 25 字节 codec（`StreamInitTest`）；`LsfStreamContext` / `LsfStreamManager`（`LsfStreamManagerTest`）；`LsfPacketClassifier`（`LsfPacketClassifierTest`）；`LsfStreamRouter`（`LsfStreamRouterTest`）。本轮新增 27 个测试；后续需全量回归。
+- 尚未实现/接入：connection-aware server handler（同一 ApplicationProtocolConnection 的 per-connection group）、客户端 5 条 bidi stream 创建与等待全部 ACCEPT、PacketEncoder mixin/分类 hint/bundle 状态、5 条 stream 的 relay 与 backend 1:1 分组、ALPN `lsf-quic/3` 注册与配置开关、server max streams/connection buffer 默认值调整、多人/实机多流验收。
+- 因此 Phase 2D 目前只有协议与核心状态机/分类器，**尚未完成多流数据传输，不应视为验收通过**。
