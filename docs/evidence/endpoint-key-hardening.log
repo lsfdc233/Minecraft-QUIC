@@ -1,0 +1,25 @@
+# Phase 2C post-review hardening: context handoff keyed by complete resolved loopback endpoint — 2026-12-20 21:46-21:47
+# Code commit b21baa7 (after code 010a64c); JAR rebuilt: 9,619,833 bytes, SHA-256 5D9CBDE62238FD0959CB0E92609BA2641AFF766A908BC2FFD361B83A841BE237.
+# Change: LsfConnectionContextRegistry now keys maps by resolved InetSocketAddress (address+port), rejects non-loopback/unresolved endpoints;
+# QuicClientBridge and QuicServerService register/take full endpoints; LsfPacketPipeline.onChannelActive looks up the complete remote address.
+# Tests updated (same port on 127.0.0.2 must not match 127.0.0.1; non-loopback/unresolved rejects). gradlew build: 49 tests, 0 failed.
+# Final live re-smoke against isolated Youer b85b26e0 (offline-mode, 127.0.0.1:25570, only lsf_quic mod):
+
+== normal NeoForge client (final JAR) ==
+[21:47:33] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[21:47:33] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:2188 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:47:34] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[21:47:36] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] Dev joined the game
+[21:47:47] [Render thread/INFO] [minecraft/Minecraft]: Stopping!
+[21:47:47] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+
+== Youer b85b26e0 server (final JAR) ==
+[21:47:33] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:2190 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:47:34] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[21:47:36] [Server thread/INFO]: Dev加入了游戏
+[21:47:36] [Server thread/INFO]: Dev[/127.0.0.1:2190] logged in with entity id 1 at (5000.5, -60.0, 5000.5)
+[21:47:47] [Server thread/INFO]: Dev lost connection: 连接中断
+[21:47:47] [Server thread/INFO]: Dev退出了游戏
+
+# Raw logs: .research/logs/client-2c-endpoint-1.log, .research/logs/youer-endpoint-keys-latest.log (ignored).
+# After test: test server stopped, live 25565/PID 3688 untouched; client run config packet_aware=true.
