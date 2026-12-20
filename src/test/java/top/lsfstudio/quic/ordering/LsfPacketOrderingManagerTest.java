@@ -238,13 +238,17 @@ class LsfPacketOrderingManagerTest {
         counts.setAccessible(true);
         @SuppressWarnings("unchecked")
         EnumMap<StreamType, Long> deliveredCounts = (EnumMap<StreamType, Long>) counts.get(manager);
-        // Simulate that CONTROL has delivered through one full uint32 cycle and wrapped.
-        deliveredCounts.put(StreamType.CONTROL, (1L << 32) + 3L);
+        // At delivered==0xFFFFFFFF the next CONTROL frame would start a new cycle; a 29-bit
+        // dependency target can no longer distinguish old/current occurrences. Fail closed.
         LsfFrameRef frame = ref(StreamType.REALTIME, 1);
         long dependency = dep(ref(StreamType.CONTROL, 2));
-        assertThrows(LsfPacketOrderingManager.OrderingException.class,
-                () -> manager.submit(frame, dependency, "ambiguous after wrap", 0L),
-                "29-bit dependency target cannot distinguish cycles after wrap; must fail closed");
+        for (long deliveredAtWrapBoundary : new long[]{LsfFrameRef.MAX_SEQUENCE, (1L << 32) + 3L}) {
+            manager.reset();
+            deliveredCounts.put(StreamType.CONTROL, deliveredAtWrapBoundary);
+            assertThrows(LsfPacketOrderingManager.OrderingException.class,
+                    () -> manager.submit(frame, dependency, "ambiguous after wrap", 0L),
+                    "29-bit dependency target cannot distinguish cycles at/after wrap; must fail closed");
+        }
     }
 
 }

@@ -170,7 +170,7 @@ public final class LsfPacketOrderingManager<T> {
         }
         LsfFrameRef target = LsfFrameRef.fromDependency(dependency);
         long delivered = deliveredCounts.get(target.streamType());
-        if (delivered > LsfFrameRef.MAX_SEQUENCE) {
+        if (delivered >= LsfFrameRef.MAX_SEQUENCE) {
             // Dependency encodes only a 29-bit sequence, so after a uint32 wrap it cannot
             // distinguish the current cycle from an older delivered frame. Fail closed rather
             // than treating a not-yet-delivered current-cycle target as already satisfied.

@@ -2,14 +2,15 @@
 
 > 状态：Phase 3 四块核心（WDRR、队列/背压/flow、Sequence/Dependency/Ordering、安全 Coalescing 白名单）与 WDRR/背压的 relay upload 接入已交付；**接收端 ordering/dependency、pre-chain coalescing 接线、online smoke、高负载/多玩家/长时验收尚未完成**，不宣称 Phase 3 全量验收通过。
 
-- 分支：`feature/phase-3-scheduler`（未合并 main）；当前代码基线 `28b7159`（含 §6 Disconnect lifecycle 修复）。
-- 最新 JAR（teardown 修复构建）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,727,718 bytes**，SHA-256 `1BD0F6E829A78F2A49271706B089E54C37A623C24BCEDB69F471B057097924FA`（`gradlew build` 2026-12-21 00:21）。§2/§2b 的旧 smoke 用先前 da6813e JAR（9,727,238 / `97A2…0A3`）。
+- 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，本次收尾后合并 main。
+- **最终 clean build（2026-12-21 00:49）**：`gradlew clean build --no-build-cache`，**161 tests / 31 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,729,696 bytes**，SHA-256 `A4A20F9CB33A933BE544A577FA0F774608436AEF7DF89C2A1C4ED4374D89C18C`。
+- 历史构建：c87a8be build 9,729,698 / `CAE0AC79…E0440` 用于 online smoke；teardown 修复 28b7159 JAR 9,727,718 / `1BD0F6E8…24FA`；da6813e 9,727,238 / `97A2…0A3`。
 - 说明：此 JAR 包含 WDRR/队列/flow 已接入 `MultiStreamRelay` upload 路径，以及尚未接线的 ordering/coalescing 纯核心；不包含任何真实 Packet 合并注册、非零 dependency 或接收端 ordering 接线。
 
-## 1. 自动化（2026-12-20）
+## 1. 自动化（2026-12-20，2026-12-21 00:35 更新）
 
-- 全量：**135 tests，0 failures/errors，27 个测试类**（2026-12-21 00:01）。
-- Phase 3 新增：WDRR 7、队列/背压/flow 9、Sequence/Dependency/Ordering 17、Coalescing 10、relay 非 HOL/顺序 2。
+- 全量：**161 tests，0 failures/errors，31 个测试类**（2026-12-21 00:35 独立复审实测；含收尾测试与 Phase 2D residual）。
+- Phase 3 新增 71 个（相对 2D 的 90）：WDRR 7、队列/背压/flow 9、Sequence/Dependency/Ordering 21、Coalescing 10、relay 3、Disconnect/lifecycle 4、Phase 2D 残余 server 17。
 - relay 测试覆盖：BULK writer 的 OutputStream 被人为阻塞时 REALTIME 仍可写出并被读到；本地 EOF 时 BULK 仍阻塞，解除后排队的 REALTIME 仍能写完；本地/对端 clean EOF 与单流提前 EOF 失败（原 3 个 2D teardown 测试）。
 - 新增 relay 顺序 stress：交错发送 64 帧 × 5 流 = 320 帧，逐流验证全部按原 sequence 顺序到达、无丢帧/串流（`manyInterleavedFramesKeepExactPerStreamOrderThroughQueuesSchedulerAndWriters`，通过）。
 - **尚未做**：真实 Kwik/网络级阻塞与 MAX_DATA 反馈、压力、多玩家、长时稳定性、泄漏计量；ordering/coalescing 无集成测试。
@@ -73,7 +74,7 @@
 - 自动化：135 tests，0 failures，27 个测试类；JAR 9,727,238 bytes SHA-256 `97A21766…820A3`（main 代码与 da6813e 相同；后续只有测试与文档提交）。
 - 实机：同构建 offline dev 单次 2D /3 smoke（加入、W 移动、Disconnect、server group closed、帧数镜像），以及同构建 2C /2、Phase1 /1 各一次回归（均进服；2C 旧 relay error 标签在后续 §6 已修复）。
 - 未完成/明确不算通过（截至 00:01 里程碑）：2D online smoke；高负载/多玩家/长时/真实网络拥塞/性能；接收端 ordering/dependency 与 pre-sequence coalescing 接线（registry 仍为空）；`LsfBackpressureController.evaluate` 完整决策接口未接线上。客户端 Disconnect relay error 后续已由 §6 修复。
-- 所有纯核心与 relay 更改位于 `feature/phase-3-scheduler`，未合并 main；`main` = `c6e0eae`（Phase2D）。25565 未触碰。
+- 截至 00:01 里程碑：纯核心与 relay 更改位于 `feature/phase-3-scheduler`，未合并 main；`main` = `c6e0eae`（Phase2D）。之后本次收尾复审通过并合并 main（最终 main 提交 = feature/phase-3-scheduler 收尾提交）。25565 未触碰。
 
 ## 6. 收尾修复：客户端 Disconnect relay error 根因（`28b7159`，2026-12-21 00:23–00:26）
 
@@ -85,3 +86,19 @@
   - 2C 客户端：`LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (closed)`；**无** relay error；服务端正常 lost connection/退出。
 - 证据：`docs/evidence/phase3-teardown-fix-smoke.log`；ignored 源日志 `.research/logs/client-phase3-teardownfix-2d.log`、`.research/logs/client-phase3-teardownfix-2c.log`。测试服已停止，`.research/youer-test/mods` 与 run/config 已恢复；25565 PID 3688 未动。
 - 本节取代 §2/§2b 旧记录中“relay error 未解决”的结论；旧日志仍保留为修复前历史证据。仍然没有 online 正版、高负载/多玩家/长时验收。
+
+## 7. Phase 3 收尾独立复审与修复（2026-12-21 00:25–00:45）
+
+- 独立审查报告（4d8a4b7 → f381624 快照）：[phase3-review.md](research/phase3-review.md)；聚焦复审 c87a8be：[phase3-review-rereview.md](research/phase3-review-rereview.md)。复审结论：**无剩余 Blocker/High，可以合并 main**（但仍有下列不阻断项与未接线项）。
+- **B1（Blocker，已修 c87a8be）**：ordering 的 tracker deliveredHistory 是有界缓存，逐出后会把已交付目标误判为未交付（可导致 250ms 后误报超时或待交付 waiter 永久卡住）。`LsfPacketOrderingManager` 现在维护每流权威 `deliveredCounts` 水位判定，不再用有界缓存判定目标；并加 Probe1/Probe2 两个回归。复审独立探针复测均通过。
+  - 之后修补 wrap 边界：`deliveredCounts >= 0xFFFFFFFF` 起依赖判定 fail-closed（29-bit dependency 无法区分周期）；外部队列 tracker cancel 后 manager 会重登记而不是永久 break；有单元测试。
+- **H4（High，已修 c87a8be）**：初版 channelInactive 修复把 state 置 CLOSED，导致之后 `context.close()`/2C remoteAbort 不再跑 closeAction。`close()` 现以 `closeActionRan` 单门控；新增 Packet V2 negotiator 测试（inactive 后 context.close 仍关闭真实 session）与 `LsfFrameInboundLifecycleTest` 2 个嵌入式测试（覆盖实际 `LsfFrameInboundHandler.channelInactive` 的 defer/非 defer 路径）。
+- **M12（已修）**：post-localEof 不再吞掉所有 Throwable；只忽略包住 localOut.write/flush 的 IOException 且条件 localEof&&!failed；协议/解码错误仍 WARN+fail。
+- **H1（文档边界，代码未改）**：非 HOL 只到有界缓冲高水位；默认约 3MiB/流、12MiB/总，超过后 upload 停读全部流；writer 无超时。已在 protocol/README/testing 文档写明，并新增高水位暂停→恢复测试（custom limits 1024/1200/2400, 40 BULK frames）。仍不能称为“Realtime 不被 Bulk 长阻塞”验收通过。
+- **H3（新增测试）**：relay 非 HOL 测试现在先发 6 个 BULK 填满 mailbox 进入 flow-block；新增 high-water pause/resume 测试。仍缺 relay 硬限拒绝→fail 与 WDRR 权重确定的集成测试。
+- **M7/M8/M9/M11 已修**：SequenceTracker 读访问器同步；highWatermarkBytes 最小 1；relay queue limits 至少容纳一个最大帧（自定义 limits 不因 maxFrame>queue budget 误拒）；dependency packing 改 `StreamType.wireId()`。M5/M6/M10 文档对账。M1 coalescer capacity、M4 writer 无 liveness timeout 等仍未解决，已如实披露。
+- **Phase 2D 残余（新增 17 server tests，全部通过）**：QuicServerService 级断连/group-insert 竞态 permit 归零、64 轮 EOF 故障注入（组/map/slot/自有线程/socket 归零）、H2 ACCEPT write/flush 失败 10 场景、M1 buffer clamp 边界矩阵；`QuicServerService.effectiveMultiStreamConfig` 提取为行为等价 package-private 纯函数。只用 fake Kwik Proxy/无真实 UDP，属于缺口仍披露。
+- **真实 ordering/dependency/coalescing 接线决策**：基于独立 packet 语义分析 [phase3-packet-semantics.md](research/phase3-packet-semantics.md)，本轮**不启用**真实 dependency 标注与任何真实 coalescing 注册。理由：S2→S1 真实但不充分（同 tick 的 S0 SetCarriedItem/PlayerCommand 等同样先决；单 dependency 无法表达）；`ServerboundMovePlayerPacket` 每包都走反作弊/伤害/移动检查，合并会改变语义；`ClientboundMoveEntityPacket.Pos/PosRot` 是相对差分链不可丢弃；唯一可考虑的是 `ClientboundMoveEntityPacket.Rot` 且还需专用 accessor/slot/onGround/epoch 条件与集成，本轮未接；因此 `LsfPacketSemanticRegistry` 保持空、发送端 dependency=0、接收端 manager 仍未接线上。**该未完成项不因复审可合并而被视为已完成。**
+- **非真实 packet 的接线分析**：真实接线上还需要 outbound staging 必须先于 sequence 分配；对当前 relay/context 重新接线会导致额外风险与回归。本轮决定保留纯核心未启用，待 Phase 4 的网络语义验证/诊断基础设施完成后单独设计。
+- **Online 正版 smoke（2026-12-21 00:43–00:45，通过）**：使用非提权 `D:\minecraft\PCL2_CE_Release_x64 - 副本.exe`，已登录正版账号 LiSFeDCo_、1.21.1-NeoForge_21.1.264，进入隔离 Youer online-mode=true:25570。服务端 UUID 6a92…、group 5 streams、双方 cipher/compression skip、`LiSFeDCo_加入了游戏`；客户端 ALPN `/3` 五流连接成功、`multi-stream session ... ended (closed)`（无 relay error）、服务端 `group ended (closed)`。证据 `phase3-online-smoke.log` + `phase3-online-ingame.png`。
+- 本轮 c87a8be build JAR **9,729,698 bytes SHA-256 CAE0AC79D8EE1E5454654A61EACE1C4F8403FA6D7C875BDE4D8E57843E7E0440** 用于 online smoke；随后只再加 wrap `>=` 边界修复（门面性质）与测试/文档。**最终 clean build JAR 9,729,696 bytes / SHA-256 A4A20F9CB33A933BE544A577FA0F774608436AEF7DF89C2A1C4ED4374D89C18C**，161 tests 全过。

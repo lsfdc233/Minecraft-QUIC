@@ -1,0 +1,28 @@
+=== Phase 3 online-mode smoke — non-elevated PCL-CE launch, 2026-12-21 00:43-00:45 ===
+Build: c87a8be JAR 9,729,698 bytes SHA-256 CAE0AC79D8EE1E5454654A61EACE1C4F8403FA6D7C875BDE4D8E57843E7E0440
+Client: non-elevated D:\minecraft\PCL2_CE_Release_x64 - 副本.exe; account LiSFeDCo_ verified online; NeoForge 21.1.264 / 1.21.1 with 3 mods; server list entry selected manually.
+Server: isolated Youer b85b26e0 127.0.0.1:25570 online-mode=true, 0 plugins; same test certificate pin.
+
+=== PCL-launched client (D:\minecraft\.minecraft\versions\1.21.1-NeoForge_21.1.264\logs\latest.log) ===
+
+[2112��2026 00:44:14.824] [Server Connector #1/INFO] [lsf_quic/]: LSF QUIC multi-stream preflight ready for 127.0.0.1:25570 via ALPN lsf-quic/3; streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}
+[2112��2026 00:44:14.830] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream connected to 127.0.0.1:25570 via ALPN lsf-quic/3 (streams={CONTROL=0, REALTIME=4, INTERACTION=8, ENTITY=12, BULK=16}); transport is now immutable for this session
+[2112��2026 00:44:15.714] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true (QUIC TLS supplies encryption)
+[2112��2026 00:44:16.491] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[2112��2026 00:44:59.033] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream session 1 for 127.0.0.1:25570 ended (closed); frames: CONTROL outFrames=21 inFrames=571; REALTIME outFrames=84 inFrames=6; INTERACTION outFrames=0 inFrames=0; ENTITY outFrames=0 inFrames=3; BULK outFrames=30 inFrames=60
+
+=== Isolated Youer server (.research/youer-test/logs/latest.log) ===
+
+[00:44:14] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 accepted (context 1, source port 6673); streams=5
+[00:44:14] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:6673 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[00:44:15] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setupEncryption; Connection.encrypted=true (QUIC TLS supplies encryption)
+[00:44:16] [User Authenticator #0/INFO]: UUID of player LiSFeDCo_ is 6a92ebb8-2813-4899-84b9-6e54289f9023
+[00:44:16] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[00:44:16] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC multi-stream: custom payload ClientboundCustomPayloadPacket classified as CONTROL (state=CONFIGURATION, flow=CLIENTBOUND)
+[00:44:18] [Server thread/INFO]: LiSFeDCo_加入了游戏
+[00:44:18] [Server thread/INFO]: LiSFeDCo_[/127.0.0.1:6673] logged in with entity id 1 at (-30.25582625063115, -60.0, 60.7224402666261)
+[00:44:59] [Server thread/INFO]: LiSFeDCo_ lost connection: 连接中断
+[00:44:59] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=571 inFrames=21; REALTIME outFrames=6 inFrames=84; INTERACTION outFrames=0 inFrames=0; ENTITY outFrames=3 inFrames=0; BULK outFrames=60 inFrames=30
+[00:44:59] [Server thread/INFO]: LiSFeDCo_退出了游戏
+
+Result: online PCL account UUID authenticated (6a92...), server accepted ALPN /3 with streams=5, both sides skipped Minecraft cipher/compression, joined game, and clicking Disconnect produced client ended (closed) with NO relay error/WARN, server group ended (closed). Screenshot saved at docs/evidence/phase3-online-ingame.png. No email written to repo.
