@@ -44,6 +44,17 @@ public final class QuicServerTransport implements AutoCloseable {
     /** Default ALPN; must match the client options / LsfQuic.ALPN. */
     public static final String DEFAULT_ALPN = "lsf-quic/1";
 
+    /**
+     * Phase 2D connection-aware stream handler. All callbacks for streams of one
+     * QUIC connection receive the same {@code QuicConnection} object from
+     * {@code ApplicationProtocolConnectionFactory.createConnection}; streamId is
+     * only unique inside one connection and must never be used as a global key.
+     */
+    @FunctionalInterface
+    public interface ConnectionStreamHandler {
+        void accept(QuicConnection connection, QuicStream stream);
+    }
+
     public static final int DEFAULT_MAX_BIDIRECTIONAL_STREAMS = 16;
     public static final long DEFAULT_MAX_TOTAL_BIDIRECTIONAL_STREAMS = 64;
     public static final long DEFAULT_MAX_BIDIRECTIONAL_STREAM_BUFFER_SIZE = 1_000_000L;
@@ -149,6 +160,29 @@ public final class QuicServerTransport implements AutoCloseable {
         }
     }
 
+    /** Connection-aware variant used by Phase 2D; dispatch stays off Kwik's callback thread. */
+    private void acceptPeerInitiatedStream(ConnectionStreamHandler handler, QuicConnection owner, QuicStream stream) {
+        if (closed.get() || !stream.isBidirectional() || !stream.isClientInitiatedBidirectional()) {
+            rejectStream(stream, closed.get()
+                    ? APPLICATION_ERROR_STREAM_HANDLER_FAILED
+                    : APPLICATION_ERROR_INVALID_STREAM_DIRECTION);
+            return;
+        }
+        try {
+            executor.execute(() -> runHandler(handler, owner, stream));
+        } catch (RuntimeException rejected) {
+            rejectStream(stream, APPLICATION_ERROR_STREAM_HANDLER_FAILED);
+        }
+    }
+
+    private void runHandler(ConnectionStreamHandler handler, QuicConnection owner, QuicStream stream) {
+        try {
+            handler.accept(owner, stream);
+        } catch (Throwable failure) {
+            rejectStream(stream, APPLICATION_ERROR_STREAM_HANDLER_FAILED);
+        }
+    }
+
     private static void rejectStream(QuicStream stream, long applicationErrorCode) {
         try {
             stream.abortReading(applicationErrorCode);
@@ -163,10 +197,15 @@ public final class QuicServerTransport implements AutoCloseable {
     }
 
     private final class Acceptor implements ApplicationProtocolConnectionFactory {
-        private final Consumer<QuicStream> handler;
+        private final Consumer<QuicStream> legacyHandler;
+        private final ConnectionStreamHandler connectionHandler;
 
-        private Acceptor(Consumer<QuicStream> handler) {
-            this.handler = Objects.requireNonNull(handler, "handler");
+        private Acceptor(Consumer<QuicStream> legacyHandler, ConnectionStreamHandler connectionHandler) {
+            if ((legacyHandler == null) == (connectionHandler == null)) {
+                throw new IllegalArgumentException("Exactly one stream handler must be set");
+            }
+            this.legacyHandler = legacyHandler;
+            this.connectionHandler = connectionHandler;
         }
 
         @Override
@@ -191,10 +230,19 @@ public final class QuicServerTransport implements AutoCloseable {
 
         @Override
         public ApplicationProtocolConnection createConnection(String protocol, QuicConnection connection) {
+            final QuicConnection owner = Objects.requireNonNull(connection, "connection");
+            if (connectionHandler != null) {
+                return new ApplicationProtocolConnection() {
+                    @Override
+                    public void acceptPeerInitiatedStream(QuicStream stream) {
+                        QuicServerTransport.this.acceptPeerInitiatedStream(connectionHandler, owner, stream);
+                    }
+                };
+            }
             return new ApplicationProtocolConnection() {
                 @Override
                 public void acceptPeerInitiatedStream(QuicStream stream) {
-                    QuicServerTransport.this.acceptPeerInitiatedStream(handler, stream);
+                    QuicServerTransport.this.acceptPeerInitiatedStream(legacyHandler, stream);
                 }
             };
         }
@@ -248,11 +296,24 @@ public final class QuicServerTransport implements AutoCloseable {
         public Builder additionalProtocol(String alpn, Consumer<QuicStream> streamHandler) {
             Objects.requireNonNull(alpn, "alpn");
             Objects.requireNonNull(streamHandler, "streamHandler");
-            this.additionalProtocols.add(new AdditionalProtocol(alpn, streamHandler));
+            this.additionalProtocols.add(new AdditionalProtocol(alpn, streamHandler, null));
             return this;
         }
 
-        private record AdditionalProtocol(String alpn, Consumer<QuicStream> streamHandler) {
+        /**
+         * Registers an ALPN whose handler needs the owning QUIC connection (Phase 2D
+         * multi-stream grouping). Kwik invokes createConnection once per QUIC connection;
+         * every stream accepted for that connection is dispatched with the same owner object.
+         */
+        public Builder additionalProtocol(String alpn, ConnectionStreamHandler streamHandler) {
+            Objects.requireNonNull(alpn, "alpn");
+            Objects.requireNonNull(streamHandler, "streamHandler");
+            this.additionalProtocols.add(new AdditionalProtocol(alpn, null, streamHandler));
+            return this;
+        }
+
+        private record AdditionalProtocol(String alpn, Consumer<QuicStream> streamHandler,
+                                           ConnectionStreamHandler connectionStreamHandler) {
         }
 
         public Builder keyMaterial(QuicTls.KeyMaterial keyMaterial) {
@@ -350,9 +411,12 @@ public final class QuicServerTransport implements AutoCloseable {
                 CertificatePin pin = CertificatePin.of(keyMaterial.certificate());
                 QuicServerTransport transport = new QuicServerTransport(connector, bound, alpn, pin,
                         executor, streamHandler, maxBidirectionalStreams, maxTotalBidirectionalStreams);
-                connector.registerApplicationProtocol(alpn, transport.new Acceptor(streamHandler));
+                connector.registerApplicationProtocol(alpn, transport.new Acceptor(streamHandler, null));
                 for (AdditionalProtocol extra : additionalProtocols) {
-                    connector.registerApplicationProtocol(extra.alpn(), transport.new Acceptor(extra.streamHandler()));
+                    Acceptor acceptor = extra.connectionStreamHandler() != null
+                            ? transport.new Acceptor(null, extra.connectionStreamHandler())
+                            : transport.new Acceptor(extra.streamHandler(), null);
+                    connector.registerApplicationProtocol(extra.alpn(), acceptor);
                 }
                 connector.start();
                 return transport;
