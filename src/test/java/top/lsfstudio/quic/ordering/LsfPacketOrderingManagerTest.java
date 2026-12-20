@@ -251,4 +251,29 @@ class LsfPacketOrderingManagerTest {
         }
     }
 
+
+    @Test
+    void primeInboundStreamAlignsSequenceAndWatermarkToTwoSinceHandshakeConsumedOne() {
+        LsfPacketOrderingManager<String> manager = new LsfPacketOrderingManager<>(ProtocolLimits.PACKET_TRANSPORT);
+        manager.primeInboundStream(StreamType.REALTIME, 2L);
+        assertEquals(2L, manager.expectedInbound(StreamType.REALTIME));
+        assertEquals(1L, manager.deliveredCount(StreamType.REALTIME),
+                "handshake seq 1 is accounted for in the authoritative watermark");
+        var released = manager.submit(ref(StreamType.REALTIME, 2), 0L, "first-data", 0L);
+        assertEquals(1, released.size());
+        assertEquals(2L, manager.deliveredCount(StreamType.REALTIME));
+        assertThrows(LsfPacketOrderingManager.OrderingException.class,
+                () -> manager.submit(ref(StreamType.REALTIME, 1), 0L, "handshake-replay", 0L));
+    }
+
+    @Test
+    void primedRealtimeTargetSatisfiesDependentInteractionWithSequenceTwo() {
+        LsfPacketOrderingManager<String> manager = new LsfPacketOrderingManager<>(ProtocolLimits.PACKET_TRANSPORT);
+        manager.primeInboundStream(StreamType.REALTIME, 2L);
+        manager.primeInboundStream(StreamType.INTERACTION, 2L);
+        long dependency = LsfFrameRef.encodeDependency(StreamType.REALTIME, 2L);
+        assertTrue(manager.submit(ref(StreamType.INTERACTION, 2), dependency, "interaction", 0L).isEmpty());
+        var released = manager.submit(ref(StreamType.REALTIME, 2), 0L, "position", 0L);
+        assertEquals(List.of("position", "interaction"), released.stream().map(d -> d.payload()).toList());
+    }
 }

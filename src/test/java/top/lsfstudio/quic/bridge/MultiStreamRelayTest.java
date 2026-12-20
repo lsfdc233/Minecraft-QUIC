@@ -502,4 +502,79 @@ class MultiStreamRelayTest {
             }
         }
     }
+
+    @Test
+    @Timeout(20)
+    void inboundDependencyWaitsForRealtimeThenWritesTargetBeforeDependent() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.localPeer.setSoTimeout(5000);
+            ExecutorService pumpExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "relay-test-pump-caller-dependency");
+                thread.setDaemon(true);
+                return thread;
+            });
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
+                        fixture.abortAction(), "relay-test-dependency"));
+                long dependency = top.lsfstudio.quic.ordering.LsfFrameRef.encodeDependency(StreamType.REALTIME, 2L);
+                Frame interaction = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.INTERACTION,
+                        StreamType.INTERACTION.defaultPriority(), 2L, dependency, 0x36, new byte[]{0x36, 1});
+                fixture.remoteWriters.get(StreamType.INTERACTION).write(FrameCodec.encode(interaction, LIMITS));
+                fixture.remoteWriters.get(StreamType.INTERACTION).flush();
+                Thread.sleep(200);
+                assertEquals(0, fixture.localPeer.getInputStream().available(),
+                        "dependent S2 must be held until its S1 dependency is delivered");
+
+                Frame realtime = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.REALTIME,
+                        StreamType.REALTIME.defaultPriority(), 2L, 0L, 0x1A, new byte[]{0x1A, 2});
+                fixture.remoteWriters.get(StreamType.REALTIME).write(FrameCodec.encode(realtime, LIMITS));
+                fixture.remoteWriters.get(StreamType.REALTIME).flush();
+                FrameInputStream localIn = new FrameInputStream(fixture.localPeer.getInputStream(), LIMITS);
+                Frame first = localIn.readFrame();
+                Frame second = localIn.readFrame();
+                assertNotNull(first);
+                assertNotNull(second);
+                assertEquals(StreamType.REALTIME, first.streamType(), "dependency target is delivered first");
+                assertEquals(2L, first.sequence());
+                assertEquals(StreamType.INTERACTION, second.streamType());
+                assertEquals(2L, second.sequence());
+                assertEquals(dependency, second.dependency(), "dependency rides the real Frame wire format");
+                for (PipedOutputStream writer : fixture.remoteWriters.values()) {
+                    writer.close();
+                }
+                fixture.localPeer.shutdownOutput();
+                assertFalse(result.get(5, TimeUnit.SECONDS), "clean remote FINs still close cleanly");
+            } finally {
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void unresolvedInboundDependencyTimesOutAndFailsClosed() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ExecutorService pumpExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "relay-test-pump-caller-dependency-timeout");
+                thread.setDaemon(true);
+                return thread;
+            });
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
+                        fixture.abortAction(), "relay-test-dependency-timeout"));
+                long dependency = top.lsfstudio.quic.ordering.LsfFrameRef.encodeDependency(StreamType.REALTIME, 2L);
+                Frame interaction = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.INTERACTION,
+                        StreamType.INTERACTION.defaultPriority(), 2L, dependency, 0x36, new byte[]{0x36, 1});
+                fixture.remoteWriters.get(StreamType.INTERACTION).write(FrameCodec.encode(interaction, LIMITS));
+                fixture.remoteWriters.get(StreamType.INTERACTION).flush();
+                assertTrue(result.get(8, TimeUnit.SECONDS),
+                        "an unresolved dependency must time out and fail the relay rather than hang/lose the frame");
+                assertTrue(fixture.remoteAborted.get());
+            } finally {
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
 }

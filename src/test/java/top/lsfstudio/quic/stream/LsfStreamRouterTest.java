@@ -1,6 +1,7 @@
 package top.lsfstudio.quic.stream;
 
 import org.junit.jupiter.api.Test;
+import top.lsfstudio.quic.ordering.LsfFrameRef;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.FrameType;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
@@ -10,6 +11,7 @@ import top.lsfstudio.quic.protocol.v2.StreamType;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LsfStreamRouterTest {
     private static final byte[] NONCE = new byte[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -83,14 +85,57 @@ class LsfStreamRouterTest {
                 new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.ENTITY, 0, 2L, 0, 0x58, new byte[]{0x58})));
         assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.ENTITY,
                 new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK, 3, 2L, 0, 0x58, new byte[]{0x58})));
+        // Cross-stream dependency references are now legal (receiver relay ordering enforces them).
+        assertEquals(StreamType.ENTITY, router.validateInboundData(StreamType.ENTITY,
+                new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.ENTITY, 2, 2L, 7, 0x58, new byte[]{0x58})).streamType());
+        // Same-stream dependency must target an earlier sequence; unknown stream bits are invalid.
         assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.ENTITY,
-                new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.ENTITY, 2, 2L, 7, 0x58, new byte[]{0x58})));
+                new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.ENTITY, 2, 2L,
+                        LsfFrameRef.encodeDependency(StreamType.ENTITY, 2), 0x58, new byte[]{0x58})));
+        assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.ENTITY,
+                new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.ENTITY, 2, 2L, 0xFFFFFFFFL, 0x58, new byte[]{0x58})));
         assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.CONTROL,
                 StreamInit.accept(StreamType.CONTROL, NONCE).toFrame(1L)));
         assertThrows(IllegalArgumentException.class, () -> router.validateInboundData(StreamType.CONTROL,
                 new Frame(FrameType.GO_AWAY, 0, StreamType.REALTIME, 0, 2L, 0, 0, new byte[0])));
         assertThrows(NullPointerException.class, () -> router.validateInboundData(null, bulkData));
         assertThrows(NullPointerException.class, () -> router.validateInboundData(StreamType.BULK, null));
+    }
+
+    @Test
+    void outboundInteractionDependsOnLatestRealtimeSequenceOnly() {
+        LsfStreamRouter router = new LsfStreamRouter(readyClient());
+        Frame interactionBeforeRealtime = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
+        assertEquals(Frame.DEPENDENCY_NONE, interactionBeforeRealtime.dependency(),
+                "no S1 has been allocated yet, so there is no dependency target");
+        Frame firstRealtime = router.newOutboundPacketFrame(StreamType.REALTIME, 0x1A, new byte[]{0x1A});
+        assertEquals(Frame.DEPENDENCY_NONE, firstRealtime.dependency());
+        Frame firstInteraction = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.REALTIME, firstRealtime.sequence()),
+                firstInteraction.dependency());
+        // S0/CONTROL and S3/ENTITY do not receive this pilot dependency.
+        assertEquals(Frame.DEPENDENCY_NONE,
+                router.newOutboundPacketFrame(StreamType.CONTROL, 0x00, new byte[]{0x00}).dependency());
+        assertEquals(Frame.DEPENDENCY_NONE,
+                router.newOutboundPacketFrame(StreamType.ENTITY, 0x58, new byte[]{0x58}).dependency());
+        Frame secondRealtime = router.newOutboundPacketFrame(StreamType.REALTIME, 0x1A, new byte[]{0x1A});
+        Frame secondInteraction = router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36});
+        assertEquals(LsfFrameRef.encodeDependency(StreamType.REALTIME, secondRealtime.sequence()),
+                secondInteraction.dependency(), "dependency follows the latest allocated S1 sequence");
+    }
+
+    @Test
+    void outboundInteractionFailsClosedWhenLatestRealtimeSequenceCannotBeEncoded() throws Exception {
+        LsfStreamRouter router = new LsfStreamRouter(readyClient());
+        java.lang.reflect.Field field = LsfStreamRouter.class.getDeclaredField("lastOutboundRealtimeSequence");
+        field.setAccessible(true);
+        java.util.concurrent.atomic.AtomicLong latest =
+                (java.util.concurrent.atomic.AtomicLong) field.get(router);
+        latest.set(LsfFrameRef.MAX_DEPENDENCY_SEQUENCE + 1);
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                () -> router.newOutboundPacketFrame(StreamType.INTERACTION, 0x36, new byte[]{0x36}));
+        assertTrue(failure instanceof IllegalStateException, "must fail closed on unencodable dependency target");
+        assertTrue(failure.getMessage().contains("Cannot encode latest S1 sequence"));
     }
 
     @Test

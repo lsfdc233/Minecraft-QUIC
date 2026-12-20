@@ -6,6 +6,9 @@ import top.lsfstudio.quic.backpressure.LsfBackpressureController;
 import top.lsfstudio.quic.backpressure.LsfFlowController;
 import top.lsfstudio.quic.backpressure.LsfQueuedFrame;
 import top.lsfstudio.quic.backpressure.LsfQueueManager;
+import top.lsfstudio.quic.ordering.LsfDependencyTracker;
+import top.lsfstudio.quic.ordering.LsfFrameRef;
+import top.lsfstudio.quic.ordering.LsfPacketOrderingManager;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.FrameCodec;
 import top.lsfstudio.quic.protocol.v2.FrameFormatException;
@@ -22,11 +25,13 @@ import java.net.Socket;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Phase 2D/3 frame-aware pump between ONE loopback Minecraft TCP socket and the five logical
@@ -54,6 +59,8 @@ public final class MultiStreamRelay {
     private static final long MAILBOX_MAX_BYTES = 1024L * 1024L;
     /** A writer stuck in OutputStream.write/flush longer than this fails the session. */
     private static final Duration DEFAULT_WRITER_STALL_TIMEOUT = Duration.ofSeconds(30);
+    /** Real-wiring dependency wait is intentionally larger than the 250 ms pure-core default. */
+    private static final long RELAY_DEPENDENCY_TIMEOUT_NANOS = Duration.ofSeconds(5).toNanos();
 
     private MultiStreamRelay() {
     }
@@ -110,7 +117,7 @@ public final class MultiStreamRelay {
         AtomicBoolean localInputDone = new AtomicBoolean(false);
         AtomicInteger remoteEofCount = new AtomicInteger();
         AtomicBoolean remoteEofWatchdogStarted = new AtomicBoolean(false);
-        int threadCount = 1 + 1 + 1 + StreamType.values().length + StreamType.values().length; // upload + scheduler + stall watchdog + 5 writers + 5 downloads
+        int threadCount = 1 + 1 + 1 + 1 + StreamType.values().length + StreamType.values().length; // upload + scheduler + writer stall watchdog + ordering timeout watchdog + 5 writers + 5 downloads
         CountDownLatch finished = new CountDownLatch(threadCount);
         OutputStream localOut;
         try {
@@ -131,6 +138,18 @@ public final class MultiStreamRelay {
         LsfBackpressureController backpressure = new LsfBackpressureController(queues);
         LsfFlowController flow = new LsfFlowController();
         LsfStreamScheduler scheduler = new LsfStreamScheduler(LsfSchedulingPolicy.initial());
+        // Phase 3.7: inbound receiver ordering is wired here. Download threads submit decoded
+        // frames to one shared manager under inboundWriteLock, so dependency release order and
+        // local-socket write order are the same linear order. No payload is written twice.
+        LsfDependencyTracker relayDependencyTracker = new LsfDependencyTracker(
+                RELAY_DEPENDENCY_TIMEOUT_NANOS, limits.maxPendingFrames(), limits.maxPendingFrames());
+        LsfPacketOrderingManager<Frame> inboundOrdering =
+                new LsfPacketOrderingManager<>(limits, relayDependencyTracker);
+        boolean[] inboundOrderingPrimed = new boolean[StreamType.values().length];
+        final Object inboundWriteLock = new Object();
+        AtomicInteger downloadsDone = new AtomicInteger();
+        AtomicLong inboundDependencyFrames = new AtomicLong();
+        AtomicLong inboundDeliveredFrames = new AtomicLong();
         EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes = new EnumMap<>(StreamType.class);
         EnumMap<StreamType, Long> mailboxBytes = new EnumMap<>(StreamType.class);
         EnumMap<StreamType, Long> writeStartedNanos = new EnumMap<>(StreamType.class);
@@ -371,34 +390,59 @@ public final class MultiStreamRelay {
                                     throw new IOException("Frame streamType " + frame.streamType()
                                             + " arrived on the logical stream bound to " + type);
                                 }
-                                byte[] wire;
-                                try {
-                                    wire = FrameCodec.encode(frame, limits);
-                                } catch (FrameFormatException e) {
-                                    throw new IOException("Cannot re-encode inbound frame: " + e.getMessage(), e);
-                                }
-                                try {
-                                    synchronized (localOut) {
-                                        localOut.write(wire);
-                                        localOut.flush();
+                                // Receiver ordering/dependency wiring: one shared manager, one lock with
+                                // local-socket writes. Submit and write of all newly delivered frames happen
+                                // atomically with respect to other download threads, so another thread cannot
+                                // observe a satisfied dependency and write its dependent frame first.
+                                synchronized (inboundWriteLock) {
+                                    if (!inboundOrderingPrimed[type.ordinal()]) {
+                                        // 2D StreamInit already consumed sequence 1 on every stream; first data is 2.
+                                        inboundOrdering.primeInboundStream(type, 2L);
+                                        inboundOrderingPrimed[type.ordinal()] = true;
                                     }
-                                } catch (IOException localWriteFailure) {
-                                    // The local Minecraft peer may close its receive side right after
-                                    // initiating a normal Disconnect. Only a local output-write failure
-                                    // after local EOF is expected teardown; protocol/decoder errors below
-                                    // still fail the session.
-                                    if (localEof.get() && !failed.get()) {
-                                        LOGGER.debug("LSF QUIC multi-stream relay {} download stream {} stopped writing after local EOF: {}",
-                                                threadName, type, localWriteFailure.toString());
-                                        return;
+                                    List<LsfPacketOrderingManager.Delivered<Frame>> delivered;
+                                    try {
+                                        delivered = inboundOrdering.submit(new LsfFrameRef(type, frame.sequence()),
+                                                frame.dependency(), frame, System.nanoTime());
+                                    } catch (RuntimeException orderingFailure) {
+                                        throw new IOException("Inbound ordering rejected " + frame + ": "
+                                                + orderingFailure.getMessage(), orderingFailure);
                                     }
-                                    throw localWriteFailure;
+                                    if (frame.dependency() != Frame.DEPENDENCY_NONE) {
+                                        inboundDependencyFrames.incrementAndGet();
+                                    }
+                                    inboundDeliveredFrames.addAndGet(delivered.size());
+                                    for (LsfPacketOrderingManager.Delivered<Frame> delivery : delivered) {
+                                        Frame ready = delivery.payload();
+                                        byte[] wire;
+                                        try {
+                                            wire = FrameCodec.encode(ready, limits);
+                                        } catch (FrameFormatException e) {
+                                            throw new IOException("Cannot re-encode inbound frame: " + e.getMessage(), e);
+                                        }
+                                        try {
+                                            localOut.write(wire);
+                                            localOut.flush();
+                                        } catch (IOException localWriteFailure) {
+                                            // The local Minecraft peer may close its receive side right after
+                                            // initiating a normal Disconnect. Only a local output-write failure
+                                            // after local EOF is expected teardown; protocol/decoder errors below
+                                            // still fail the session.
+                                            if (localEof.get() && !failed.get()) {
+                                                LOGGER.debug("LSF QUIC multi-stream relay {} download stream {} stopped writing after local EOF: {}",
+                                                        threadName, type, localWriteFailure.toString());
+                                                return;
+                                            }
+                                            throw localWriteFailure;
+                                        }
+                                    }
                                 }
                             }
                         } catch (Throwable t) {
                             LOGGER.warn("LSF QUIC multi-stream relay {} download stream {} failed: {}", threadName, type, t.toString(), t);
                             fail.run();
                         } finally {
+                            downloadsDone.incrementAndGet();
                             finished.countDown();
                         }
                     });
@@ -450,7 +494,43 @@ public final class MultiStreamRelay {
             }
         });
 
+        // ---- Inbound dependency timeout watchdog: every 25 ms check waiting deps. ----
+        Thread orderingTimeoutWatchdog = Thread.ofPlatform().daemon()
+                .name(threadName + "-ordering-timeout-watchdog").unstarted(() -> {
+            try {
+                while (!failed.get()) {
+                    try {
+                        inboundOrdering.checkTimeouts(System.nanoTime());
+                    } catch (RuntimeException orderingTimeout) {
+                        LOGGER.warn("LSF QUIC multi-stream relay {} inbound ordering timeout: {}",
+                                threadName, orderingTimeout.toString());
+                        fail.run();
+                        return;
+                    }
+                    if (downloadsDone.get() == StreamType.values().length) {
+                        if (!failed.get() && inboundOrdering.pendingFrames() > 0 && !localEof.get()) {
+                            LOGGER.warn("LSF QUIC multi-stream relay {} has {} inbound frames still waiting after all remote streams ended; failing closed",
+                                    threadName, inboundOrdering.pendingFrames());
+                            fail.run();
+                        }
+                        return;
+                    }
+                    Thread.sleep(25L);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                fail.run();
+            } catch (Throwable t) {
+                LOGGER.warn("LSF QUIC multi-stream relay {} ordering timeout watchdog failed: {}",
+                        threadName, t.toString(), t);
+                fail.run();
+            } finally {
+                finished.countDown();
+            }
+        });
+
         try {
+            orderingTimeoutWatchdog.start();
             stallWatchdog.start();
             schedulerThread.start();
             for (Thread writer : writers) {
@@ -461,6 +541,8 @@ public final class MultiStreamRelay {
             }
             upload.start();
             finished.await();
+            LOGGER.info("LSF QUIC multi-stream relay {} ended ({}): inboundOrderedFrames={}, inboundDependencyFrames={}",
+                    threadName, failed.get() ? "failed" : "clean", inboundDeliveredFrames.get(), inboundDependencyFrames.get());
             if (localEof.get() && !failed.get()) {
                 try {
                     local.shutdownOutput();

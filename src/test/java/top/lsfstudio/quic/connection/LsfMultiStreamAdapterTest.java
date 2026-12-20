@@ -182,7 +182,10 @@ class LsfMultiStreamAdapterTest {
         Frame pingOnControl = new Frame(FrameType.PING, 0, StreamType.CONTROL, 0, 2L, 0, 0, new byte[0]);
         assertRejectedWithoutAdvance(pingOnControl, StreamType.CONTROL);
 
-        Frame dependency = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK, 3, 2L, 9, 0x27, payload);
+        // Cross-stream dependency references are legal after Phase 3.7; same-stream targets at or after
+        // the frame's own sequence remain a protocol violation rejected without advancing the sequence.
+        long sameStreamFuture = top.lsfstudio.quic.ordering.LsfFrameRef.encodeDependency(StreamType.BULK, 2L);
+        Frame dependency = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK, 3, 2L, sameStreamFuture, 0x27, payload);
         assertRejectedWithoutAdvance(dependency, StreamType.BULK);
     }
 

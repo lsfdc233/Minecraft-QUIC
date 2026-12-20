@@ -78,6 +78,26 @@ public final class LsfPacketOrderingManager<T> {
     }
 
     /**
+     * Initializes one stream's inbound sequence expectation for a 2D session where the
+     * StreamInit handshake already consumed sequence 1 and data delivery starts at
+     * {@code firstExpectedSequence} (normally 2). The delivered watermark is initialized to
+     * {@code firstExpectedSequence - 1}, so dependencies after priming still compare as
+     * contiguous delivered sequence numbers. May be called per stream before its first submit.
+     */
+    public synchronized void primeInboundStream(StreamType type, long firstExpectedSequence) {
+        Objects.requireNonNull(type, "type");
+        if (firstExpectedSequence < 1L || firstExpectedSequence > LsfFrameRef.MAX_SEQUENCE) {
+            throw new IllegalArgumentException("firstExpectedSequence out of range: " + firstExpectedSequence);
+        }
+        if (!queues.get(type).isEmpty() || deliveredCounts.get(type) != 0L
+                || sequences.expectedInbound(type) != 1L) {
+            throw new IllegalStateException("Cannot prime stream " + type + " after inbound state was used");
+        }
+        sequences.setNext(type, LsfSequenceTracker.Direction.INBOUND, firstExpectedSequence);
+        deliveredCounts.put(type, firstExpectedSequence - 1L);
+    }
+
+    /**
      * Accepts one inbound frame and returns all payloads that can now be delivered, in order.
      * A non-empty list may contain frames of several streams released by this submission.
      * Throws OrderingException for duplicate/gap sequence, invalid dependency, cycle, pending

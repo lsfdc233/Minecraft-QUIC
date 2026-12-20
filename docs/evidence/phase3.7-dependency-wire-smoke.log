@@ -1,0 +1,22 @@
+=== Phase 3.7 dependency wiring live smoke (offline isolated Youer 25570) — 2026-12-21 01:38–01:39 ===
+Build: feature/phase-3.7-semantic-wiring, JAR 9,733,760 bytes SHA-256 35DA0478525412BCEAE546498C354831EE7EEDBFE2BA4BAD3787AF195A5EF304
+Client: gradlew runClientJoinTest (dev), 127.0.0.1:25570, multi_stream=true, packet_aware=true
+Actions: quick-join, W down ~1s, left click (ServerboundSwingPacket -> INTERACTION), pause-menu Disconnect.
+
+=== Youer server (.research/youer-test/logs/latest.log), relay summary ===
+
+[01:38:52] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 accepted (context 1, source port 23740); streams=5
+[01:38:52] [Netty Server IO #1/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:23740 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[01:38:56] [Server thread/INFO]: Dev加入了游戏
+[01:38:56] [Server thread/INFO]: Dev[/127.0.0.1:23740] logged in with entity id 1 at (5037.535076450244, -60.0, 5039.051049978781)
+[01:39:20] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream relay lsf-quic-multi-server-1 ended (clean): inboundOrderedFrames=160, inboundDependencyFrames=1
+[01:39:20] [lsf-quic-server-stream-5/INFO] [lsf_quic]: LSF QUIC multi-stream group 1 ended (closed); frames: CONTROL outFrames=598 inFrames=17; REALTIME outFrames=4 inFrames=97; INTERACTION outFrames=0 inFrames=1; ENTITY outFrames=11 inFrames=0; BULK outFrames=101 inFrames=45
+[01:39:20] [Server thread/INFO]: Dev lost connection: 连接中断
+[01:39:20] [Server thread/INFO]: Dev退出了游戏
+
+=== Client log (.research/logs/client-depwire-1.log), relay summary ===
+
+[01:39:20] [lsf-quic-multi-client-1/INFO] [lsf_quic/]: LSF QUIC multi-stream relay lsf-quic-multi-client-1 ended (clean): inboundOrderedFrames=714, inboundDependencyFrames=0
+
+Interpretation: server relay counted inboundDependencyFrames=1 while delivering inboundOrderedFrames=160 (INTERACTION inFrames=1, REALTIME inFrames=97). This proves the client sender wrote a non-zero dependency on a real ServerboundSwingPacket and the server relay accepted/enforced it; the session then closed cleanly with no relay error. Client inbound had dependencies=0 because server-side S2 outbound pilot has no applicable INTERACTION frames. Counters are relay-level; unit tests prove waiting/reordering and timeout.
+

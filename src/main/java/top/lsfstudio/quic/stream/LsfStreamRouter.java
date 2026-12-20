@@ -1,10 +1,12 @@
 package top.lsfstudio.quic.stream;
 
+import top.lsfstudio.quic.ordering.LsfFrameRef;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.FrameType;
 import top.lsfstudio.quic.protocol.v2.StreamType;
 
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Phase 2D data-plane router. The Packet classifier chooses a StreamType; the router
@@ -14,6 +16,8 @@ import java.util.Objects;
  */
 public final class LsfStreamRouter {
     private final LsfStreamManager manager;
+    /** Latest outbound S1 (REALTIME) sequence this connection allocated, updated on the sending side only. */
+    private final AtomicLong lastOutboundRealtimeSequence = new AtomicLong(0L);
 
     public LsfStreamRouter(LsfStreamManager manager) {
         this.manager = Objects.requireNonNull(manager, "manager");
@@ -54,8 +58,28 @@ public final class LsfStreamRouter {
         }
         long sequence = context.allocateOutboundSequence();
         context.recordOutboundDataFrame(encodedPacket.length);
-        return new Frame(FrameType.MINECRAFT_PACKET, 0, target, target.defaultPriority(),
-                sequence, Frame.DEPENDENCY_NONE, packetId, encodedPacket);
+        // Phase 3.7 semantic dependency pilot: an outbound S2 (INTERACTION) frame records the
+        // latest previously-sent S1 (REALTIME) sequence as its single dependency. This makes
+        // the receiver wait for that position snapshot before executing the interaction.
+        // It does not cover same-tick S0 preconditions; see docs/research/phase3-packet-semantics.md.
+        long dependency = Frame.DEPENDENCY_NONE;
+        if (target == StreamType.INTERACTION) {
+            long targetSequence = lastOutboundRealtimeSequence.get();
+            if (targetSequence != 0L) {
+                try {
+                    dependency = LsfFrameRef.encodeDependency(StreamType.REALTIME, targetSequence);
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalStateException("Cannot encode latest S1 sequence " + targetSequence
+                            + " as a dependency (29-bit target limit); failing closed", e);
+                }
+            }
+        }
+        Frame frame = new Frame(FrameType.MINECRAFT_PACKET, 0, target, target.defaultPriority(),
+                sequence, dependency, packetId, encodedPacket);
+        if (target == StreamType.REALTIME) {
+            lastOutboundRealtimeSequence.set(sequence);
+        }
+        return frame;
     }
 
     /**
@@ -82,7 +106,16 @@ public final class LsfStreamRouter {
                     + " must be " + boundStreamType.defaultPriority());
         }
         if (frame.dependency() != Frame.DEPENDENCY_NONE) {
-            throw new IllegalArgumentException("Phase 2D does not support frame dependencies");
+            LsfFrameRef target;
+            try {
+                target = LsfFrameRef.fromDependency(frame.dependency());
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Invalid inbound frame dependency: " + e.getMessage(), e);
+            }
+            if (target.streamType() == boundStreamType && target.sequence() >= frame.sequence()) {
+                throw new IllegalArgumentException("Same-stream dependency " + target
+                        + " must precede frame sequence " + frame.sequence());
+            }
         }
         switch (frame.frameType()) {
             case MINECRAFT_PACKET -> { }
