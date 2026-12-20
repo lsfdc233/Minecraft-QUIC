@@ -448,6 +448,15 @@ public final class QuicServerService {
             abortStream(stream);
             return;
         }
+        // Re-check after computeIfAbsent: the disconnected listener can run while a new group is
+        // not yet visible in MULTI_GROUPS, miss it, and return. Without this second check the
+        // just-inserted group would never be closed and its streamSlots permit would leak.
+        if (CLOSED_MULTI_CONNECTIONS.contains(connection)) {
+            group.close(RELAY_ERROR, "QUIC connection closed before group setup completed");
+            cleanupMultiGroup(connection, group);
+            abortStream(stream);
+            return;
+        }
         group.acceptStream(stream);
     }
 

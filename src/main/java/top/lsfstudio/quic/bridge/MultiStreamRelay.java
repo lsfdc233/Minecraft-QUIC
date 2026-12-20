@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Phase 2D frame-aware pump between ONE loopback Minecraft TCP socket and the five
@@ -30,6 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MultiStreamRelay {
     private static final Logger LOGGER = LoggerFactory.getLogger("lsf_quic");
     private static final long RELAY_ERROR = 0x50L;
+    /** A peer-initiated teardown sends five FINs; allow this bounded window for them to arrive together. */
+    private static final long REMOTE_EOF_GRACE_MILLIS = 500L;
 
     private MultiStreamRelay() {
     }
@@ -62,6 +65,8 @@ public final class MultiStreamRelay {
         Runnable abort = remoteAbort == null ? () -> { } : remoteAbort;
         AtomicBoolean failed = new AtomicBoolean(false);
         AtomicBoolean localEof = new AtomicBoolean(false);
+        AtomicInteger remoteEofCount = new AtomicInteger();
+        AtomicBoolean remoteEofWatchdogStarted = new AtomicBoolean(false);
         CountDownLatch finished = new CountDownLatch(1 + StreamType.values().length);
         OutputStream localOut;
         try {
@@ -122,17 +127,39 @@ public final class MultiStreamRelay {
                             while (true) {
                                 Frame frame = reader.readFrame();
                                 if (frame == null) {
-                                    // A local upload EOF (user disconnect/teardown) is the only clean
-                                    // half-close path: upload first sets localEof and FINs all remote
-                                    // outputs. Before that normal local close, ANY single remote stream
-                                    // EOF/early FIN means a required logical stream is gone; per
-                                    // docs/protocol/stream-routing.md §3.3 the whole Minecraft session
-                                    // must close instead of silently continuing with four streams.
+                                    // Local upload EOF first: this side initiated teardown; subsequent
+                                    // remote FINs are expected and already clean.
                                     if (localEof.get()) {
                                         return;
                                     }
-                                    throw new IOException("Peer closed its " + type
-                                            + " stream before the local session teardown");
+                                    // Peer-initiated teardown sends FINs on all five required streams.
+                                    // Accept that only when all five arrive within a short bounded grace
+                                    // window. A lone/partial FIN must tear down the whole session before
+                                    // the remaining four streams can silently lose data.
+                                    int ended = remoteEofCount.incrementAndGet();
+                                    if (ended == StreamType.values().length) {
+                                        try {
+                                            local.shutdownOutput();
+                                        } catch (IOException ignored) {
+                                        }
+                                        return;
+                                    }
+                                    if (remoteEofWatchdogStarted.compareAndSet(false, true)) {
+                                        Thread.ofPlatform().daemon().name(threadName + "-remote-eof-watchdog").start(() -> {
+                                            try {
+                                                Thread.sleep(REMOTE_EOF_GRACE_MILLIS);
+                                            } catch (InterruptedException interrupted) {
+                                                Thread.currentThread().interrupt();
+                                                return;
+                                            }
+                                            if (!localEof.get() && remoteEofCount.get() < StreamType.values().length) {
+                                                LOGGER.warn("LSF QUIC multi-stream relay {} remote streams ended only {}/5 within {} ms; closing the session",
+                                                        threadName, remoteEofCount.get(), REMOTE_EOF_GRACE_MILLIS);
+                                                fail.run();
+                                            }
+                                        });
+                                    }
+                                    return;
                                 }
                                 if (frame.frameType() != FrameType.MINECRAFT_PACKET) {
                                     throw new IOException("Peer sent non-MINECRAFT_PACKET on " + type + ": "

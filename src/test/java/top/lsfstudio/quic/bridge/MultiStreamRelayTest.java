@@ -117,21 +117,24 @@ class MultiStreamRelayTest {
 
     @Test
     @Timeout(20)
-    void finalRemoteEofBeforeLocalTeardownAlsoFailsInsteadOfWaitingForIdleTimeout() throws Exception {
+    void remoteCoordinatedFiveStreamFinIsCleanAfterLocalPeerCloses() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ExecutorService pumpExecutor = Executors.newSingleThreadExecutor();
             try {
                 Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
                         fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
-                        fixture.abortAction(), "relay-test-all-eof"));
+                        fixture.abortAction(), "relay-test-peer-clean"));
                 Thread.sleep(150);
-                // All five readers see clean EOF without local EOF first: this is still not a
-                // locally initiated teardown, so the session must be reported as failed.
+                // Peer-initiated teardown: all five remote outputs FIN together. The relay must
+                // treat this coordinated EOF as clean, propagate EOF to local output, and not
+                // abort the connection. The local Minecraft peer then closes its input too.
                 for (PipedOutputStream writer : fixture.remoteWriters.values()) {
                     writer.close();
                 }
-                assertTrue(result.get(5, TimeUnit.SECONDS));
-                assertTrue(fixture.remoteAborted.get());
+                Thread.sleep(200);
+                fixture.localPeer.shutdownOutput();
+                assertFalse(result.get(5, TimeUnit.SECONDS), "coordinated remote FIN is a clean peer-initiated teardown");
+                assertFalse(fixture.remoteAborted.get(), "clean peer teardown must not call remoteAbort");
             } finally {
                 pumpExecutor.shutdownNow();
             }
