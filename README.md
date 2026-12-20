@@ -2,12 +2,12 @@
 
 Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务端都可选的传输模组。
 
-> **当前状态：Phase 1 可构建原型（0.1.0-alpha.1）**。已经实现证书指纹校验的 QUIC 握手、单条 QUIC 双向流承载 Minecraft 字节流、TCP 回退、服务端自动证书、客户端连接入口接管。已在开发环境用真实 Minecraft 1.21.1 客户端经 QUIC 进入 dedicated server 并正常退出。
-> **还没有实现**方案.md 的 Phase 3–6：五条逻辑 Stream、Frame 协议、依赖屏障、WDRR/优先级、状态合并、诊断 UI、Youer 核心补丁、生产级证书轮换。不要把这一版当成“多 Stream 加速已完成”。
+> **当前状态：Phase 1 基线 + Phase 2C Packet-aware 实验模式（默认关闭）**。Phase 1 已实现证书指纹校验的 QUIC 握手、单条 QUIC 双向流承载 Minecraft 字节流、TCP 回退、服务端自动证书、客户端连接入口接管；已有真实开发客户端进服证据。
+> **未实现**：多 Stream、优先级、WDRR、依赖屏障、状态合并、诊断 UI、Youer 核心补丁、生产级证书轮换。不要把这一版当成“多 Stream 加速已完成”。
 >
-> **下一阶段进展（2026-12-20）**：已完成 `git init` 与 Phase 1 基线首次提交；Phase 2A 源码审计见 `docs/research/minecraft-network-pipeline.md`；Phase 2B 的 Frame 协议 v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个新增测试）已落地，但**尚未接入 Minecraft pipeline**，运行时行为仍是 Phase 1 的单流 QUIC。
+> **Phase 2A/2B（2026-12-20）**：`git init` + Phase 1 初始提交；网络栈审计 `docs/research/minecraft-network-pipeline.md`；Frame v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个单元测试）。
 >
-> **Phase 2C 第一批（`feature/phase-2c-packet-transport` 分支）**：已写 `docs/research/packet-pipeline-integration.md` 并实现 `TransportMode`、`LsfConnectionContext`、pre-connect `QuicConnectionNegotiator`、多 ALPN server 支持和 `lsf-quic/2` 预检（43 个测试通过）。**尚未安装 Packet adapters / 跳过 cipher/compression / 接入游戏 pipeline**，因此运行时行为仍未改变、Packet-aware 尚不可用。
+> **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已用普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）实测登录、Configuration、Play、移动与 `/list` 往返；**Youer 实服、online-mode/正版登录尚未验证**，仍属实验功能。详见 `docs/testing.md` §7 和 `docs/research/packet-pipeline-integration.md`。
 
 ## 这一版做了什么
 
@@ -45,7 +45,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
 
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
-- 完整测试命令：`.\gradlew.bat test`。测试使用真实本地 UDP 回环，不是 mock。本轮 `build` 通过：13 个 JUnit 测试全部通过（6 个 pin/TLS + 7 个 QUIC 回环）。另有开发环境真实客户端登录与状态探针证据，见 [docs/testing.md](docs/testing.md)。
+- 完整测试命令：`.\gradlew.bat test`。测试使用真实本地 UDP 回环，不是 mock。最新 `build`：**48 个 JUnit 测试全部通过**（Phase 1 基线 13 + Frame v2 20 + Phase 2C 15）。另有开发环境真实客户端登录、状态探针与 Phase 2C Packet-aware smoke 证据，见 [docs/testing.md](docs/testing.md)。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
 ### 安装与配置 pin
@@ -65,6 +65,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
    [client]
    enabled = true
    prefer_quic = true
+   packet_aware = false   # Phase 2C 实验模式，需服务端也设为 true
    fallback_tcp = true
    connect_timeout_ms = 1500
    idle_timeout_ms = 30000
@@ -76,6 +77,8 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 5. 连接后看客户端日志：成功时 `LSF QUIC connected to <host>:<port> via QUIC ...`；回退时 `LSF QUIC unavailable ... falling back to TCP`，之后出现 `LSF TCP fallback connected ...`。
 6. **没有对应 pin 时不会尝试 QUIC**，直接走原版 TCP；pin 错误/证书无效则拒绝连接，不会悄悄回退。
 
+> **Packet-aware（实验，默认关闭）**：客户端 `[client]` 与服务端 `[server]` 同时设 `packet_aware = true` 才会使用 `lsf-quic/2`；改配置后需重启。目前只验证到 offline-mode 的普通 NeoForge 开发服，不要用于生产；已知限制见 [docs/testing.md](docs/testing.md) §7.4。
+
 ### 服务端配置要点
 
 `config/lsf_quic-common.toml` 主要默认值：
@@ -83,6 +86,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 ```toml
 [server]
 enabled = true
+packet_aware = false   # Phase 2C 实验模式
 integrated_enabled = false
 bind_address = "0.0.0.0"
 backend_address = "127.0.0.1"

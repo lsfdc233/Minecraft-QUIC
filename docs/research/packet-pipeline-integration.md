@@ -29,20 +29,19 @@ timeout → decrypt → splitter → decompress → flow_control → decoder →
 
 ### 1.1 Packet-aware 连接的目标顺序
 
+- 初始 `configureSerialization` + `configurePacketHandler`：`timeout, splitter, flow_control, inbound, prepender, outbound, hackfix, packet_handler`（bundle 相关的 handler 在协议切换时插入）。
+- `addBefore("prepender", "lsf_frame_out")` 和 `addBefore("splitter", "lsf_frame_in")` 后，Play 协议（bundlerInfo 非空）时 bundler 由 `setupInboundProtocol` 的 `addAfter("decoder")` 插入、unbundler 由 `setupOutboundProtocol` 的 `addAfter("encoder")` 插入。**最终物理 head→tail 顺序**：
+
 ```text
-head → timeout → [LSF frame → vanilla frame 重组] lsf_frame_in → splitter → flow_control → decoder → bundler → hackfix → packet_handler → (outbound 反向)
-packet_handler → hackfix → unbundler → NeoForge filters → encoder → prepender → lsf_frame_out → socket
+timeout → lsf_frame_in → splitter → flow_control → decoder → bundler → lsf_frame_out → prepender → encoder → [neoforge filters] → unbundler → hackfix → packet_handler
 ```
 
-- 物理 head→tail：`timeout → lsf_frame_in → splitter → flow_control → inbound/decoder → bundler → hackfix → packet_handler → prepender → lsf_frame_out → outbound/encoder …`。等等：注意上句只是逻辑方向；物理顺序以 addBefore 结果为准：
-  - 初始：`timeout, splitter, flow_control, inbound, prepender, outbound, hackfix, packet_handler`。
-  - 加 `addBefore("prepender", "lsf_frame_out")`：`..., splitter, flow_control, inbound, lsf_frame_out, prepender, outbound, ...`。
-  - 加 `addBefore("splitter", "lsf_frame_in")`：`..., timeout, lsf_frame_in, splitter, ...`。
-  - 出站从 tail→head：`packet_handler → ... → outbound(encoder) → prepender → lsf_frame_out → flow_control?（outbound 无动作） → lsf_frame_in?（inbound-only） → splitter?（inbound-only） → timeout → socket`。即 **encoder → prepender → lsf_frame_out**。
-  - 入站从 head→tail：`timeout → lsf_frame_in → splitter → flow_control → decoder → ... → packet_handler`。
-- 这些位置**与协议切换无关**：`setupInboundProtocol`/`setupOutboundProtocol` 只替换 `inbound/outbound` 占位或 `decoder/encoder`；`prepender`/`splitter` 从不被替换。NeoForge `NetworkFilters` 的重注入也只围绕 `encoder`。因此不需要在每次 protocol switch 重新装 Adapter。
-- 已排除“insert after encoder”的方案：encoder 在协议切换时替换，且 NeoForge filter 也 addAfter encoder 动态重注入，顺序和生命周期都不稳定。
+（Packet-aware 连接没有 `encrypt/decrypt`、`compress/decompress`；当 bundle 信息为 null 时没有 bundler/unbundler。）
 
+- **入站真正执行 read 的方向（head→tail）**：`timeout → lsf_frame_in → splitter → flow_control → decoder → bundler → packet_handler`。
+- **出站真正执行 write 的方向（tail→head）**：`packet_handler → hackfix → unbundler → NeoForge filters → encoder → prepender → lsf_frame_out → socket`。关键点是 **encoder → prepender → lsf_frame_out**；物理上 `lsf_frame_out` 在 prepender 之前一格的索引，但 outbound 反向遍历所以最后才经过它。
+- 这些位置**与协议切换无关**：`setupInboundProtocol`/`setupOutboundProtocol` 只替换 `inbound/outbound` 占位或 `decoder/encoder`；`prepender`/`splitter` 从不被替换。NeoForge `NetworkFilters` 的重注入只围绕 `encoder`。因此不需要在每次 protocol switch 重新装 Adapter。
+- 已排除“insert after encoder”的方案：encoder 在协议切换时替换，且 NeoForge filter 也 addAfter encoder 动态重注入，顺序和生命周期都不稳定。
 ## 2. 四个方向的精确数据流
 
 ### 2.1 客户端出站
@@ -71,7 +70,7 @@ UDP QUIC stream → server bridge → loopback TCP → Netty channel
 ```
 
 - `lsf_frame_in` 为 inbound-only 的 `ByteToMessageDecoder`，安装 `addBefore("splitter", ...)`。它只接收 raw LSF bytes，绝不能先让 splitter 看到 LSF bytes（magic `LS` 会被当成长度 VarInt 解读）。
-- 对每个解码 Frame：要求 `frameType == MINECRAFT_PACKET`；校验 payload 的首个 VarInt 等于 frame.packetId；校验序列号（见 §4）；组装 `[VarInt(payload.length)][payload]` 的 vanilla 外层帧并 `ctx.fireChannelRead`，由原版 splitter 继续拆掉长度前缀。
+- 对每个解码 Frame：要求 `frameType == MINECRAFT_PACKET`、`streamType == CONTROL`、`priority == 0`；校验 payload 的首个 VarInt 等于 frame.packetId；**最后**才提交入站 sequence（见 §4），这样任何被拒绝的 Frame 都不会推进期望序列；组装 `[VarInt(payload.length)][payload]` 的 vanilla 外层帧并 `ctx.fireChannelRead`，由原版 splitter 继续拆掉长度前缀。
 - 于是原版 `PacketDecoder` 不需要修改，也不需要把 Frame payload 再走一次 `PacketEncoder/PacketDecoder` 之外的 codec；不会重复调用原版编码/解码。
 - Frame 格式错误直接抛 `FrameFormatException` → `DecoderException`/exceptionCaught → 连接断开；不要跳字节继续。
 
@@ -140,19 +139,37 @@ UDP QUIC stream → server bridge → loopback TCP → Netty channel
 - ALPN 不匹配（服务器只支持 v1/TCP）属于能力不匹配，可按配置切换；不要在不确认 policy 的情况下一律把任何 handshake 失败当安全失败。
 - 帧大小/长度/序列任何异常不可跳过继续；`FrameFormatException` 是协议错误。
 
-## 6. 2C 第一轮实施清单（对应路线图 §3.7 验收）
+## 6. 2C 第一轮实施清单（状态更新于 2026-12-20）
 
-- [ ] `TransportMode`、`LsfConnectionContext`（本轮实现）；
-- [ ] pre-connect v2 negotiation + 多 ALPN server support（本轮基础）；
-- [ ] channelActive context handoff + adapter 安装；
-- [ ] `lsf_frame_out`/`lsf_frame_in` 使用 Frame v2 + PacketId/sequence 校验；
-- [ ] `setEncryptionKey`/`setupEncryption` 条件跳过，`encrypted=true`；`setupCompression` 条件跳过；
-- [ ] Frame Echo、Envelope Echo 之后，测 Login / Configuration / Play / NeoForge Payload / 移动 / 交互 / 区块 / 退出 / pin 错 / UDP 不可用 / 中途断开；
-- [ ] 普通 NeoForge 客户端 × Youer online-mode 实服测试（未通过前不宣称支持）；
-- [ ] Phase 1 13 个基线测试 + Frame v2 20 个测试回归。
+- [x] `TransportMode`、`LsfConnectionContext`（含独立进出站 sequence、状态机、close action）与 `LsfConnectionContextRegistry`；
+- [x] pre-connect v2 negotiation + 多 ALPN server support（ALPN `lsf-quic/2`；未定义 HANDSHAKE payload）；
+- [x] channelActive context handoff + `lsf_frame_out`/`lsf_frame_in` Adapter 安装；
+- [x] Frame v2 + PacketId/sequence 校验（序列在全部字段校验通过后才提交）；`LsfFrameAdapterTest` 5 个 EmbeddedChannel 测试；
+- [x] `setEncryptionKey`/`setupEncryption` 条件跳过，`encrypted=true`；`setupCompression` 条件跳过（代码已实现；online-mode 下的跳过尚未实机验证）；
+- [ ] 完整验收矩阵：Login/Configuration/Play **已通过 offline dev smoke**；移动、`/list` 已过；NeoForge payload 专项、玩家交互、区块/传送、pin 错实机回退、UDP 不可用实机回退、中途异常断开**仍未做**；
+- [ ] 普通 NeoForge 客户端 × **Youer online-mode 实服**测试（未通过前不宣称支持）；
+- [x] 全量回归：48 个测试全部通过（Phase 1 13 + Frame v2 20 + Phase 2C 15）；
 
-## 7. 已确认与未确认
+## 7. 已确认与未确认（设计时记录 + 实施后更新）
 
-已确认（源码证据）：以上顺序/安装点/取消时机均来自 §1 的源码；`splitter`/`prepender` 的生命周期与 `encoder`/`decoder` 不同；`encrypted` 标志的使用点已列出。
+设计时已确认（源码证据）：上面的顺序/安装点/取消时机均来自源码；`splitter`/`prepender` 的生命周期与 `encoder`/`decoder` 不同；`encrypted` 标志的使用点已列出。
 
-未确认（必须靠实现与测试证实）：普通客户端/Youer 服务端走 skip-cipher 后，online-mode 的全部登录、ProfileKeyPair/安全聊天、ServerTransfer、PlayerTabOverlay 是否完全正常；`NetworkFilters` + 我们的入站 handler 在真实 Login 配置切换时的具体调用序列；runtime pipeline dump 与静态顺序是否一致；大量区块包在无压缩 1MiB 上限下是否需要调高 limits；Paper 插件 `ChannelInitializeListener` 是否与我们的插点冲突。
+实施后新确认（2026-12-20，普通 NeoForge dev 客户端 ↔ 普通 NeoForge dev 服务端，offline-mode）：
+
+- `channelActive` 时 runtime handler 列表显示 `lsf_frame_in` 紧跟 `splitter`、`lsf_frame_out` 紧跟 `prepender`：客户端 `[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler]`；服务端同类（在协议 setup 前，`outbound_config` 尚未换成 encoder）。完整列表见 `docs/evidence/packet-aware-smoke.log`。
+- offline-mode 下 Login → Configuration → Play 成功进入世界，**`setupCompression` 在两端都没有造成不一致**（若一端安装、一端不安装，Login 后的压缩切换会断开）；但这不等价于实测 online-mode cipher 路径。
+- 进服后 F3 坐标移动与 `/list` 返回证明 serverbound/clientbound Play 包都能通过 Frame v2。
+
+仍未确认（必须靠后续测试）：
+
+- 普通客户端/Youer 服务端走 skip-cipher 后，online-mode 的全部登录、ProfileKeyPair/安全聊天、ServerTransfer、PlayerTabOverlay 是否完全正常；Youer 的 `setupEncryption(SecretKey)` 注入分支是否与普通 NeoForge 的 `setEncryptionKey` 一样生效。
+- Youer 实服 JAR、Paper 插件 `ChannelInitializeListener`、`legacy_query` 等与 adapter 插点是否兼容。
+- 大量区块包在无压缩 1MiB 上限下是否需要调高 limits；本次仅进入已有世界，没有专门测试从远处传送/大区块传输。
+- NeoForge `NetworkFilters` 专项（generic splitter / custom payload）与更多 Play 包类别的覆盖。
+
+## 8. 实施记录（2026-12-20）
+
+- 代码：`LsfFrameOutboundHandler`、`LsfFrameInboundHandler`、`LsfPacketPipeline`、`VarInts`（`top.lsfstudio.quic.connection`）；`ConnectionIntegrationMixin`（common mixin）；`QuicClientBridge` 的 `tryPacketAwarePreflight`/`servePacketAware`；`QuicServerService.handlePacketAwareStream`；`QuicConfig.CLIENT_PACKET_AWARE`/`SERVER_PACKET_AWARE`（默认 false）；`QuicServerTransport.Builder.additionalProtocol`；`LsfQuic` 启动日志。
+- 测试：`LsfFrameAdapterTest` 5、`LsfConnectionContextTest` 7、`QuicConnectionNegotiatorTest` 3，全量 48 个测试 0 失败。测试暴露并修复了“inbound sequence 在 packetId 校验前被提交”的状态推进 bug。
+- 实测：见 `docs/testing.md` §7.3、`docs/evidence/packet-aware-smoke.log`、截图 `docs/evidence/packet-aware-f3-moved.png` / `packet-aware-play-list.png`。
+- 边界：本次是普通 NeoForge dev server（非 Youer），`online-mode=false`；没有正版账号，也没有测生产 JAR、性能、多 Stream/WDRR。完整限制清单见 `docs/testing.md` §7.4。

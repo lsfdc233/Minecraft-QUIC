@@ -84,9 +84,10 @@ PONG_MATCH=true
 
 ## 4. 产物与证据清单
 
-- 模组 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,603,064 bytes，SHA-256 `6631C274DEC4A98B9CA3FDBB69BD681B9B21CBDF585D668C4E6B52CFBA7DC1FA`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整；已包含 Phase 2 Frame codec 类）。
-- 测试 XML：`build/test-results/test/TEST-*.xml`（13 tests / 0 failures）。
-- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`。
+- 模组 JAR（最新，含 Phase 2C）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,618,777 bytes，SHA-256 `3CFF23E1F5430F83AD4A6835E8BDC4A8388D87C8CFBD9537B190469086B29BF3`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
+- 测试 XML：`build/test-results/test/TEST-*.xml`（当前 48 tests / 0 failures，见 §7）。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`。
+
 ## 5. 下一阶段增量（2026-12-20）
 
 - Git：`main` 分支；`52349ac` 初始 Phase 1 提交，`34fa7cd` 下一阶段计划，`ee9712b` Phase 2A 审计。初次提交前确认 `.research/`、`build/`、`run/`、`ce.lsfstudio.top_nginx/` 未被纳入。
@@ -102,5 +103,56 @@ PONG_MATCH=true
 - 新代码：`top.lsfstudio.quic.connection` 的 `TransportMode`（TCP / QUIC_TUNNEL_V1 / QUIC_PACKET_V2）、`LsfConnectionContext`（状态机、独立进出站 sequence 1..0xFFFFFFFF、close action）、`LsfConnectionContextRegistry`（按 loopback port 的临时 handoff）、`QuicConnectionNegotiator`（ALPN `lsf-quic/2` preflight + context/session 返回）。
 - 传输层扩展：`QuicServerTransport.Builder.additionalProtocol(alpn, handler)` 支持同一 UDP 端口注册多个 ALPN handler；`QuicProtocol.ALPN_PACKET_V2 = "lsf-quic/2"`。
 - 测试：`LsfConnectionContextTest` 7、`QuicConnectionNegotiatorTest` 3（真实 QUIC 回环：v2 ALPN 选中独立 handler、错误 pin 保持安全失败且不会到达 handler、仅 v1 server 返回可回退的 unavailable）。全量 **43 个测试，0 失败**，`gradlew build` 成功。
-- 当前 JAR：9,603,064 bytes，SHA-256 `6631C274DEC4A98B9CA3FDBB69BD681B9B21CBDF585D668C4E6B52CFBA7DC1FA`。
-- **尚未完成**：Packet adapters（Frame 与 PacketEncoder/Decoder 字节对接）、在 channelActive 安装 context、cipher/compression 跳过、真实 Minecraft 进服测试、online-mode Youer 测试。运行时仍使用 Phase 1 路径。
+- 首批基础提交时 JAR（后被 §7 的接入构建覆盖）：9,603,064 bytes，SHA-256 `6631C274DEC4A98B9CA3FDBB69BD681B9B21CBDF585D668C4E6B52CFBA7DC1FA`。
+- 当时**尚未完成**（后由 §7 部分完成）：Packet adapters、channelActive 安装 context、cipher/compression 跳过、真实 Minecraft 进服测试、online-mode Youer 测试。
+## 7. Phase 2C Packet-aware 接入与首次端到端 smoke（2026-12-20）
+
+### 7.1 实现内容
+
+- 新开关（默认均为 false，保持 Phase 1 行为）：`client.packet_aware`、`server.packet_aware`。
+- Client：`QuicClientBridge` 在创建 loopback listener 之前先执行 `QuicConnectionNegotiator.negotiatePacketV2`（ALPN `lsf-quic/2`）；成功后才把 context 以 loopback port 注册 handoff 并返回 loopback 地址，所以 Minecraft Login 尚未开始。不可用按既有 Phase1/TCP 选择路径回退；`QuicSecurityException` 仍不回退。
+- Server：`QuicServerService` 在 `server.packet_aware=true` 时用 `additionalProtocol` 注册 `lsf-quic/2` 的独立 handler。该 handler 先 bind 一个 backend socket、以其 source port 登记 context 后再 connect 本地 Minecraft listener，然后把 raw LSF Frame bytes 桥到 backend（由 Minecraft 侧 adapter 解析）。
+- `LsfPacketPipeline.onChannelActive`（`ConnectionIntegrationMixin` 的 TAIL 注入）按 remote port 取 context，装 `lsf_frame_in` 到 `splitter` 之前、`lsf_frame_out` 到 `prepender` 之前；channelInactive 关闭 context。`LsfConnectionContextRegistry.clearServerHandoffs` 供服务端 stop 清理。
+- `LsfFrameOutboundHandler`：prepender 后 `[VarInt len][packetId VarInt + payload]` → 校验长度 → 取 packetId → `Frame v2 MINECRAFT_PACKET/CONTROL/priority0`。`LsfFrameInboundHandler`：FrameDecoder → type/stream/priority/packetId 校验 → **全部通过后才提交 inbound sequence** → 还原 vanilla 外层帧交回原版 splitter。
+- `ConnectionIntegrationMixin` 对 packet-aware context：在 `Connection.setEncryptionKey(Cipher,Cipher)`（正常 NeoForge）或 `Connection.setupEncryption(SecretKey)`（Youer，require=0 optional）HEAD 设置 `encrypted=true` 并取消；`setupCompression(int,boolean)` 取消，两端均不使用 MC cipher/zlib（QUIC TLS 承担传输加密）。普通 TCP/Phase1 v1 context 原样放行。
+- 测试依赖：`build.gradle` 仅增加 testImplementation Netty 4.1.97（EmbeddedChannel 单测用，不进 JAR）。
+- 注册 common mixin：`lsf_quic.mixins.json` 的 `mixins` 增加 `ConnectionIntegrationMixin`。
+
+### 7.2 自动化测试
+
+`gradlew build --no-daemon --console=plain`：`BUILD SUCCESSFUL`，**48 个测试，0 失败，0 错误**：
+
+- Phase 1 基线 13（CertificatePinAndTlsTest 6 + QuicTransportIntegrationTest 7）；
+- Frame v2 codec 20（FrameCodecTest 11 + FrameDecoderTest 9）；
+- Phase 2C foundation 10（LsfConnectionContextTest 7 + QuicConnectionNegotiatorTest 3）；
+- Frame adapters 5（LsfFrameAdapterTest，EmbeddedChannel：outbound/inbound 字节往返、分片、packetId/sequence/type 拒绝、prepender 解析异常）。
+
+发现并修复：inbound adapter 原本先提交 sequence 再校验 packetId，导致被拒绝帧推进期望序列；已改为所有字段通过后才提交，并由测试锁定。
+
+### 7.3 真实双端 smoke（开发环境，offline-mode）
+
+环境：**普通 NeoForge 21.1.264 dev 客户端** ↔ **普通 NeoForge 21.1.264 dev 专用服务端**（`gradlew runServer` / `runClientJoinTest`）；Minecraft 1.21.1；`server-port=25570`；`online-mode=false`。**不是 Youer 服务端，也没有验证正版 online-mode。**
+
+配置：`run/config/lsf_quic-common.toml`（ignored）中 `client.packet_aware=true`、`server.packet_aware=true`、pin 指向 25570 的自签证书。
+
+结果：
+
+- 客户端日志 `LSF QUIC packet-aware connected ... via ALPN lsf-quic/2 (stream 0)`；两端均记录 `packet-aware pipeline attached: context=1 ...`。
+- 运行时 handler 列表（channelActive 时刻）：客户端 `[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler]`；服务端 `[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler]`。在协议 setup 前，`lsf_frame_out` 紧跟 prepender、`lsf_frame_in` 紧跟 splitter；与 §1.1 设计一致。
+- 服务端 `Dev[...] logged in with entity id 1`、`Dev joined the game`；客户端进入世界（`Loaded 2 advancements`）。这条链路覆盖 Handshake → Login → Configuration → Play 的进服流程。
+- Run 1：按住 W 约 1.2 秒后，F3 显示 XYZ 4.396 / -60.00000 / 2.320（出生 z=-3.5），说明 serverbound 移动被接受（`docs/evidence/packet-aware-f3-moved.png`）。
+- 执行 `/list`，服务端返回 `There are 1 of a max of 4 players online: Dev`（`docs/evidence/packet-aware-play-list.png`），证明 Play 阶段 serverbound 命令与 clientbound 系统消息往返。
+- 关闭客户端窗口：客户端 `Stopping!` 后 `packet-aware session 1 ... ended (relay error)`、`BUILD SUCCESSFUL`；服务端 `Dev lost connection: Disconnected`、`Dev left the game`。`relay error` 只是 pump 在 channelInactive 关闭 QUIC 时观测到关闭，不是登录失败。
+- 重建最终 JAR 后（加入 handler 列表日志与 sequence 提交修复）再次跑 Run 2（同一路径），登录、`/list`、断开均通过。
+
+证据摘录：`docs/evidence/packet-aware-smoke.log`；截图：`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`。
+
+### 7.4 已知限制 / 尚未验证
+
+- **没有在 Youer b85b26e0 实服上运行**；本次只验证普通 NeoForge 服务端。Youer 的 `setupEncryption(SecretKey)` optional 注入、Paper 插件 handler 与 `legacy_query` 等需要单独实测。
+- **online-mode=true 未测试**：没有正版账号可用；`hasJoinedServer`/`ServerboundKeyPacket`、`encrypted=true` 对 ProfileKeyPair/安全聊天的实际效果未验证。`setupEncryption` 跳过只在 offline-mode 下未触发；`setEncryptionKey` 跳过同样只在正常客户端的 online-mode 才会走到（本次未走到）。
+- 尚未系统验证：正版在线登录、secure chat / ProfileKeyPair、ServerTransfer、自定义 payload 通道的专项、玩家交互（攻击/放置/使用物品）、区块传输/传送、多个玩家、pin 错误实机回退、UDP 不可用实机回退、中途异常断开、性能。
+- `client.packet_aware`/`server.packet_aware` 默认 false；未默认开启。`ProtocolLimits.DEFAULT.maxFrameSize/maxPacketSize=1MiB`，无压缩大区块/大 payload 是否超限未验证。
+- 未测试 Youer server JAR 或独立生产 JAR 实机（本次为 Gradle dev run）。
+- 多 Stream、优先级、WDRR、依赖、诊断 UI 均未实现（属于后续 Phase）。
+- 在收尾时通过停止 Java 进程结束 dev 服务端（不是 ServerStoppingEvent 路径），与 Phase 1 相同；客户端断开清理已验证。

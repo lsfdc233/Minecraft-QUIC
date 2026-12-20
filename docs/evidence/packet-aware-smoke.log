@@ -1,0 +1,39 @@
+# Phase 2C packet-aware smoke — 2026-12-20 (Asia/Hong_Kong)
+# Environment: normal NeoForge 21.1.264 dev client <-> normal NeoForge 21.1.264 dev dedicated server.
+# This was NOT Youer and server.properties had online-mode=false. Do not read this as online-mode / Youer acceptance.
+# Ignored run config: client.packet_aware=true, server.packet_aware=true, pin 127.0.0.1:25570=023a1908...1116c1.
+#
+# Run 1 (20:45-20:48): login -> configuration -> play; held W for about 1.2s, F3 then showed
+#   XYZ 4.396 / -60.00000 / 2.320 (server logged spawn z=-3.5); ran /list; closed client.
+#   docs/evidence/packet-aware-f3-moved.png
+# Run 2 (20:54-20:56, below): rebuilt with runtime handler-order logging and sequence-commit
+#   ordering fix; logged in again, ran /list, closed client. docs/evidence/packet-aware-play-list.png
+#   was replaced with the Run 2 screenshot. Both runs used the same packet-aware path.
+# Raw logs: .research/logs/client-2c-{1,2}.log and .research/logs/server-2c-{1,2}.log (not committed).
+
+== RUN 2 CLIENT (excerpt) ==
+[20:55:47] [modloading-worker-0/INFO] [lsf_quic/]: LSF QUIC Transport loaded: LSF-QUIC/1 (Phase 1 tunnel + opt-in Phase 2C packet-aware Frame v2)
+[20:55:55] [Render thread/INFO] [minecraft/ConnectScreen]: Connecting to 127.0.0.1, 25570
+[20:55:57] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[20:55:57] [Netty Client IO #0/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:44317 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[20:56:02] [Render thread/INFO] [minecraft/AdvancementTree]: Loaded 2 advancements
+[20:56:31] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] There are 1 of a max of 4 players online: Dev
+[20:56:36] [Render thread/INFO] [minecraft/Minecraft]: Stopping!
+[20:56:36] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+BUILD SUCCESSFUL in 1m 35s
+
+== RUN 2 SERVER (excerpt) ==
+[20:54:38] [modloading-worker-0/INFO] [lsf_quic/]: LSF QUIC Transport loaded: LSF-QUIC/1 (Phase 1 tunnel + opt-in Phase 2C packet-aware Frame v2)
+[20:54:46] [Server thread/INFO] [lsf_quic/]: LSF QUIC listening on udp:///[0:0:0:0:0:0:0:0]:25570 (alpn=lsf-quic/1, packet_aware=true); TCP listener untouched, clients without the mod keep using TCP
+[20:55:57] [Netty Server IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:44323 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[20:56:01] [Server thread/INFO] [minecraft/PlayerList]: Dev[/127.0.0.1:44323] logged in with entity id 1 at (4.396270614792213, -60.0, 2.319962079101664)
+[20:56:01] [Server thread/INFO] [minecraft/MinecraftServer]: Dev joined the game
+[20:56:36] [Server thread/INFO] [minecraft/ServerGamePacketListenerImpl]: Dev lost connection: Disconnected
+[20:56:36] [Server thread/INFO] [minecraft/MinecraftServer]: Dev left the game
+
+== Notes ==
+- Handler lists are captured at Connection.channelActive, before protocol setup swaps inbound_config/outbound_config for decoder/encoder:
+  lsf_frame_in sits immediately before splitter; lsf_frame_out sits immediately before prepender.
+  bundler/unbundler are added later in Play, after decoder / after encoder respectively, per the design document.
+- The '(relay error)' label is from the client pump observing QUIC closure while channelInactive closed the context; it is not a login failure.
+- The Run 1 movement changed z from -3.5 (spawn) to 2.32, i.e. real serverbound movement was accepted. Run 2 joined at the saved location.
