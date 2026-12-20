@@ -17,3 +17,8 @@
 - 当前 H1 的根因是单 loopback source reader 在总高水位时停读所有流；仅加 SendBuffer 可用量探测不能解除此耦合。可行大方向：per-stream source/queue 或 outbound adapter 直接分流到每流有界 staging + 事件驱动 flush；不能引入无界队列。
 - 待继续：在保持有界的情况下设计/实现（需评估 loopback 框架与 outbound handler 改造、测试）。
 - 25565 当前 PID21700 正常；本轮只编译/单测，无实机客户端启动。
+## 4.5 恶意 Frame 输入 fuzz（已做）
+
+- 新增 `FrameDecoderHostileInputTest`：5000 个随机/带 magic+version 前缀的 hostile byte buffer，只用 `FrameFormatException` 拒绝、不泄漏 unchecked 异常；验证合法编码的每一个截断长度均被拒绝；合法帧仍可解码。通过。
+- 范围：FrameDecoder 单测级 fuzz，无真实 UDP/服务端进程；后续可补更多真实 socket / 超大声明长度 / 并发连接故障注入。
+- 测试计数：175→176。
