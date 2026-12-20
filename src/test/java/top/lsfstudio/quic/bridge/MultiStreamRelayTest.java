@@ -577,4 +577,97 @@ class MultiStreamRelayTest {
             }
         }
     }
+
+    @Test
+    @Timeout(20)
+    void queueHardLimitRejectionFailsSessionAndInvokesRemoteAbort() throws Exception {
+        ProtocolLimits small = new ProtocolLimits(4096, 4096, 4096, 1500L, 1500L, 250L);
+        // Relay raises the effective stream/total queue budget to max(maxStreamQueuedBytes, maxFrameSize)
+        // = 4096 and uses the 75% high watermark (3072). A 1900-byte payload (~1918 wire) is below
+        // the watermark so upload proceeds; a following 2400-byte payload pushes over the 4096 hard
+        // limit and must be rejected -> fail(). The BULK writer is blocked so nothing drains meanwhile.
+        try (Fixture fixture = new Fixture(small)) {
+            CountDownLatch writeEntered = new CountDownLatch(1);
+            CountDownLatch releaseWrite = new CountDownLatch(1);
+            OutputStream originalBulk = fixture.relayOutputs.get(StreamType.BULK);
+            fixture.relayOutputs.put(StreamType.BULK, new OutputStream() {
+                private final AtomicBoolean firstWrite = new AtomicBoolean(true);
+
+                @Override
+                public void write(int b) throws IOException {
+                    write(new byte[]{(byte) b}, 0, 1);
+                }
+
+                @Override
+                public void write(byte[] bytes, int offset, int length) throws IOException {
+                    if (firstWrite.compareAndSet(true, false)) {
+                        writeEntered.countDown();
+                        try {
+                            releaseWrite.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted blocked writer", e);
+                        }
+                    }
+                    originalBulk.write(bytes, offset, length);
+                }
+
+                @Override
+                public void flush() throws IOException {
+                    originalBulk.flush();
+                }
+
+                @Override
+                public void close() throws IOException {
+                    originalBulk.close();
+                }
+            });
+            ExecutorService pumpExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "relay-test-pump-caller-hardlimit");
+                thread.setDaemon(true);
+                return thread;
+            });
+            try {
+                Runnable abort = () -> {
+                    releaseWrite.countDown();
+                    fixture.abortAction().run();
+                };
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, small,
+                        abort, "relay-test-hardlimit"));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                Frame first = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                        StreamType.BULK.defaultPriority(), 2L, 0L, 0, new byte[500]);
+                byte[] secondBytes = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                        StreamType.BULK.defaultPriority(), 7L, 0L, 0, new byte[3600]).payload();
+                Frame second = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                        StreamType.BULK.defaultPriority(), 7L, 0L, 0, secondBytes);
+                byte[] firstWireBytes = FrameCodec.encode(first, small);
+                byte[] secondWireBytes = FrameCodec.encode(second, small);
+                int firstWire = firstWireBytes.length;
+                int secondWire = secondWireBytes.length;
+                assertTrue(firstWire < 3072, "first frame below high watermark: " + firstWire);
+                assertTrue(firstWire * 5 + secondWire > 4096,
+                        "five small frames plus large frame must exceed hard limit: " + (firstWire * 5 + secondWire));
+                assertTrue(secondWire <= 4096);
+                localOut.write(firstWireBytes);
+                localOut.flush();
+                assertTrue(writeEntered.await(5, TimeUnit.SECONDS), "writer must block on first frame");
+                // Five small frames total: at most four can move into the writer mailbox. At least
+                // one (~518 B) remains queued, then a ~3618 B frame would push the queue past 4096.
+                for (int i = 0; i < 4; i++) {
+                    localOut.write(firstWireBytes);
+                }
+                localOut.write(secondWireBytes);
+                localOut.flush();
+                assertTrue(result.get(5, TimeUnit.SECONDS),
+                        "hard byte-limit rejection must fail the relay session instead of losing the frame");
+                assertTrue(fixture.remoteAborted.get(), "queue rejection must invoke remoteAbort");
+                assertTrue(fixture.localRelay.isClosed(), "queue rejection fail() must close the loopback socket");
+            } finally {
+                releaseWrite.countDown();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
 }

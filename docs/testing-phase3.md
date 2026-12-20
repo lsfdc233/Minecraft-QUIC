@@ -3,7 +3,8 @@
 > 状态：Phase 3 四块核心与 WDRR/背压 relay upload 已合并 main。**Phase 3.7（§9）已接 S0/S1/S2 hot 流因果链接线（单 dependency）与 relay 接收端 ordering（含真实 ServerboundSwing dependency 实机证据）；§10 已注册 exact ClientboundMoveEntityPacket.Rot 并接 pre-sequence staging/容量上限（真实合并机会待实机验证）**；多先决/epoch、严格 WDRR/高负载/多玩家/长时/性能验收仍未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
 
 - 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，已合并 `main`（fast-forward 到 `46b5bd8`）；其后 writer stall watchdog 收尾提交 `a6408a7` 也已合并 main。
-- **最终 clean build（2026-12-21 00:54）**：`gradlew clean build --no-build-cache`，**162 tests / 31 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,730,944 bytes**，SHA-256 `C005367CC8B2D60E90897964D7E5EFDF8F1655FB6CF647CD83F35BF28D64AD1A`。
+- **Phase 3 历史 clean build（2026-12-21 00:54）**：`gradlew clean build --no-build-cache`，**162 tests / 31 suites，0 failures**；JAR 9,730,944 bytes，SHA-256 `C005367CC8B2D60E90897964D7E5EFDF8F1655FB6CF647CD83F35BF28D64AD1A`。
+- **Phase 3.7 最终 clean build（2026-12-21 02:0x，当前）**：`gradlew clean build --no-build-cache`，**175 tests / 33 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,742,738 bytes**，SHA-256 `F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6`（与 online smoke 构建哈希相同）。
 - 历史构建：c87a8be build 9,729,698 / `CAE0AC79…E0440` 用于 online smoke；teardown 修复 28b7159 JAR 9,727,718 / `1BD0F6E8…24FA`；da6813e 9,727,238 / `97A2…0A3`。
 - 说明：此 JAR 包含 WDRR/队列/flow 已接入 `MultiStreamRelay` upload 路径，以及尚未接线的 ordering/coalescing 纯核心；不包含任何真实 Packet 合并注册、非零 dependency 或接收端 ordering 接线。
 
@@ -125,16 +126,28 @@
 - **pre-sequence staging**：`LsfFrameOutboundHandler` 在生成 Frame（分配 sequence）之前把 Rot 候选放进 `LsfPacketCoalescer<StagedWrite>`；slotKey 从编码 payload 解析 `entity:<id>:ground:<0|1>`（entityId VarInt + 2 angle bytes + onGround），不同实体/不同 onGround 不合并；非候选包先 flush pending 再发送，绝不跨 intervening 操作。合并后只分配一个 sequence（测试 seq2→下一帧3，无 gap）。
 - **promises**：被替换的旧写 promise 与新写 promise 在最终聚合帧完成后一起成功/失败；排空在 ctx executor 的下一turn执行（一遍 writeAndFlush 后事件循环批量内合并）；channel 关闭时失败 pending，不会挂 promise。
 - **容量**：`LsfPacketCoalescer` 默认 maxPendingFrames=1024（可构造覆写）；满时新 append 抛 IllegalStateException，但同 tail 替换仍允许。handler 容量32，满时先 flush 再重试，故不会无界。
-- **测试**：coalescer capacity 1；runtime registry shape 2；`LsfOutboundCoalescingTest` 3（同槽 seq2 合并且 seq3 接续；不同 entity/onGround 及 intervening S3 不合并保序；onGround 分槽）。全量 **174 tests / 33 suites / 0 failures**。
+- **测试**：coalescer capacity 1；runtime registry shape 2；`LsfOutboundCoalescingTest` 3（同槽 seq2 合并且 seq3 接续；不同 entity/onGround 及 intervening S3 不合并保序；onGround 分槽）。全量 **175 tests / 33 suites / 0 failures**（§12 追加 hard-limit 测试后）。
 - **边界**：登记只对 exact class；staging flush 在事件循环下一turn，只有同一turn内连续同槽 Rot 才可合并，真实游戏频率下收益小/未测得；**§11 online smoke 的 solo superflat 未观察到任何 Rot staged/replaced 日志，真实合并收益未证**；coalescing 不覆盖 epoch/重连清空（每 channel handler 独立，channel 结束自然失效；跨 reconnect 不会复用）。
-- build：JAR 9,742,738 bytes SHA-256 F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6（未 clean，174 tests）。
+- build：JAR 9,742,738 bytes SHA-256 F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6（clean build，175 tests）。
 
 ## 11. Phase 3.7 最新构建 online 正版 smoke（2026-12-21 01:56–01:59，通过）
 
-- 构建：`feature/phase-3.7-semantic-wiring` @ `8086977`（hot 链 + Rot pre-sequence staging），JAR 9,742,738 / SHA F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6；未 clean（最终 clean 待 §12/merge）。
+- 构建：`feature/phase-3.7-semantic-wiring` @ `8086977`（hot 链 + Rot pre-sequence staging）；JAR 9,742,738 / SHA F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6；最终 clean build 哈希相同（175 tests）。
 - 环境：非提权 PCL-CE `D:\minecraft\PCL2_CE_Release_x64 - 副本.exe`，正版 LiSFeDCo_，1.21.1-NeoForge_21.1.264；隔离 Youer b85b26e0 online-mode=true 25570，0 plugins，同 pin。
 - 操作：PCL 系统点击启动（shell AppActivate）→ 多人→服务器→加入；W ~0.9s + 左键（ServerboundSwingPacket → INTERACTION）→ pause-menu Disconnect → 退出游戏。
 - 结果：ALPN /3 五流；双方 cipher/compression skip；UUID 认证加入。server relay `ended (clean): inboundOrderedFrames=156, inboundDependencyFrames=4`；client relay `ended (clean): inboundOrderedFrames=697, inboundDependencyFrames=8`；client session `ended (closed)`，无 relay error。证明确实双向存在非零 dependency 且 clean teardown。
 - 双方均日志 `LSF QUIC coalescing registry: 1 production registration (net.minecraft...ClientboundMoveEntityPacket$Rot, CLIENTBOUND PLAY -> ENTITY_ROTATION_SNAPSHOT)`；但本 solo superflat 会话没有 `coalescing: staged/replaced` 日志 = 没有纯 Rot 快照经 staging，**未证明真实合并次数/收益**。
 - 25565 状态：本轮前 21700 在监听，测试结束清理后 21700 仍在监听（此轮未再次重启）。上一轮 01:38 的 3688→21700 自动重启事件见 §9。
 - 证据：`docs/evidence/phase3.7-online-final-smoke.log`、`phase3.7-online-final-smoke.png`。
+
+## 12. Phase 3.7 relay 硬限拒绝→fail 确定性测试（2026-12-21 02:0x）
+
+- 新增 `MultiStreamRelayTest.queueHardLimitRejectionFailsSessionAndInvokesRemoteAbort`：custom ProtocolLimits(4096,4096,...,1500,1500,250) → relay 有效流/总 queue=4096，highwater=3072。bulk writer 阻塞，上传5个~518B小帧（mailbox最多4帧），队列剩≥1小帧；再写~3618B大帧使 queue 超4096 → LsfQueueManager 拒绝 → upload 抛 IOException → fail()→remoteAbort→localRelay closed。断言 result=true + remoteAborted + localRelay.isClosed()。
+- 全量 175 tests / 33 suites / 0 failures。
+- 尚未做：WDRR 权重确定性集成测试（只有 scheduler 单测）；严格线速 WDRR、高负载/多人/长时/真实拥塞/性能验收仍无；H1高水位连带停读未改架构。
+
+## 13. 最终 clean 验证（2026-12-21 02:0x）
+
+- `gradlew clean build --no-build-cache` BUILD SUCCESSFUL in 56s；8 actionable tasks all executed；**175 tests / 33 suites / 0 failures**；JAR 9,742,738 / F17D10EC…E660AFD6。
+- Online smoke 已在此哈希（8086977代码）通过（§11）；hard-limit test 之后只改测试/文档，未改主代码。
+- 待独立复审后决定 merge；剩余性能/WDRR验收未完成。
