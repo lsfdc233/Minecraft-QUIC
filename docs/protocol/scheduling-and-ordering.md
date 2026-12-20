@@ -40,13 +40,41 @@
 - `LsfFlowController`（3.3 纯核心已实现）：连接 writable + 每 Stream blocked 状态（`blockStream`/`unblockStream`/`isWritable`）；writer 写阻塞/连接 `MAX_DATA` 受限时暂缓该 stream，不阻塞其他 stream。pending/等待/过期由 `LsfQueueManager` 的 `totalQueuedBytes`/`oldestAgeNanos` 提供。
 - 默认 4 MiB/流、16 MiB/总连接是工程草案（并不是 QUIC 窗口值）；实机调优前不要当性能承诺。**目前只到纯核心**：尚未接入 `MultiStreamRelay`/writer 循环，故不能声称背压已在实机生效。
 
-## 4. Sequence 与 Dependency（3.4）
+## 4. Sequence 与 Dependency（3.4，已交付纯核心）
 
-- `LsfSequenceTracker`：每条 stream、每个方向独立 expected/next；2D 已存在 per-stream context counters，Phase3 将其提升为专门 tracker，覆盖回绕、重复、非法 Frame、重连 reset。
-- `LsfDependencyTracker`：每个待执行 Frame 可带 dependency（Frame v2 的 0 表示无依赖；非 0 目标为某已发送 Frame/sequence）；目标不存在、超时、已取消、循环依赖均须有界处理并报告。
-- `LsfPacketOrderingManager`：接收端不把依赖未满足的 Frame 交给 Minecraft dispatcher；完成依赖后按规则释放；等待有最大值/超时；超时按连接级协议错误关闭会话，不无限等待。
-- 示例：S2 交互依赖此前 S1 的位置更新；Receiver 在位置依赖未满足前不得执行/交付 S2。具体 Dependency 编码目标与语义需在实现前定稿（Frame.dependency 为无符号32位，0 无依赖）。
-- 同时保持同 Stream 内 QUIC 顺序；双向计数独立；重连必须重置所有 tracker 与 manager。
+### 4.1 Dependency 字段编码（Phase 3 约定，尚未写入发送端）
+
+- Frame v2 的 `dependency` 是 uint32，`0` 仍表示无依赖。Phase 3 约定把**被依赖的目标 Frame** 打包为：bits 31..29 = `StreamType.ordinal()`（0..4）；bits 28..0 = 目标在**同方向**的 per-stream sequence（1..0x1FFFFFFF）。例：依赖 S1 REALTIME 的 seq=7 → `1<<29 | 7`。
+- `LsfFrameRef` 封装 `(StreamType, sequence)`：`dependencyId()` 编码，`fromDependency(long)` 解码；非法 stream ordinal（5..7）、目标 seq=0、0 或超 uint32 一律拒绝。目标 sequence > 0x1FFFFFFF 时 `dependencyId()` 直接抛错（**不截断**；发送端不得给这种帧设依赖）。
+- Dependency 只在**同一方向的接收序列**内有意义：接收端 S→C 与 C→S 各自维护 tracker；重连/重建必须 reset。目标必须是 sender 已发送的 prior frame；接收端允许目标尚未到达（in-flight），但有界等待。
+- **注意：此编码目前只有纯核心+单测；PacketEncoder/Classifier 尚未为任何真实 Packet 设置 dependency，实机仍全部为 0。**把哪些包标依赖（例如 S2 交互→S1 位置）是下一步接线工作，不能在未做前声称跨流依赖已生效。
+
+### 4.2 `LsfSequenceTracker`（已实现）
+
+- 每条 Stream × 方向（OUTBOUND / INBOUND）独立 next 值，初始 1；`reserveOutbound` 返回旧值并推进；`acceptInbound` 仅 ACCEPTED 时推进。
+- `acceptInbound` 返回 ACCEPTED / DUPLICATE（小于 expected）/ OUT_OF_ORDER（大于 expected）/ INVALID_SEQUENCE（0 或 >0xFFFFFFFF）；后三者都不推进状态，由上层关闭会话。
+- 两侧 wrap 都是 0xFFFFFFFF→1，0 永不出现；`setNext` 仅用于测试/受控 reset；`reset(stream)`、`reconnect()` 重置。`LsfStreamContext` 的 2D 序列仍独立存在，尚未改为委托本 tracker。
+
+### 4.3 `LsfDependencyTracker`（已实现）
+
+- `await(frame, dependency, nowNanos)`：dependency=0 或目标已在有界 delivered history → READY；否则检查自依赖/重复等待/循环/等待数上限后登记，返回 WAITED。
+- 循环检测沿 pending 依赖链（A→B→…）找到自身时抛 `IllegalArgumentException`，不改 pending；自依赖/非法编码同样立即拒绝。依赖目标缺失（尚未到达）则等待；超时由 `expire(now)` 返回并移除；`cancel(frame)` 可取消单个等待。
+- `satisfy(target, now)` 记录已交付并返回因它变为 ready 的等待者；等待者移除 pending 后由调用者交付并再次 satisfy，实现级联。已交付历史默认上限 `maxPendingFrames`（防止无限增长），旧目标被逐出；仍被等待的目标暂不逐出。
+- 上限/超时来自 `ProtocolLimits.maxPendingFrames` 与 `maxDependencyWaitMs`（默认 4096 / 250 ms，仅测试起点，不是生产建议）；可通过构造函数注入更小值。`reset()` 清空等待、历史与所有状态（重连）。
+
+### 4.4 `LsfPacketOrderingManager<T>`（已实现）
+
+- 接收端纯状态机：`submit(frameRef, dependency, payload, nowNanos)` 先校验 dependency 编码与**同 Stream 目标必须严格小于本帧 sequence**（自依赖/未来同流目标立即抛错），再通过 `LsfSequenceTracker.acceptInbound` 校验序号；然后进入每条 Stream 的 FIFO 等待队列。
+- 只允许每条 Stream 的队首登记 dependency；被阻塞队首之后的同流帧即使 dependency=0 也必须继续排队，从而保持同 Stream 的顺序不被绕过。
+- `drain` 在无阻塞帧时按序释放：对于每个 Stream 的队首，如果 dependency=0 或已满足即交付，并 `satisfy` 本帧；交付顺序可能跨 Stream（返回列表就是安全执行顺序）。依赖刚被满足的队列会在同一轮/下一轮 release。
+- `pendingFrames` 超过 limits.maxPendingFrames 时在下一次 submit 抛 `OrderingException`（不接受新帧）；重复/缺号序号、invalid dependency、循环、等待超时同样抛 `OrderingException`。**任何 OrderingException 都表示调用者必须关闭/重置会话**，不可跳过失败帧继续；`reset()` 清空队列、序列期望、dependency 状态（重连）。
+- `checkTimeouts(nowNanos)` 可单独检查超时；超时后仍保留未交付队列，调用者应关闭/重置。
+
+### 4.5 尚未完成（不得声称已验收）
+
+- 未接入 `LsfFrameInboundHandler`/多流接收 dispatcher；真实 Frame.dependency 仍由 2D 固定 0。
+- 未把 `LsfStreamContext` 的现有序号检查迁移/委托给 tracker；两者目前并存（2D context 仍在线上工作，纯核心未影响它）。
+- 未设置任何真实 Packet 的 dependency；未验证高负载、S2→S1 或 S4→S3 的发送端标注策略与实机顺序。
 
 ## 5. 安全 Packet Coalescing（3.5）
 
@@ -61,8 +89,9 @@
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
 - 当前阶段实现只到 WDRR + 队列/背压/flow 纯核心；尚未接到 MultiStreamRelay/QUIC IO，**不能宣称性能/公平性或背压在实机已达成**。
 
-## 7. 已交付纯核心（3.2 + 3.3，2026-12-20 晚）
+## 7. 已交付纯核心（3.2 + 3.3 + 3.4，2026-12-20 晚）
 
 - **3.2 调度**：`top.lsfstudio.quic.scheduler.LsfSchedulingPolicy`、`LsfDeficitState`、`LsfScheduler`、`LsfStreamScheduler` 纯 Java 核心；7 个单测覆盖默认权重、每权重字节预算、多帧轮转、单活跃大帧进度、低优先级不饥饿、空队列复位、reset。
 - **3.3 队列/背压/flow 核心**：`top.lsfstudio.quic.backpressure.LsfQueuedFrame`、`LsfQueueManager`（4 MiB/流、16 MiB/总草案默认；encode-on-offer；按字节计数/限额）、`LsfBackpressureController`（高水位 75%）、`LsfFlowController`（连接+单流 writable/blocked）；9 个单测覆盖 FIFO/字节释放、每流/总超限拒绝不改状态、超大帧拒绝、水位 DELAY、硬限 REJECT、不可写 DELAY、flow 状态、clear/age。
 - 尚未接入 `MultiStreamRelay` 的 reader/writer、Kwik 写阻塞与连接 MAX_DATA 事件；下一接线任务需把本地 reader 改为非阻塞投递到五条队列，避免 S4 写阻塞挡住 S0/S1；并接入 `LsfScheduler` 选流、按 `LsfFlowController` 暂停阻塞流、对 REJECT/入队失败关闭会话（不得静默丢包）。
+- **3.4 补充**：`top.lsfstudio.quic.ordering.LsfFrameRef`、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>` 纯核心与 17 个单测；不在线上路径，未改 Frame wire/sender dependency。
