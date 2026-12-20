@@ -1,0 +1,67 @@
+# Phase 3 — 调度、背压、依赖与安全合并（设计稿）
+
+- 状态：Phase 3.1 设计；实现按切片推进，未完成。
+- 前置：Phase 2D 多流已合并 main（`c6e0eae`；2C/2D 验收见 `docs/testing-phase2d.md`）。
+- 本阶段目标来自 `docs/plans/phase-2c-to-release.md` §5（WDRR、backpressure、coalescing、sequence/dependency）。
+
+## 1. 当前问题（Phase 2D 遗留）
+
+- **单一 upload 线程串行写五条 Kwik stream**：`MultiStreamRelay` 从本地 loopback 读取一帧就同步写对应 stream 的 OutputStream；Kwik SendBuffer 默认约 50 KiB，S4 Bulk 流控/慢消费阻塞时会挡住后续 S0/S1 帧读取，形成跨流发送 HOL（2D review Medium M3）。
+- 五条 stream 共享同一 QUIC Connection 的拥塞控制与 MAX_DATA 窗口，不是五份独立带宽。
+- 跨 Stream 没有全局顺序/依赖机制；2D 的 S4 区块、S3 实体、S0 方块更新/状态切换、S1 teleport 有乱序风险。
+- 2D 没有按字节的待发送队列上界、过期/等待指标或安全合并。
+
+## 2. WDRR 调度（3.1 / 3.2）
+
+### 2.1 类
+- `LsfSchedulingPolicy`：初始权重 S0 100 / S1 80 / S2 60 / S3 30 / S4 10；`quantumBytes = weight × baseQuantumBytes`。base 可配置；核心默认只提供初始值，调优留实机（本轮 3.2 核心默认 base=256 bytes）。
+- `LsfDeficitState`：每条 Stream 的待用字节 deficit（有符号 long，允许一次超预算帧后为负并偿还）。
+- `LsfScheduler`：`StreamType next(Map<StreamType,Integer> headFrameSizes)` 与 `reset()`；不拥有队列、不做 IO。
+- `LsfStreamScheduler`：WDRR 实现，每次调用只选择一个可发送的队首 StreamType；调用者随后取走该队首并写该 stream 的独立 writer。
+
+### 2.2 算法（WDRR 核心，3.2 实现）
+1. 无任何非空队列：清空全部 deficit/cursor 并返回 null。
+2. 新 round 开始时，对每个非空队列 `deficit[type] += quantumBytes(type)`，空队列 deficit 归零；cursor 从 S0 开始依次访问。
+3. 对 cursor 处非空队列，若 `deficit > 0` 且（`deficit >= headBytes` 或 当前只有这一条非空队列），选择它并 `deficit -= headBytes`；cursor 保持在该 stream，下次仍在同 round 中检查下一帧（同样预算内可发多帧）。
+4. 若 deficit<=0，或 deficit>0 但 headBytes 大于 deficit 且还有其他非空队列（本轮预算不足），cursor 前进到下一条 stream。
+5. 走完 S0→S4 后结束 round；下次调用开始新 round 加 quantum。
+6. 单活跃队列：即使队首帧大于 quantum，也允许在 deficit>0 时发一帧使 deficit 转负；随后自动积累若干 round 直到再次 >0。全空闲时 reset。
+
+性质：权重决定每 round 的字节预算比例；小帧按字节公平分配；大帧可在多轮积累后或以负 deficit 发一帧；任何非空低优先级队列不会永久饥饿。预算字节 ≠ 线速保证，QUIC 共享拥塞/流控与网络本身仍决定实际吞吐（Phase 3 只做发送机会选择与队列上界）。
+
+### 2.3 接入点（后续切片）
+- `MultiStreamRelay` 的 upload 不应直接阻塞写：读线程只负责解析本地 Frame 并按 StreamType 投递到五条**有界字节队列**；每条 stream 一个 writer（或统一的非阻塞 writer 选择）从 scheduler 取下一队首，写入对应 Kwik OutputStream。确保 S4 背压不会阻止继续读取本地的 S0/S1 帧。
+- 接收端仍维持 2D 策略：coordinated five-FIN clean；单流提前 EOF 在 grace 内不全 → fail；依赖/顺序策略在见 §4。
+
+## 3. Backpressure / 队列（3.3）
+
+- `LsfQueueManager`：五条 per-stream 有界队列；按**字节**计（同时保留帧数诊断）。每流上限可配置（待定，默认草案 2 MiB 或按 2D maxFrameSize 推算），总上限 ≤ 连接预算；queue full 时不得静默丢不可合并包。
+- `LsfBackpressureController`：接收者/发送者窗口状态与队列水位，返回 ACCEPT / DELAY / REJECT；对 READY 后关键 stream 满队列时关闭会话而不是悄悄丢弃（数据语义缺失）。
+- `LsfFlowController`：在 writer 写阻塞/连接 `MAX_DATA` 受限时暂缓该 stream 的发送机会，不阻塞其他 stream；监控 pending frames/bytes、可写状态、等待时长、过期（`LsfQueueManager` 指标）。
+- 需要明确字节上限与每流配额；不得只按帧数限制。未实装前不得声称“背压已完成”。
+
+## 4. Sequence 与 Dependency（3.4）
+
+- `LsfSequenceTracker`：每条 stream、每个方向独立 expected/next；2D 已存在 per-stream context counters，Phase3 将其提升为专门 tracker，覆盖回绕、重复、非法 Frame、重连 reset。
+- `LsfDependencyTracker`：每个待执行 Frame 可带 dependency（Frame v2 的 0 表示无依赖；非 0 目标为某已发送 Frame/sequence）；目标不存在、超时、已取消、循环依赖均须有界处理并报告。
+- `LsfPacketOrderingManager`：接收端不把依赖未满足的 Frame 交给 Minecraft dispatcher；完成依赖后按规则释放；等待有最大值/超时；超时按连接级协议错误关闭会话，不无限等待。
+- 示例：S2 交互依赖此前 S1 的位置更新；Receiver 在位置依赖未满足前不得执行/交付 S2。具体 Dependency 编码目标与语义需在实现前定稿（Frame.dependency 为无符号32位，0 无依赖）。
+- 同时保持同 Stream 内 QUIC 顺序；双向计数独立；重连必须重置所有 tracker 与 manager。
+
+## 5. 安全 Packet Coalescing（3.5）
+
+- `LsfPacketSemanticRegistry`：显式登记可覆盖快照的 Packet 类与语义（例如玩家移动、部分定位/旋转状态），白名单由类+方向+协议状态明确确认；**不能仅按类名字符串含 Move/Position 判断**。默认不合并。
+- `LsfCoalescingPolicy` / `LsfPacketCoalescer`：仅合并**尚未发送**、同一 stream、语义允许被替换的同位连续快照；不可合并操作（攻击、交互、使用物品、传送确认、必须逐次执行/有明确先后关系的状态变更）绝不合并/丢弃。
+- 合并必须在有界队列/调度之前定义清楚；无可靠发送确认前不得丢弃旧快照。合并不改变 Packet 语义，仅替换未被发送的过期快照。
+- 尚未实现；验收需包含不可合并操作不丢失测试。
+
+## 6. 验收与边界（§5.7）
+
+- 目标：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验、跨 Stream 依赖正常、高负载游戏状态一致。
+- 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
+- 当前阶段实现只到 WDRR 纯算法核心；尚未接到 MultiStreamRelay/QUIC IO，**不能宣称性能/公平性在实机已达成**。
+
+## 7. 3.2 首切片交付（本轮）
+
+- `top.lsfstudio.quic.scheduler.LsfSchedulingPolicy`、`LsfDeficitState`、`LsfScheduler`、`LsfStreamScheduler` 纯 Java 核心；单元测试覆盖默认权重、每权重字节预算、多帧轮转、单活跃大帧进度、低优先级不饥饿、空队列复位、reset。
+- 未接入网络 IO/队列（后续 3.3 及接线任务）。
