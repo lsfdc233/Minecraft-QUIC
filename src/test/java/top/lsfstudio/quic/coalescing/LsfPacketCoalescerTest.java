@@ -133,4 +133,20 @@ class LsfPacketCoalescerTest {
         assertThrows(IllegalArgumentException.class, () -> new LsfPacketDescriptor(StreamType.REALTIME,
                 PlayerPositionSnapshot.class, Direction.SERVERBOUND, ProtocolState.PLAY, "  "));
     }
+
+    @Test
+    void pendingFrameCapacityRejectsNewAppendButStillAllowsTailReplacement() {
+        LsfPacketCoalescer<String> bounded = new LsfPacketCoalescer<>(policy(), 2);
+        assertEquals(2, bounded.maxPendingFrames());
+        LsfPacketDescriptor first = descriptor(StreamType.ENTITY, PlayerPositionSnapshot.class, "entity:1");
+        LsfPacketDescriptor second = descriptor(StreamType.ENTITY, PlayerPositionSnapshot.class, "entity:2");
+        LsfPacketDescriptor third = descriptor(StreamType.ENTITY, PlayerPositionSnapshot.class, "entity:3");
+        assertEquals(LsfPacketCoalescer.OfferOutcome.APPENDED, bounded.offer(first, "one", 0L));
+        assertEquals(LsfPacketCoalescer.OfferOutcome.APPENDED, bounded.offer(second, "two", 0L));
+        assertThrows(IllegalStateException.class, () -> bounded.offer(third, "three", 0L));
+        assertEquals(2, bounded.totalPending());
+        assertEquals(LsfPacketCoalescer.OfferOutcome.REPLACED, bounded.offer(second, "two-new", 1L),
+                "capacity must not block replacing the tail snapshot");
+        assertEquals(2, bounded.totalPending());
+    }
 }

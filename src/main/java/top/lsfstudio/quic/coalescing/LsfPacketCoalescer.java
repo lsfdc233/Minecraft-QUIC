@@ -22,14 +22,30 @@ import java.util.Objects;
 public final class LsfPacketCoalescer<T> {
     public enum OfferOutcome { APPENDED, REPLACED }
 
+    /** Bound on total unsent staged frames across all streams; 1024 matches the ordering core default. */
+    public static final int DEFAULT_MAX_PENDING_FRAMES = 1024;
+
     private final LsfCoalescingPolicy policy;
+    private final int maxPendingFrames;
     private final EnumMap<StreamType, ArrayDeque<LsfPendingPacket<T>>> queues = new EnumMap<>(StreamType.class);
 
     public LsfPacketCoalescer(LsfCoalescingPolicy policy) {
+        this(policy, DEFAULT_MAX_PENDING_FRAMES);
+    }
+
+    public LsfPacketCoalescer(LsfCoalescingPolicy policy, int maxPendingFrames) {
         this.policy = Objects.requireNonNull(policy, "policy");
+        if (maxPendingFrames <= 0) {
+            throw new IllegalArgumentException("maxPendingFrames must be positive: " + maxPendingFrames);
+        }
+        this.maxPendingFrames = maxPendingFrames;
         for (StreamType type : StreamType.values()) {
             queues.put(type, new ArrayDeque<>());
         }
+    }
+
+    public int maxPendingFrames() {
+        return maxPendingFrames;
     }
 
     public LsfCoalescingPolicy policy() {
@@ -53,6 +69,9 @@ public final class LsfPacketCoalescer<T> {
             queue.pollLast();
             queue.addLast(new LsfPendingPacket<>(descriptor, payload, nowNanos));
             return OfferOutcome.REPLACED;
+        }
+        if (totalPending() >= maxPendingFrames) {
+            throw new IllegalStateException("Coalescer pending-frame capacity exceeded: " + maxPendingFrames);
         }
         queue.addLast(new LsfPendingPacket<>(descriptor, payload, nowNanos));
         return OfferOutcome.APPENDED;

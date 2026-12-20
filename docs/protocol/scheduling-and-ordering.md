@@ -92,12 +92,12 @@
 - 仅当 queued 与 incoming 的 StreamType、精确 packetClass、Direction、ProtocolState、slotKey 全部相同，且 registry 查到的语义都存在并相等时返回 true；否则 false。slotKey 由语义层明确给出（如 player、entity:42），不从类名猜。
 - 即使两个不同类登记为同一语义枚举，也因精确 Class 必须相同而不可互相替换。
 
-### 5.3 `LsfPacketCoalescer<T>`（已实现，尚未接线上）
+### 5.3 `LsfPacketCoalescer<T>`（Phase 3.7 已接 outbound pre-sequence staging）
 
 - 只拥有**尚未分配 Frame sequence 的 staging 队列**（按 StreamType 分区）；`offer(descriptor, payload, now)` 只会尝试替换该 Stream 队列的**队尾**，条件由 policy 判定。
 - 只替换队尾保证不会跨过中间包/攻击/交互/其他 slot 移动新状态，也不会改变已排队顺序；不匹配或未登记的操作一律 APPENDED，**不丢弃**。替换成功后队尾保留同一位置，payload/时间戳更新，旧快照被替代。
 - `poll(type)` 之后该包离开 staging，永不再参与合并（sent 不可召回）；`reset()` 清空。提供 pending/peekTail 诊断。
-- **关键接线约束**：合并必须在 Frame sequence 分配之前完成；一旦已经分配到 Frame/进入 QUIC 队列，删除旧帧会制造同流 sequence gap。当前 `MultiStreamRelay`/`LsfFrameOutboundHandler` 尚未接入该 staging 模型，发送路径行为未改变。
+- **关键接线约束**：合并必须在 Frame sequence 分配之前完成；一旦已经分配到 Frame/进入 QUIC 队列，删除旧帧会制造同流 sequence gap。Phase 3.7 `LsfFrameOutboundHandler` 已实现 staging：只对 exact ClientboundMoveEntityPacket.Rot 候选入队，slotKey=entityId+onGround，非候选先 flush；同 turn 同槽 tail 替换后只分配一个 sequence；pending 默认容量1024（handler32）。仍无真实高频合并证据。
 - **实测范围**：纯 Java 单测覆盖：未登记但类名含 Move/Position 的包绝不合并、攻击/交互类不可合并、中间非合并操作打断队尾合并且不丢失、不同 slot/stream 不合并、poll 后不可替换、精确 Class/方向/state/语义匹配、reset。没有真实游戏 Packet 注册，也没有实机验证。
 
 ## 6. 验收与边界（§5.7）
@@ -119,5 +119,12 @@
 
 - outbound `LsfStreamRouter.newOutboundPacketFrame`: 对 hot 流（CONTROL/REALTIME/INTERACTION）新帧，记录上一个已分配 hot 帧 `lastHotOutboundFrame`；若跨流则 `dependency=prev.dependencyId()`，同流跳过但更新；ENTITY/BULK 不设置。29-bit 目标不可编码时 fail-closed 抛错。本链恢复 S0/S1/S2 原始发送顺序，覆盖同 tick S0 先决。
 - receiver `MultiStreamRelay.pump`: 每条 download 线程从 seq 2 开始（`primeInboundStream`，handshake seq1 已消费）；`inboundWriteLock` 内 `submit` + 写 localOut，避免另一线程看到依赖已满足后抢写；timeout watchdog 每25ms `checkTimeouts`，未解决依赖5s→fail；全部 remote EOF 仍有 pending 且非 local EOF → fail。
-- 适用边界：仅 hot 流因果链，**不声称** S3/S4 与 hot 流之间、epoch、chunk 或完整游戏结果安全；尚未 coalescing。
+- 适用边界：仅 hot 流因果链，**不声称** S3/S4 与 hot 流之间、epoch、chunk 或完整游戏结果安全；coalescing 见 §3.8。
 - 实机：2026-12-21 01:38–01:39（初版 S2→S1 单边试点，后续 hot 链变更新版需重跑）offline isolated Youer 25570，dev client /3，W+left click(ServerboundSwingPacket)→Disconnect；server relay `inboundOrderedFrames=160, inboundDependencyFrames=1`、INTERACTION inFrames=1；client relay 同时 clean；证据 `docs/evidence/phase3.7-dependency-wire-smoke.log` + `.png`。
+
+## 3.8 Phase 3.7 Rot pre-sequence coalescing（已接）
+
+- `LsfCoalescingRuntime` 唯一注册 exact `ClientboundMoveEntityPacket.Rot` + CLIENTBOUND PLAY → ENTITY_ROTATION_SNAPSHOT；纯单测无 MC class 时为空 deny（真实 runtime load 时 size=1）。
+- `PacketEncoderMixin`/`LsfPacketPipeline` HEAD 记录 exact class candidate；`LsfFrameOutboundHandler` 从 encoded payload 构造 slotKey `entity:<id>:ground:<0|1>`，只把候选放入 `LsfPacketCoalescer` staging；flush 才分配 sequence。非候选先 flush pending；不同 entity/onGround 或 intervening 操作不合并；旧/新 ChannelPromise 聚合到最终帧。
+- `LsfPacketCoalescer` maxPendingFrames=1024 默认（可调），容量满新 append fail、同 tail replace 允许；handler=32 满先 flush。
+- 范围/限制：只影响 Rot 绝对角表现快照；不涵盖 Pos/PosRot 差分链；同 turn 内连续同槽才可合并，真实收益/实机合并证据仍待验证。

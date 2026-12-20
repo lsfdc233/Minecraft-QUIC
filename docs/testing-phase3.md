@@ -1,6 +1,6 @@
 # Phase 3 — 调度、背压、依赖与安全合并 测试记录（里程碑）
 
-> 状态：Phase 3 四块核心与 WDRR/背压 relay upload 已合并 main。**Phase 3.7（§9）已接 S0/S1/S2 hot 流因果链接线（单 dependency）与 relay 接收端 ordering（含真实 ServerboundSwing dependency 实机证据）**；pre-chain coalescing、多先决/epoch、严格 WDRR/高负载/多玩家/长时/性能验收仍未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
+> 状态：Phase 3 四块核心与 WDRR/背压 relay upload 已合并 main。**Phase 3.7（§9）已接 S0/S1/S2 hot 流因果链接线（单 dependency）与 relay 接收端 ordering（含真实 ServerboundSwing dependency 实机证据）；§10 已注册 exact ClientboundMoveEntityPacket.Rot 并接 pre-sequence staging/容量上限（真实合并机会待实机验证）**；多先决/epoch、严格 WDRR/高负载/多玩家/长时/性能验收仍未完成，不宣称 Phase 3 全量验收通过。online smoke 已在 §7 完成（非提权 PCL）。
 
 - 分支：`feature/phase-3-scheduler`；收尾复审 `c87a8be` 通过（无剩余 Blocker/High），之后仅再加 wrap 边界 `>=` 修复/测试与文档/证据，已合并 `main`（fast-forward 到 `46b5bd8`）；其后 writer stall watchdog 收尾提交 `a6408a7` 也已合并 main。
 - **最终 clean build（2026-12-21 00:54）**：`gradlew clean build --no-build-cache`，**162 tests / 31 suites，0 failures**；JAR `build/libs/lsf_quic-0.1.0-alpha.1.jar`，**9,730,944 bytes**，SHA-256 `C005367CC8B2D60E90897964D7E5EFDF8F1655FB6CF647CD83F35BF28D64AD1A`。
@@ -116,5 +116,15 @@
 - 测试新增（162→168）：router hot因果链（跨流相连、同流跳过、S3/S4不参与、29-bit溢出fail-closed）2；manager prime及跨流wait 2；relay 真实入站 dependency 等待后顺序 REALTIME→INTERACTION 1、未解依赖 timeout fail 1；更新旧“合法跨流dependency被拒”断言。全量 **168 tests / 31 suites / 0 failures**。
 - 实机（offline isolated Youer 25570, dev client `/3`）：quick join 后 W ~1s + left click（ServerboundSwingPacket→INTERACTION），pause-menu Disconnect；Youer 日志：`relay lsf-quic-multi-server-1 ended (clean): inboundOrderedFrames=160, inboundDependencyFrames=1`，group INTERACTION inFrames=1；client relay `ended (clean): inboundOrderedFrames=714, inboundDependencyFrames=0`。证据 `docs/evidence/phase3.7-dependency-wire-smoke.log` + `.png`。
 - 构建：初版实机用 dev JAR 9,733,760 / 35DA…5EF304；升级 hot链后全量测试通过、build JAR 9,733,888 / A88688F0A4B675411C8AA88A59816816561460CCE0B35BD4B4FFA79241BD5647（未 clean、待最终）；hot链版实机重跑待办（初版实机仅证明 S2→S1 单边试点）。
-- 边界：hot 流因果链（S0/S1/S2）已接并覆盖同 tick S0 先决；S3/S4 与 hot 流之间、epoch/chunk 等依赖仍未表达；不宣称端到端游戏结果完全安全。coalescing/registry 仍空；严格 WDRR/pressure/perf 未完成。
+- 边界：hot 流因果链（S0/S1/S2）已接并覆盖同 tick S0 先决；S3/S4 与 hot 流之间、epoch/chunk 等依赖仍未表达；不宣称端到端游戏结果完全安全。coalescing 见 §10；严格 WDRR/pressure/perf 未完成。
 - 注意：本轮运行 dev client/Youer 期间线上 25565 于01:38:20 shut down并由其 supervisor 自动重启，01:43:04 恢复 Done/当前监听 PID21700（非原 PID3688）；本轮未对线上 server 发 kill 指令，原因未完全确认。后续测试需避开内存/资源压力并监控其状态。
+
+## 10. Phase 3.7：真实 Packet coalescing（Rot）pre-sequence staging（2026-12-21 02:0x）
+
+- **唯一生产注册**：`LsfCoalescingRuntime.registry()` 精确注册 `ClientboundMoveEntityPacket.Rot` + CLIENTBOUND + PLAY → `ENTITY_ROTATION_SNAPSHOT`（size=1）；Pos/PosRot/ServerboundMovePlayer 不注册。MC class 在纯单测 classpath 不可用时 registry 为空，不启用（日志 WARN）；真实 runtime 由 `Class.forName` exact binary name 加载并注册（live 日志见下一轮）。
+- **pre-sequence staging**：`LsfFrameOutboundHandler` 在生成 Frame（分配 sequence）之前把 Rot 候选放进 `LsfPacketCoalescer<StagedWrite>`；slotKey 从编码 payload 解析 `entity:<id>:ground:<0|1>`（entityId VarInt + 2 angle bytes + onGround），不同实体/不同 onGround 不合并；非候选包先 flush pending 再发送，绝不跨 intervening 操作。合并后只分配一个 sequence（测试 seq2→下一帧3，无 gap）。
+- **promises**：被替换的旧写 promise 与新写 promise 在最终聚合帧完成后一起成功/失败；排空在 ctx executor 的下一turn执行（一遍 writeAndFlush 后事件循环批量内合并）；channel 关闭时失败 pending，不会挂 promise。
+- **容量**：`LsfPacketCoalescer` 默认 maxPendingFrames=1024（可构造覆写）；满时新 append 抛 IllegalStateException，但同 tail 替换仍允许。handler 容量32，满时先 flush 再重试，故不会无界。
+- **测试**：coalescer capacity 1；runtime registry shape 2；`LsfOutboundCoalescingTest` 3（同槽 seq2 合并且 seq3 接续；不同 entity/onGround 及 intervening S3 不合并保序；onGround 分槽）。全量 **174 tests / 33 suites / 0 failures**。
+- **边界**：登记只对 exact class；staging flush 在事件循环下一turn，只有同一turn内连续同槽 Rot 才可合并，真实游戏频率下收益小/未测得；**尚未有真实 Rot 合并实机证据（registry 初始化与 smoke 待最终 online 复跑）**；coalescing 不覆盖 epoch/重连清空（每 channel handler 独立，channel 结束自然失效；跨 reconnect 不会复用）。
+- build：JAR 9,742,738 bytes SHA-256 F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6（未 clean，174 tests）。

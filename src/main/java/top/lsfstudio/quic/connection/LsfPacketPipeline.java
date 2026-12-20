@@ -8,6 +8,7 @@ import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.game.ClientboundBundleDelimiterPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import top.lsfstudio.quic.protocol.v2.StreamType;
 import top.lsfstudio.quic.stream.LsfPacketClassifier;
 import org.slf4j.Logger;
@@ -50,16 +51,26 @@ public final class LsfPacketPipeline {
         }
         boolean delimiter = packet instanceof ClientboundBundleDelimiterPacket;
         StreamType classified = null;
+        LsfPacketClassifier.Direction lsfDirection = null;
+        LsfPacketClassifier.ProtocolState lsfState = null;
+        Class<?> coalescingClass = null;
         if (!delimiter) {
             try {
-                LsfPacketClassifier.ProtocolState protocolState =
-                        LsfPacketClassifier.ProtocolState.valueOf(state.name());
-                LsfPacketClassifier.Direction direction = flow == PacketFlow.CLIENTBOUND
+                lsfState = LsfPacketClassifier.ProtocolState.valueOf(state.name());
+                lsfDirection = flow == PacketFlow.CLIENTBOUND
                         ? LsfPacketClassifier.Direction.CLIENTBOUND
                         : LsfPacketClassifier.Direction.SERVERBOUND;
-                classified = LsfPacketClassifier.classify(protocolState, direction, packet.getClass());
+                classified = LsfPacketClassifier.classify(lsfState, lsfDirection, packet.getClass());
+                // Exact-class coalescing candidate: only ClientboundMoveEntityPacket.Rot in PLAY.
+                // The handler re-checks the class/direction/state against the semantic registry
+                // and builds slotKey from the encoded entityId + onGround (never class-name heuristics).
+                if (flow == PacketFlow.CLIENTBOUND && state == ConnectionProtocol.PLAY
+                        && packet.getClass() == ClientboundMoveEntityPacket.Rot.class) {
+                    coalescingClass = packet.getClass();
+                }
             } catch (RuntimeException e) {
                 classified = StreamType.CONTROL;
+                coalescingClass = null;
             }
         }
         if (packet.getClass().getName().endsWith("CustomPayloadPacket")) {
@@ -74,6 +85,7 @@ public final class LsfPacketPipeline {
             }
         }
         LsfOutboundRouting.recordSelection(channel, delimiter, classified);
+        LsfOutboundRouting.recordCoalescingCandidate(channel, coalescingClass, lsfDirection, lsfState);
     }
 
     /** Called at TAIL of Connection.channelActive, before any Login packet can be processed. */
