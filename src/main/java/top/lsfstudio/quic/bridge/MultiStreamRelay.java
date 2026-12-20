@@ -2,18 +2,24 @@ package top.lsfstudio.quic.bridge;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import top.lsfstudio.quic.backpressure.LsfBackpressureController;
+import top.lsfstudio.quic.backpressure.LsfFlowController;
+import top.lsfstudio.quic.backpressure.LsfQueuedFrame;
+import top.lsfstudio.quic.backpressure.LsfQueueManager;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.FrameCodec;
 import top.lsfstudio.quic.protocol.v2.FrameFormatException;
 import top.lsfstudio.quic.protocol.v2.FrameType;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.scheduler.LsfSchedulingPolicy;
+import top.lsfstudio.quic.scheduler.LsfStreamScheduler;
 import top.lsfstudio.quic.stream.FrameInputStream;
-import top.lsfstudio.quic.stream.FrameStreams;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.util.ArrayDeque;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.Objects;
@@ -22,17 +28,29 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Phase 2D frame-aware pump between ONE loopback Minecraft TCP socket and the five
- * logical QUIC streams of one session/group. The local socket still carries the
- * ordinary concatenated LSF Frame v2 byte stream produced/consumed by the Minecraft
- * pipeline adapters. Each QUIC stream keeps its own ordered byte stream; inbound frames
- * are written to the local socket atomically under one lock.
+ * Phase 2D/3 frame-aware pump between ONE loopback Minecraft TCP socket and the five logical
+ * QUIC streams of one session/group. The local socket still carries the ordinary concatenated
+ * LSF Frame v2 byte stream produced/consumed by the Minecraft pipeline adapters.
+ *
+ * <p>Phase 3 integration: the upload reader only decodes local frames and offers them to
+ * byte-bounded per-stream queues; it never blocks on a QUIC OutputStream. A scheduler thread
+ * chooses the next stream with LsfStreamScheduler (WDRR) and hands one queued frame to that
+ * stream's bounded mailbox. Each stream has its own writer thread, so a blocking Kwik send
+ * buffer on S4 cannot stop S0/S1 from progressing. LsfFlowController records mailbox pressure.
+ * Inbound QUIC readers still write to the local socket under one lock.</p>
+ *
+ * <p>2D teardown contract is preserved: local upload EOF is the clean initiator (drain all
+ * queued/writer frames, then FIN all five outputs); a peer-initiated teardown is clean only
+ * when all five FINs arrive within the grace window; a lone/short FIN fails the session.</p>
  */
 public final class MultiStreamRelay {
     private static final Logger LOGGER = LoggerFactory.getLogger("lsf_quic");
     private static final long RELAY_ERROR = 0x50L;
     /** A peer-initiated teardown sends five FINs; allow this bounded window for them to arrive together. */
     private static final long REMOTE_EOF_GRACE_MILLIS = 500L;
+    /** Bounded handoff buffer between the scheduler and one per-stream blocking writer. */
+    private static final int MAILBOX_MAX_FRAMES = 4;
+    private static final long MAILBOX_MAX_BYTES = 1024L * 1024L;
 
     private MultiStreamRelay() {
     }
@@ -41,7 +59,7 @@ public final class MultiStreamRelay {
      * @param local          loopback Minecraft TCP socket
      * @param remoteReaders  one FrameInputStream per StreamType (may contain handshake read-ahead)
      * @param remoteOutputs  one QUIC OutputStream per StreamType
-     * @param limits         ProtocolLimits for encoding forwarded frames
+     * @param limits         ProtocolLimits for encoding forwarded frames and queue bounds
      * @param remoteAbort    closes the QUIC connection/group to unblock readers; must be idempotent
      * @return true when a relay error closed the session (not a clean local EOF/disconnect)
      */
@@ -63,11 +81,14 @@ public final class MultiStreamRelay {
             outputs.put(type, Objects.requireNonNull(remoteOutputs.get(type), "output for " + type));
         }
         Runnable abort = remoteAbort == null ? () -> { } : remoteAbort;
+        final Object lock = new Object();
         AtomicBoolean failed = new AtomicBoolean(false);
         AtomicBoolean localEof = new AtomicBoolean(false);
+        AtomicBoolean localInputDone = new AtomicBoolean(false);
         AtomicInteger remoteEofCount = new AtomicInteger();
         AtomicBoolean remoteEofWatchdogStarted = new AtomicBoolean(false);
-        CountDownLatch finished = new CountDownLatch(1 + StreamType.values().length);
+        int threadCount = 1 + 1 + StreamType.values().length + StreamType.values().length; // upload + scheduler + 5 writers + 5 downloads
+        CountDownLatch finished = new CountDownLatch(threadCount);
         OutputStream localOut;
         try {
             localOut = local.getOutputStream();
@@ -77,17 +98,33 @@ public final class MultiStreamRelay {
             runQuietly(abort);
             return true;
         }
+
+        LsfQueueManager queues = new LsfQueueManager(limits, limits.maxStreamQueuedBytes(), limits.maxConnectionQueuedBytes());
+        LsfBackpressureController backpressure = new LsfBackpressureController(queues);
+        LsfFlowController flow = new LsfFlowController();
+        LsfStreamScheduler scheduler = new LsfStreamScheduler(LsfSchedulingPolicy.initial());
+        EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes = new EnumMap<>(StreamType.class);
+        EnumMap<StreamType, Long> mailboxBytes = new EnumMap<>(StreamType.class);
+        for (StreamType type : StreamType.values()) {
+            mailboxes.put(type, new ArrayDeque<>());
+            mailboxBytes.put(type, 0L);
+        }
+
         Runnable fail = () -> {
             if (failed.compareAndSet(false, true)) {
                 closeQuietly(local);
                 runQuietly(abort);
+                synchronized (lock) {
+                    lock.notifyAll();
+                }
             }
         };
 
+        // ---- Upload reader: local Frame v2 stream -> byte-bounded per-stream queues (never QUIC IO). ----
         Thread upload = Thread.ofPlatform().daemon().name(threadName + "-upload").unstarted(() -> {
             try {
                 FrameInputStream localIn = new FrameInputStream(local.getInputStream(), limits);
-                while (true) {
+                while (!failed.get()) {
                     Frame frame = localIn.readFrame();
                     if (frame == null) {
                         break;
@@ -96,20 +133,46 @@ public final class MultiStreamRelay {
                         throw new IOException("Multi-stream relay only forwards MINECRAFT_PACKET frames, got "
                                 + frame.frameType());
                     }
-                    OutputStream target = outputs.get(frame.streamType());
-                    FrameStreams.writeFrame(target, frame, limits);
-                    target.flush();
-                }
-                localEof.set(true);
-                // Local side finished: half-close every logical stream output (FIN), leaving
-                // the remote-to-local readers alive until the peer closes its side.
-                for (OutputStream target : outputs.values()) {
-                    try {
-                        target.close();
-                    } catch (IOException ignored) {
-                        // The peer/connection may already be closed; this is a cleanup path.
+                    LsfQueueManager.OfferResult result = queues.offer(frame);
+                    if (result != LsfQueueManager.OfferResult.ACCEPTED) {
+                        LOGGER.warn("LSF QUIC multi-stream relay {} outbound queue rejected {}: {}",
+                                threadName, frame.streamType(), result);
+                        throw new IOException("Outbound queue rejected frame: " + result);
+                    }
+                    synchronized (lock) {
+                        lock.notifyAll(); // wake the scheduler for the new queue head
+                        while (!failed.get()
+                                && (queues.queuedBytes(frame.streamType()) >= backpressure.perStreamHighWatermarkBytes()
+                                || queues.totalQueuedBytes() >= backpressure.totalHighWatermarkBytes())) {
+                            // Stop reading the loopback socket until writers drain below the high watermark;
+                            // this is cooperative backpressure to the Minecraft pipeline, not a silent drop.
+                            lock.wait(50L);
+                        }
                     }
                 }
+                localEof.set(true);
+                synchronized (lock) {
+                    localInputDone.set(true);
+                    lock.notifyAll();
+                    // Do not FIN any stream until every queued frame handed to a writer was written.
+                    while (!failed.get() && hasPendingOutbound(queues, mailboxes)) {
+                        lock.wait(50L);
+                    }
+                }
+                if (!failed.get()) {
+                    // Local side finished: half-close every logical stream output (FIN), leaving
+                    // the remote-to-local readers alive until the peer closes its side.
+                    for (OutputStream target : outputs.values()) {
+                        try {
+                            target.close();
+                        } catch (IOException ignored) {
+                            // The peer/connection may already be closed; this is a cleanup path.
+                        }
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                fail.run();
             } catch (Throwable t) {
                 LOGGER.warn("LSF QUIC multi-stream relay {} upload failed: {}", threadName, t.toString(), t);
                 fail.run();
@@ -118,6 +181,113 @@ public final class MultiStreamRelay {
             }
         });
 
+        // ---- Scheduler: WDRR selects the next stream among non-flow-blocked queues, then hands
+        // one pre-encoded frame to that stream's bounded mailbox. Writers own blocking IO. ----
+        Thread schedulerThread = Thread.ofPlatform().daemon().name(threadName + "-scheduler").unstarted(() -> {
+            try {
+                while (true) {
+                    synchronized (lock) {
+                        while (!failed.get()) {
+                            if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes)) {
+                                return;
+                            }
+                            EnumMap<StreamType, Integer> candidates = new EnumMap<>(StreamType.class);
+                            for (StreamType type : StreamType.values()) {
+                                if (!flow.isWritable(type)) {
+                                    continue;
+                                }
+                                int headSize = queues.headSize(type);
+                                if (headSize > 0) {
+                                    candidates.put(type, headSize);
+                                }
+                            }
+                            if (candidates.isEmpty()) {
+                                lock.wait(50L);
+                                continue;
+                            }
+                            StreamType selected = scheduler.next(candidates);
+                            if (selected == null) {
+                                lock.wait(50L);
+                                continue;
+                            }
+                            LsfQueuedFrame entry = queues.pollEntry(selected);
+                            if (entry == null) {
+                                continue;
+                            }
+                            mailboxes.get(selected).addLast(entry);
+                            mailboxBytes.put(selected, mailboxBytes.get(selected) + entry.wireSize());
+                            if (mailboxIsFull(mailboxes.get(selected), mailboxBytes.get(selected))) {
+                                flow.blockStream(selected);
+                            }
+                            lock.notifyAll(); // upload backpressure wait + selected writer mailbox wait
+                        }
+                        return; // failed
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                fail.run();
+            } catch (Throwable t) {
+                LOGGER.warn("LSF QUIC multi-stream relay {} scheduler failed: {}", threadName, t.toString(), t);
+                fail.run();
+            } finally {
+                finished.countDown();
+            }
+        });
+
+        // ---- One writer per stream: the only code that blocks writing that stream's QUIC output.
+        // The current frame stays counted in the mailbox until its write+flush completes, so
+        // upload cannot close outputs/FIN early and pendingOutbound stays exact. ----
+        Thread[] writers = new Thread[StreamType.values().length];
+        for (StreamType type : StreamType.values()) {
+            Thread writer = Thread.ofPlatform().daemon().name(threadName + "-writer-" + type.name().toLowerCase())
+                    .unstarted(() -> {
+                        try {
+                            while (true) {
+                                LsfQueuedFrame entry;
+                                synchronized (lock) {
+                                    while (mailboxes.get(type).isEmpty()) {
+                                        // After local EOF the scheduler may still need to move queued
+                                        // frames into this mailbox; only exit once ALL outbound work is gone.
+                                        if (failed.get() || (localInputDone.get()
+                                                && !hasPendingOutbound(queues, mailboxes))) {
+                                            return;
+                                        }
+                                        lock.wait(50L);
+                                    }
+                                    if (failed.get()) {
+                                        return;
+                                    }
+                                    entry = mailboxes.get(type).peekFirst();
+                                }
+                                OutputStream target = outputs.get(type);
+                                target.write(entry.wireBytes()); // blocking allowed for THIS stream only
+                                target.flush();
+                                synchronized (lock) {
+                                    mailboxes.get(type).pollFirst();
+                                    long remaining = mailboxBytes.get(type) - entry.wireSize();
+                                    mailboxBytes.put(type, remaining);
+                                    if (flow.isStreamBlocked(type) && !mailboxIsFull(mailboxes.get(type), remaining)) {
+                                        flow.unblockStream(type);
+                                    }
+                                    lock.notifyAll();
+                                }
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            fail.run();
+                        } catch (Throwable t) {
+                            LOGGER.warn("LSF QUIC multi-stream relay {} writer for {} failed: {}",
+                                    threadName, type, t.toString(), t);
+                            fail.run();
+                        } finally {
+                            finished.countDown();
+                        }
+                    });
+            writers[type.ordinal()] = writer;
+        }
+
+        // ---- Downloads: unchanged 2D ordering/teardown behavior for remote -> local frames. ----
         Thread[] downloads = new Thread[StreamType.values().length];
         for (StreamType type : StreamType.values()) {
             FrameInputStream reader = readers.get(type);
@@ -191,10 +361,14 @@ public final class MultiStreamRelay {
         }
 
         try {
-            upload.start();
+            schedulerThread.start();
+            for (Thread writer : writers) {
+                writer.start();
+            }
             for (Thread download : downloads) {
                 download.start();
             }
+            upload.start();
             finished.await();
             if (localEof.get() && !failed.get()) {
                 try {
@@ -211,6 +385,24 @@ public final class MultiStreamRelay {
             fail.run();
             return true;
         }
+    }
+
+    private static boolean mailboxIsFull(ArrayDeque<LsfQueuedFrame> mailbox, long bytes) {
+        return mailbox.size() >= MAILBOX_MAX_FRAMES || bytes >= MAILBOX_MAX_BYTES;
+    }
+
+    /** Caller must hold the relay lock while checking/waiting on the outbound drain state. */
+    private static boolean hasPendingOutbound(LsfQueueManager queues,
+                                              EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes) {
+        if (!queues.isEmpty()) {
+            return true;
+        }
+        for (ArrayDeque<LsfQueuedFrame> mailbox : mailboxes.values()) {
+            if (!mailbox.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void closeQuietly(Socket socket) {

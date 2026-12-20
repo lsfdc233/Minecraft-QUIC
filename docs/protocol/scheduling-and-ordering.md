@@ -29,16 +29,19 @@
 
 性质：权重决定每 round 的字节预算比例；小帧按字节公平分配；大帧可在多轮积累后或以负 deficit 发一帧；任何非空低优先级队列不会永久饥饿。预算字节 ≠ 线速保证，QUIC 共享拥塞/流控与网络本身仍决定实际吞吐（Phase 3 只做发送机会选择与队列上界）。
 
-### 2.3 接入点（后续切片）
-- `MultiStreamRelay` 的 upload 不应直接阻塞写：读线程只负责解析本地 Frame 并按 StreamType 投递到五条**有界字节队列**；每条 stream 一个 writer（或统一的非阻塞 writer 选择）从 scheduler 取下一队首，写入对应 Kwik OutputStream。确保 S4 背压不会阻止继续读取本地的 S0/S1 帧。
-- 接收端仍维持 2D 策略：coordinated five-FIN clean；单流提前 EOF 在 grace 内不全 → fail；依赖/顺序策略在见 §4。
+### 2.3 接入点（3.3b 已接入 `MultiStreamRelay`）
+- upload 读线程现在只解析本地 Frame 并 `offer` 到五条字节有界队列，不再写 QUIC；硬限拒绝会关闭会话（不丢帧）。
+- scheduler 线程用 `LsfStreamScheduler` 从非 flow-blocked 的非空队列中选 stream，将已预编码的 `LsfQueuedFrame` 交给该 stream 的**有界 mailbox**（最多 4 帧 / 1 MiB）；每个 stream 各有一个 writer 线程做阻塞 `write+flush`。mailbox 达上限时对 `LsfFlowController` 标记该 stream blocked，writer 消费后解除，因此一个 stream 的 Kwik 写阻塞不会挡住其他 stream 的 scheduler 准入。
+- upload 在每流/总队列达到 75% 高水位时暂停读取本地 socket（合作式 TCP 背压，待 writer drain 后由同一 lock 唤醒）；`poll`/writer 成功完成后才允许 early FIN。
+- 2D teardown 仍保持：本地 EOF 是 clean initiator（必须等 queues+mailboxes 全空再 FIN 五个输出）；对端协调五流 FIN 在 500ms grace 内 clean；单流/部分 FIN 超时或异常 → fail。
+- **边界**：这是 WDRR 的准入/交接调度，不是严格线速调度：五个 writer 可以同时在不同 Kwik stream 上写，实际 wire interleaving 仍受 Kwik SendBuffer/拥塞控制影响。mailbox 容量、暂停门限和调度 weights 仍需实机/压力调优；目前没有实机或吞吐证据。接收端 ordering/coalescing 仍未接入。
 
 ## 3. Backpressure / 队列（3.3）
 
 - `LsfQueueManager`（3.3 纯核心已实现）：五条 per-stream 队列；按**编码后 wire bytes** 计并保留帧数/age 诊断。默认草案每流 4 MiB、总 16 MiB（constructor 可配，要求 total ≥ per-stream；5 条流共享总预算）；`offer` 在超限时返回 REJECTED_FRAME_TOO_LARGE / REJECTED_STREAM_LIMIT / REJECTED_TOTAL_LIMIT 且不修改队列；不静默丢弃。
 - `LsfBackpressureController`（3.3 纯核心已实现）：`evaluate(type, frameBytes)` 返回 ACCEPT / DELAY / REJECT；默认高水位为硬上限 75%（可配比例），高于等于高水位或连接不可写→DELAY，投影超硬限或单帧超限→REJECT；调用者不得丢数据。
 - `LsfFlowController`（3.3 纯核心已实现）：连接 writable + 每 Stream blocked 状态（`blockStream`/`unblockStream`/`isWritable`）；writer 写阻塞/连接 `MAX_DATA` 受限时暂缓该 stream，不阻塞其他 stream。pending/等待/过期由 `LsfQueueManager` 的 `totalQueuedBytes`/`oldestAgeNanos` 提供。
-- 默认 4 MiB/流、16 MiB/总连接是工程草案（并不是 QUIC 窗口值）；实机调优前不要当性能承诺。**目前只到纯核心**：尚未接入 `MultiStreamRelay`/writer 循环，故不能声称背压已在实机生效。
+- 默认 4 MiB/流、16 MiB/总连接是工程草案（并不是 QUIC 窗口值；`MultiStreamRelay` 当前使用 `ProtocolLimits.maxStreamQueuedBytes/maxConnectionQueuedBytes`）；实机调优前不要当性能承诺。`MultiStreamRelay` 现已用这些高水位暂停 upload 读取，并在 `offer` 硬限拒绝时关闭会话；mailbox 1 MiB/4 帧的 flow-block 已接线。**`LsfBackpressureController.evaluate` 的 ACCEPT/DELAY/REJECT 纯决策接口尚无线上调用者**（上传只用其高水位 getter）；未做实机压力验证。
 
 ## 4. Sequence 与 Dependency（3.4，已交付纯核心）
 
@@ -101,12 +104,13 @@
 
 - 目标：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验、跨 Stream 依赖正常、高负载游戏状态一致。
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
-- 当前阶段实现只到 WDRR + 队列/背压/flow 纯核心；尚未接到 MultiStreamRelay/QUIC IO，**不能宣称性能/公平性或背压在实机已达成**。
+- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、接收端 ordering/coalescing、连续 MAX_DATA 事件或实机/长时/多玩家验证。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。
 
 ## 7. 已交付纯核心（3.2 + 3.3 + 3.4 + 3.5，2026-12-20 晚）
 
 - **3.2 调度**：`top.lsfstudio.quic.scheduler.LsfSchedulingPolicy`、`LsfDeficitState`、`LsfScheduler`、`LsfStreamScheduler` 纯 Java 核心；7 个单测覆盖默认权重、每权重字节预算、多帧轮转、单活跃大帧进度、低优先级不饥饿、空队列复位、reset。
 - **3.3 队列/背压/flow 核心**：`top.lsfstudio.quic.backpressure.LsfQueuedFrame`、`LsfQueueManager`（4 MiB/流、16 MiB/总草案默认；encode-on-offer；按字节计数/限额）、`LsfBackpressureController`（高水位 75%）、`LsfFlowController`（连接+单流 writable/blocked）；9 个单测覆盖 FIFO/字节释放、每流/总超限拒绝不改状态、超大帧拒绝、水位 DELAY、硬限 REJECT、不可写 DELAY、flow 状态、clear/age。
-- 尚未接入 `MultiStreamRelay` 的 reader/writer、Kwik 写阻塞与连接 MAX_DATA 事件；下一接线任务需把本地 reader 改为非阻塞投递到五条队列，避免 S4 写阻塞挡住 S0/S1；并接入 `LsfScheduler` 选流、按 `LsfFlowController` 暂停阻塞流、对 REJECT/入队失败关闭会话（不得静默丢包）。
+- **3.3b 接线（本轮）**：`MultiStreamRelay.pump` 的 upload 已改成 queue-only reader（高水位 75% 合作式暂停、硬限拒绝关会话）；scheduler 线程用 WDRR 选择非 blocked 队首；每 stream 独立 writer；mailbox 4 帧/1 MiB 满则 flow.block，写完后解除；本地 EOF 先等 queues+mailboxes 全空再关闭五个输出，writer 仅当 localInputDone 且全局 outbound 清零才退出（避免 EOF 期间 scheduler 还没交接完就退出 writer 的竞态）。新增 relay 测试：BULK writer 被人为阻塞时 REALTIME 仍能被写出并读到；本地 EOF + BULK 仍阻塞时排队的 REALTIME 也能在解除后写完且 teardown clean。既有 3 个 2D teardown 测试仍通过。
+- **未接入/未验证**：没有使用 Kwik 非阻塞 API 或真实 MAX_DATA/可写事件；每 stream writer 并行写，WDRR 只是准入/交接顺序（非严格线速）；无实机、长时间、多玩家、单流大量积压或高丢包验证；接收端 ordering/coalescing 与 sender dependency 仍未接线上。
 - **3.4 补充**：`top.lsfstudio.quic.ordering.LsfFrameRef`、`LsfSequenceTracker`、`LsfDependencyTracker`、`LsfPacketOrderingManager<T>` 纯核心与 17 个单测；不在线上路径，未改 Frame wire/sender dependency。
 - **3.5 补充**：`top.lsfstudio.quic.coalescing.LsfPacketSemantics`、`LsfPacketDescriptor`、`LsfPacketSemanticRegistry`、`LsfCoalescingPolicy`、`LsfPendingPacket<T>`、`LsfPacketCoalescer<T>` 纯核心与 10 个单测；registry 无生产注册，未接线上 staging/sequence。

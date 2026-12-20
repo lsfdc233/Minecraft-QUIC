@@ -2,6 +2,9 @@ package top.lsfstudio.quic.bridge;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import top.lsfstudio.quic.protocol.v2.Frame;
+import top.lsfstudio.quic.protocol.v2.FrameCodec;
+import top.lsfstudio.quic.protocol.v2.FrameType;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamType;
 import top.lsfstudio.quic.stream.FrameInputStream;
@@ -23,7 +26,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Pure-Java relay tests using piped remote streams and a loopback socket pair. */
@@ -86,6 +92,117 @@ class MultiStreamRelayTest {
             try { localPeer.close(); } catch (IOException ignored) { }
             try { localRelay.close(); } catch (IOException ignored) { }
             try { serverSocket.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void blockedBulkWriterDoesNotPreventRealtimeFramesFromBeingSent() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            CountDownLatch bulkWriteEntered = new CountDownLatch(1);
+            CountDownLatch releaseBulk = new CountDownLatch(1);
+            OutputStream originalBulk = fixture.relayOutputs.get(StreamType.BULK);
+            fixture.relayOutputs.put(StreamType.BULK, new OutputStream() {
+                private final AtomicBoolean firstWrite = new AtomicBoolean(true);
+
+                @Override
+                public void write(int b) throws IOException {
+                    write(new byte[]{(byte) b}, 0, 1);
+                }
+
+                @Override
+                public void write(byte[] bytes, int offset, int length) throws IOException {
+                    if (firstWrite.compareAndSet(true, false)) {
+                        bulkWriteEntered.countDown();
+                        try {
+                            releaseBulk.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted while simulating blocked BULK writer", e);
+                        }
+                    }
+                    originalBulk.write(bytes, offset, length);
+                }
+
+                @Override
+                public void flush() throws IOException {
+                    originalBulk.flush();
+                }
+
+                @Override
+                public void close() throws IOException {
+                    originalBulk.close();
+                }
+            });
+
+            ExecutorService pumpExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "relay-test-pump-caller-hol");
+                thread.setDaemon(true);
+                return thread;
+            });
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
+                        fixture.abortAction(), "relay-test-hol"));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                Frame bulkFrame = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                        StreamType.BULK.defaultPriority(), 2L, 0L, 0, new byte[]{1, 2, 3, 4});
+                localOut.write(FrameCodec.encode(bulkFrame, LIMITS));
+                localOut.flush();
+                assertTrue(bulkWriteEntered.await(5, TimeUnit.SECONDS),
+                        "BULK writer must reach the blocking output before we send REALTIME");
+
+                byte[] realtimePayload = new byte[]{9, 8, 7, 6, 5};
+                Frame realtimeFrame = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.REALTIME,
+                        StreamType.REALTIME.defaultPriority(), 2L, 0L, 0, realtimePayload);
+                localOut.write(FrameCodec.encode(realtimeFrame, LIMITS));
+                localOut.flush();
+
+                // With a single blocking upload thread, this byte could never be read while BULK.write blocks.
+                PipedInputStream realtimePeerIn = fixture.peerInputs.get(StreamType.REALTIME);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (realtimePeerIn.available() <= 0 && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertTrue(realtimePeerIn.available() > 0,
+                        "REALTIME must be written by its own writer while BULK is blocked");
+                FrameInputStream realtimeInput = new FrameInputStream(realtimePeerIn, LIMITS);
+                Frame received = realtimeInput.readFrame();
+                assertNotNull(received);
+                assertEquals(StreamType.REALTIME, received.streamType());
+                assertArrayEquals(realtimePayload, received.payload());
+                assertFalse(result.isDone(), "blocked BULK writer should not kill a healthy session");
+                assertFalse(fixture.remoteAborted.get());
+
+                // Queue another REALTIME frame and close the local input while BULK is still blocked.
+                // The relay must not exit writers or FIN early while queued/mailed work remains.
+                byte[] secondRealtimePayload = new byte[]{3, 2, 1};
+                Frame secondRealtime = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.REALTIME,
+                        StreamType.REALTIME.defaultPriority(), 3L, 0L, 0, secondRealtimePayload);
+                localOut.write(FrameCodec.encode(secondRealtime, LIMITS));
+                localOut.flush();
+                fixture.localPeer.shutdownOutput();
+                Thread.sleep(100);
+                releaseBulk.countDown();
+                long secondDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (realtimePeerIn.available() <= 0 && System.nanoTime() < secondDeadline) {
+                    Thread.sleep(10);
+                }
+                assertTrue(realtimePeerIn.available() > 0,
+                        "a REALTIME frame queued before local EOF must still be written after BULK unblocks");
+                Frame secondReceived = realtimeInput.readFrame();
+                assertNotNull(secondReceived);
+                assertEquals(StreamType.REALTIME, secondReceived.streamType());
+                assertArrayEquals(secondRealtimePayload, secondReceived.payload());
+
+                for (PipedOutputStream remoteWriter : fixture.remoteWriters.values()) {
+                    remoteWriter.close();
+                }
+                assertFalse(result.get(5, TimeUnit.SECONDS), "clean teardown should remain clean after queued sends");
+            } finally {
+                releaseBulk.countDown();
+                pumpExecutor.shutdownNow();
+            }
         }
     }
 
