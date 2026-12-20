@@ -3,10 +3,29 @@ package top.lsfstudio.quic.transport;
 import tech.kwik.core.QuicClientConnection;
 import tech.kwik.core.QuicStream;
 
+import top.lsfstudio.quic.protocol.QuicProtocol;
+import top.lsfstudio.quic.protocol.v2.Frame;
+import top.lsfstudio.quic.protocol.v2.FrameType;
+import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
+import top.lsfstudio.quic.protocol.v2.StreamInit;
+import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.stream.FrameInputStream;
+import top.lsfstudio.quic.stream.FrameStreams;
+import top.lsfstudio.quic.stream.LsfStreamManager;
+
 import java.io.IOException;
 import java.net.ConnectException;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Static entry point for opening one authenticated raw-QUIC session.
@@ -51,25 +70,114 @@ public final class QuicClientTransport {
         PinnedTrustManager trustManager = new PinnedTrustManager(pin);
         QuicClientConnection connection = null;
         try {
-            QuicClientConnection.Builder builder = QuicClientConnection.newBuilder()
-                    .host(targetHost)
-                    .port(port)
-                    .applicationProtocol(options.alpn())
-                    .connectTimeout(options.connectTimeout())
-                    .maxIdleTimeout(options.idleTimeout())
-                    .maxOpenPeerInitiatedBidirectionalStreams(options.maxPeerInitiatedBidirectionalStreams())
-                    .maxOpenPeerInitiatedUnidirectionalStreams(options.maxPeerInitiatedUnidirectionalStreams())
-                    .customTrustManager(trustManager)
-                    // Identity is the explicitly configured certificate pin (方案.md §13.1 allowed).
-                    // Do NOT disable certificate checking; only DNS/CN matching is not applicable.
-                    .noServerHostnameVerification();
-            if (options.preferIpv4()) {
-                builder = builder.preferIPv4();
-            }
-            connection = builder.build();
-            connection.connect();
+            connection = openConnection(targetHost, port, options, trustManager);
             QuicStream stream = connection.createStream(true);
             return new QuicClientSession(connection, stream);
+        } catch (IOException e) {
+            closeQuietly(connection);
+            throw classifyFailure(targetHost, port, e, trustManager);
+        } catch (RuntimeException e) {
+            closeQuietly(connection);
+            throw e;
+        }
+    }
+
+    private static QuicClientConnection openConnection(String targetHost, int port, QuicClientOptions options,
+                                                         PinnedTrustManager trustManager) throws IOException {
+        QuicClientConnection.Builder builder = QuicClientConnection.newBuilder()
+                .host(targetHost)
+                .port(port)
+                .applicationProtocol(options.alpn())
+                .connectTimeout(options.connectTimeout())
+                .maxIdleTimeout(options.idleTimeout())
+                .maxOpenPeerInitiatedBidirectionalStreams(options.maxPeerInitiatedBidirectionalStreams())
+                .maxOpenPeerInitiatedUnidirectionalStreams(options.maxPeerInitiatedUnidirectionalStreams())
+                .customTrustManager(trustManager)
+                // Identity is the explicitly configured certificate pin (方案.md §13.1 allowed).
+                // Do NOT disable certificate checking; only DNS/CN matching is not applicable.
+                .noServerHostnameVerification();
+        if (options.preferIpv4()) {
+            builder = builder.preferIPv4();
+        }
+        QuicClientConnection connection = builder.build();
+        connection.connect();
+        return connection;
+    }
+
+    private static final SecureRandom NONCE_RANDOM = new SecureRandom();
+
+    /**
+     * Phase 2D: opens a QUIC connection with the caller-selected multi-stream ALPN and
+     * explicitly initializes all five client-initiated bidirectional streams before
+     * returning. Every stream gets a StreamInit REQUEST using the same 16-byte
+     * connection nonce and must receive a matching ACCEPT (sequence 1 in the server
+     * direction) before the session is returned. No Minecraft Login byte can be sent
+     * before this method returns.
+     *
+     * <p>{@code options.alpn()} must be {@link QuicProtocol#ALPN_MULTI_STREAM_V2}. The
+     * ordinary single-stream connect path above is unchanged.</p>
+     */
+    public static QuicMultiStreamSession connectMultiStream(String host, int port, CertificatePin pin,
+                                                             QuicClientOptions options, ProtocolLimits limits,
+                                                             Duration initTimeout) throws QuicTransportException {
+        Objects.requireNonNull(pin, "pin");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(limits, "limits");
+        Objects.requireNonNull(initTimeout, "initTimeout");
+        if (initTimeout.isZero() || initTimeout.isNegative()) {
+            throw new IllegalArgumentException("initTimeout must be positive");
+        }
+        if (!QuicProtocol.ALPN_MULTI_STREAM_V2.equals(options.alpn())) {
+            throw new IllegalArgumentException("connectMultiStream requires ALPN " + QuicProtocol.ALPN_MULTI_STREAM_V2);
+        }
+        String targetHost = requireHost(host);
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException("Port must be in 1..65535, got " + port);
+        }
+        if (!pin.appliesTo(targetHost, port)) {
+            throw new QuicSecurityException(SecurityFailureReason.PIN_SCOPE_MISMATCH,
+                    "Certificate pin is scoped to " + pin.boundHost() + ":" + pin.boundPort()
+                            + " and cannot be used for " + targetHost + ":" + port);
+        }
+
+        PinnedTrustManager trustManager = new PinnedTrustManager(pin);
+        QuicClientConnection connection = null;
+        ExecutorService initExecutor = null;
+        try {
+            connection = openConnection(targetHost, port, options, trustManager);
+            final QuicClientConnection connected = connection;
+            initExecutor = Executors.newSingleThreadExecutor(r ->
+                    Thread.ofVirtual().name("lsf-quic-multi-init").unstarted(r));
+            Future<QuicMultiStreamSession> initialization =
+                    initExecutor.submit(() -> initializeMultiStream(connected, limits));
+            try {
+                return initialization.get(initTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException timeout) {
+                closeQuietly(connection);
+                initialization.cancel(true);
+                throw new QuicUnavailableException("Phase 2D StreamInit on " + targetHost + ":" + port
+                        + " timed out after " + initTimeout.toMillis() + " ms", timeout);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                closeQuietly(connection);
+                initialization.cancel(true);
+                throw new QuicUnavailableException("Interrupted while initializing multi-stream session to "
+                        + targetHost + ":" + port, interrupted);
+            } catch (ExecutionException failed) {
+                closeQuietly(connection);
+                Throwable cause = failed.getCause();
+                if (cause instanceof QuicTransportException qte) {
+                    throw qte;
+                }
+                if (cause instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                if (cause instanceof Error error) {
+                    throw error;
+                }
+                throw new QuicUnavailableException("Phase 2D multi-stream initialization failed on "
+                        + targetHost + ":" + port + ": " + cause, cause);
+            }
         } catch (QuicTransportException e) {
             closeQuietly(connection);
             throw e;
@@ -78,6 +186,48 @@ public final class QuicClientTransport {
             throw classifyFailure(targetHost, port, e, trustManager);
         } catch (RuntimeException e) {
             closeQuietly(connection);
+            throw e;
+        } finally {
+            if (initExecutor != null) {
+                initExecutor.shutdownNow();
+            }
+        }
+    }
+
+    private static QuicMultiStreamSession initializeMultiStream(QuicClientConnection connection, ProtocolLimits limits)
+            throws IOException {
+        byte[] nonce = new byte[StreamInit.NONCE_SIZE];
+        NONCE_RANDOM.nextBytes(nonce);
+        LsfStreamManager manager = new LsfStreamManager(LsfStreamManager.Role.CLIENT, nonce, limits);
+        EnumMap<StreamType, QuicStream> streams = new EnumMap<>(StreamType.class);
+        EnumMap<StreamType, FrameInputStream> inputs = new EnumMap<>(StreamType.class);
+        try {
+            for (StreamType type : StreamType.values()) {
+                // Serial creation keeps stream IDs deterministic (0,4,8,12,16) only for diagnostics;
+                // binding is the explicit StreamInit below, never the numeric ID.
+                QuicStream stream = connection.createStream(true);
+                streams.put(type, stream);
+                FrameInputStream reader = new FrameInputStream(stream.getInputStream(), limits);
+                inputs.put(type, reader);
+                Frame request = manager.beginClientStream(type);
+                FrameStreams.writeFrameAndFlush(stream.getOutputStream(), request, limits);
+                Frame response = reader.readRequired();
+                if (response.frameType() != top.lsfstudio.quic.protocol.v2.FrameType.HANDSHAKE) {
+                    throw new IOException("Expected StreamInit HANDSHAKE response on " + type
+                            + ", got " + response.frameType());
+                }
+                boolean accepted = manager.acceptServerResponse(type, response);
+                if (!accepted) {
+                    throw new IOException("Server rejected StreamInit for " + type + ": "
+                            + StreamInit.decodeFromFrame(response).status());
+                }
+            }
+            if (!manager.isReady()) {
+                throw new IOException("Stream manager is not READY after five accepts");
+            }
+            return new QuicMultiStreamSession(connection, streams, inputs, manager, limits);
+        } catch (IOException | RuntimeException e) {
+            manager.close();
             throw e;
         }
     }
