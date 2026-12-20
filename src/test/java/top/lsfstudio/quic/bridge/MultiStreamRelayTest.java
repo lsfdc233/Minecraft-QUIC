@@ -17,6 +17,7 @@ import java.io.PipedOutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.time.Duration;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -301,6 +302,75 @@ class MultiStreamRelayTest {
                 assertFalse(result.get(10, TimeUnit.SECONDS));
             } finally {
                 releaseBulk.countDown();
+                pumpExecutor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void stalledWriterTimesOutFailsSessionAndInvokesRemoteAbort() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            CountDownLatch writeEntered = new CountDownLatch(1);
+            CountDownLatch releaseWrite = new CountDownLatch(1);
+            OutputStream originalBulk = fixture.relayOutputs.get(StreamType.BULK);
+            fixture.relayOutputs.put(StreamType.BULK, new OutputStream() {
+                private final AtomicBoolean firstWrite = new AtomicBoolean(true);
+
+                @Override
+                public void write(int b) throws IOException {
+                    write(new byte[]{(byte) b}, 0, 1);
+                }
+
+                @Override
+                public void write(byte[] bytes, int offset, int length) throws IOException {
+                    if (firstWrite.compareAndSet(true, false)) {
+                        writeEntered.countDown();
+                        try {
+                            releaseWrite.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted stalled writer", e);
+                        }
+                    }
+                    originalBulk.write(bytes, offset, length);
+                }
+
+                @Override
+                public void flush() throws IOException {
+                    originalBulk.flush();
+                }
+
+                @Override
+                public void close() throws IOException {
+                    originalBulk.close();
+                }
+            });
+            Runnable baseAbort = fixture.abortAction();
+            Runnable abortUnblockingWriter = () -> {
+                releaseWrite.countDown(); // contract: remoteAbort must also unblock a blocked writer
+                baseAbort.run();
+            };
+            ExecutorService pumpExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "relay-test-pump-caller-stall");
+                thread.setDaemon(true);
+                return thread;
+            });
+            try {
+                Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
+                        fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
+                        abortUnblockingWriter, "relay-test-stall", Duration.ofMillis(250)));
+                OutputStream localOut = fixture.localPeer.getOutputStream();
+                Frame bulkFrame = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                        StreamType.BULK.defaultPriority(), 2L, 0L, 0, new byte[]{1, 2, 3});
+                localOut.write(FrameCodec.encode(bulkFrame, LIMITS));
+                localOut.flush();
+                assertTrue(writeEntered.await(5, TimeUnit.SECONDS));
+                assertTrue(result.get(5, TimeUnit.SECONDS),
+                        "a writer stuck beyond the stall timeout must fail the session instead of hanging");
+                assertTrue(fixture.remoteAborted.get(), "stall timeout must invoke remoteAbort");
+            } finally {
+                releaseWrite.countDown();
                 pumpExecutor.shutdownNow();
             }
         }

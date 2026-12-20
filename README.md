@@ -51,8 +51,8 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 产物：`build/libs/lsf_quic-0.1.0-alpha.1.jar`（约 9.6 MB，内含 Kwik、agent15、hkdf、siphash 与 BouncyCastle 的嵌套 JAR）。
 
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
-- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**161 个 JUnit 测试全部通过**（31 个测试类；Phase 2D 的 90 个 + Phase 3 新增 71 个：WDRR 7、队列/背压/flow 9、Sequence/Dependency/Ordering 21、Coalescing 10、relay 3、Disconnect/lifecycle 4、Phase 2D residual 17；纯状态机/编解码单测 + 本地 loopback/transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
-- 最终 Phase 3 clean build：**JAR 9,729,696 bytes，SHA-256 `A4A20F9CB33A933BE544A577FA0F774608436AEF7DF89C2A1C4ED4374D89C18C`**（2026-12-21 00:49，161 tests）。
+- 完整测试命令：`.\gradlew.bat test`。最新 `build`：**162 个 JUnit 测试全部通过**（31 个测试类；Phase 2D 的 90 个 + Phase 3 新增 72 个：WDRR 7、队列/背压/flow 9、Sequence/Dependency/Ordering 21、Coalescing 10、relay 4、Disconnect/lifecycle 4、Phase 2D residual 17；纯状态机/编解码单测 + 本地 loopback/transport integration）。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。
+- 最终 Phase 3 clean build：**JAR 9,730,944 bytes，SHA-256 `C005367CC8B2D60E90897964D7E5EFDF8F1655FB6CF647CD83F35BF28D64AD1A`**（2026-12-21 00:54，162 tests）。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
 ### 安装与配置 pin

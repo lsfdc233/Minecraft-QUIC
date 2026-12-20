@@ -19,6 +19,7 @@ import top.lsfstudio.quic.stream.FrameInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.EnumMap;
 import java.util.Map;
@@ -51,6 +52,8 @@ public final class MultiStreamRelay {
     /** Bounded handoff buffer between the scheduler and one per-stream blocking writer. */
     private static final int MAILBOX_MAX_FRAMES = 4;
     private static final long MAILBOX_MAX_BYTES = 1024L * 1024L;
+    /** A writer stuck in OutputStream.write/flush longer than this fails the session. */
+    private static final Duration DEFAULT_WRITER_STALL_TIMEOUT = Duration.ofSeconds(30);
 
     private MultiStreamRelay() {
     }
@@ -61,7 +64,9 @@ public final class MultiStreamRelay {
      * @param remoteOutputs  one QUIC OutputStream per StreamType
      * @param limits         ProtocolLimits for encoding forwarded frames and queue bounds
      * @param remoteAbort    closes the QUIC connection/group to unblock readers AND any blocked writer;
-     *                       must be idempotent (a permanently blocked writer has no built-in timeout)
+     *                       must be idempotent. A writer stalled beyond the stall timeout fails the
+     *                       session through this abort path (default 30 s, package-private override
+     *                       exists for deterministic tests).
      * @return true when a relay error closed the session (not a clean local EOF/disconnect)
      */
     public static boolean pump(Socket local,
@@ -70,11 +75,28 @@ public final class MultiStreamRelay {
                                ProtocolLimits limits,
                                Runnable remoteAbort,
                                String threadName) {
+        return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
+                DEFAULT_WRITER_STALL_TIMEOUT);
+    }
+
+    /** Package-private overload allowing deterministic short writer-stall timeout tests. */
+    static boolean pump(Socket local,
+                        Map<StreamType, FrameInputStream> remoteReaders,
+                        Map<StreamType, OutputStream> remoteOutputs,
+                        ProtocolLimits limits,
+                        Runnable remoteAbort,
+                        String threadName,
+                        Duration writerStallTimeout) {
         Objects.requireNonNull(local, "local");
         Objects.requireNonNull(remoteReaders, "remoteReaders");
         Objects.requireNonNull(remoteOutputs, "remoteOutputs");
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(threadName, "threadName");
+        Objects.requireNonNull(writerStallTimeout, "writerStallTimeout");
+        if (writerStallTimeout.isZero() || writerStallTimeout.isNegative()) {
+            throw new IllegalArgumentException("writerStallTimeout must be positive");
+        }
+        long writerStallNanos = writerStallTimeout.toNanos();
         EnumMap<StreamType, FrameInputStream> readers = new EnumMap<>(StreamType.class);
         EnumMap<StreamType, OutputStream> outputs = new EnumMap<>(StreamType.class);
         for (StreamType type : StreamType.values()) {
@@ -88,7 +110,7 @@ public final class MultiStreamRelay {
         AtomicBoolean localInputDone = new AtomicBoolean(false);
         AtomicInteger remoteEofCount = new AtomicInteger();
         AtomicBoolean remoteEofWatchdogStarted = new AtomicBoolean(false);
-        int threadCount = 1 + 1 + StreamType.values().length + StreamType.values().length; // upload + scheduler + 5 writers + 5 downloads
+        int threadCount = 1 + 1 + 1 + StreamType.values().length + StreamType.values().length; // upload + scheduler + stall watchdog + 5 writers + 5 downloads
         CountDownLatch finished = new CountDownLatch(threadCount);
         OutputStream localOut;
         try {
@@ -111,9 +133,11 @@ public final class MultiStreamRelay {
         LsfStreamScheduler scheduler = new LsfStreamScheduler(LsfSchedulingPolicy.initial());
         EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes = new EnumMap<>(StreamType.class);
         EnumMap<StreamType, Long> mailboxBytes = new EnumMap<>(StreamType.class);
+        EnumMap<StreamType, Long> writeStartedNanos = new EnumMap<>(StreamType.class);
         for (StreamType type : StreamType.values()) {
             mailboxes.put(type, new ArrayDeque<>());
             mailboxBytes.put(type, 0L);
+            writeStartedNanos.put(type, 0L);
         }
 
         Runnable fail = () -> {
@@ -265,11 +289,13 @@ public final class MultiStreamRelay {
                                         return;
                                     }
                                     entry = mailboxes.get(type).peekFirst();
+                                    writeStartedNanos.put(type, System.nanoTime());
                                 }
                                 OutputStream target = outputs.get(type);
                                 target.write(entry.wireBytes()); // blocking allowed for THIS stream only
                                 target.flush();
                                 synchronized (lock) {
+                                    writeStartedNanos.put(type, 0L);
                                     mailboxes.get(type).pollFirst();
                                     long remaining = mailboxBytes.get(type) - entry.wireSize();
                                     mailboxBytes.put(type, remaining);
@@ -379,7 +405,53 @@ public final class MultiStreamRelay {
             downloads[type.ordinal()] = download;
         }
 
+        // ---- Writer stall watchdog: a blocked Kwik OutputStream must not hang the session forever. ----
+        Thread stallWatchdog = Thread.ofPlatform().daemon().name(threadName + "-writer-watchdog").unstarted(() -> {
+            try {
+                while (true) {
+                    synchronized (lock) {
+                        while (!failed.get()) {
+                            long now = System.nanoTime();
+                            StreamType stalled = null;
+                            long longest = 0L;
+                            for (StreamType type : StreamType.values()) {
+                                long started = writeStartedNanos.get(type);
+                                if (started == 0L) {
+                                    continue;
+                                }
+                                long elapsed = now - started;
+                                if (elapsed >= writerStallNanos && elapsed > longest) {
+                                    longest = elapsed;
+                                    stalled = type;
+                                }
+                            }
+                            if (stalled != null) {
+                                LOGGER.warn("LSF QUIC multi-stream relay {} writer for {} stalled for {} ms (limit {} ms); closing session",
+                                        threadName, stalled, longest / 1_000_000L, writerStallNanos / 1_000_000L);
+                                fail.run();
+                                return;
+                            }
+                            if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes)) {
+                                return;
+                            }
+                            lock.wait(50L);
+                        }
+                        return; // failed
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                fail.run();
+            } catch (Throwable t) {
+                LOGGER.warn("LSF QUIC multi-stream relay {} writer watchdog failed: {}", threadName, t.toString(), t);
+                fail.run();
+            } finally {
+                finished.countDown();
+            }
+        });
+
         try {
+            stallWatchdog.start();
             schedulerThread.start();
             for (Thread writer : writers) {
                 writer.start();

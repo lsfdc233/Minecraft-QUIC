@@ -31,10 +31,10 @@
 
 ### 2.3 接入点（3.3b 已接入 `MultiStreamRelay`）
 - upload 读线程现在只解析本地 Frame 并 `offer` 到五条字节有界队列，不再写 QUIC；硬限拒绝会关闭会话（不丢帧）。
-- scheduler 线程用 `LsfStreamScheduler` 从非 flow-blocked 的非空队列中选 stream，将已预编码的 `LsfQueuedFrame` 交给该 stream 的**有界 mailbox**（最多 4 帧 / 1 MiB）；每个 stream 各有一个 writer 线程做阻塞 `write+flush`。mailbox 达上限时对 `LsfFlowController` 标记该 stream blocked，writer 消费后解除，因此一个 stream 的 Kwik 写阻塞不会挡住其他 stream 的 scheduler 准入。**但这不是端到端非 HOL 保证**：若该 writer 持续阻塞，其队列增到高水位后 upload 会停读本地 socket，所有流一起暂停（review H1 已指出并实测）；writer 无超时，永久阻塞会让 pump 挂起。
+- scheduler 线程用 `LsfStreamScheduler` 从非 flow-blocked 的非空队列中选 stream，将已预编码的 `LsfQueuedFrame` 交给该 stream 的**有界 mailbox**（最多 4 帧 / 1 MiB）；每个 stream 各有一个 writer 线程做阻塞 `write+flush`。mailbox 达上限时对 `LsfFlowController` 标记该 stream blocked，writer 消费后解除，因此一个 stream 的 Kwik 写阻塞不会挡住其他 stream 的 scheduler 准入。**但这不是端到端非 HOL 保证**：若该 writer 持续阻塞，其队列增到高水位后 upload 会停读本地 socket，所有流一起暂停（review H1 已指出并实测）；writer 超过 30s stall watchdog 会调用 fail→remoteAbort（前提 remoteAbort 能解除该写阻塞；测试中有覆写超时的确定性用例）；超时前的持续阻塞仍会让 upload 停读所有流。
 - upload 在每流/总队列达到 75% 高水位时暂停读取本地 socket（合作式 TCP 背压，待 writer drain 后由同一 lock 唤醒）；`poll`/writer 成功完成后才允许 early FIN。**默认高水位约 3 MiB/流、12 MiB/总（受配置与 custom limits 影响）**；达到后会连带暂停其他流，非 HOL 只在有界缓冲内成立。
 - 2D teardown 仍保持：本地 EOF 是 clean initiator（必须等 queues+mailboxes 全空再 FIN 五个输出）；对端协调五流 FIN 在 500ms grace 内 clean；单流/部分 FIN 超时或异常 → fail。
-- **边界**：这是 WDRR 的准入/交接调度，不是严格线速调度：五个 writer 可以同时在不同 Kwik stream 上写，实际 wire interleaving 仍受 Kwik SendBuffer/拥塞控制影响。mailbox 容量、暂停门限和调度 weights 仍需实机/压力调优；目前没有实机或吞吐证据。**H1 高水位问题未改代码**：非 HOL 仅在 mailbox+队列有界缓冲内；超过约 3 MiB/流或 12 MiB/总后 upload 停读所有流，永久阻塞 writer 无超时。接收端 ordering/coalescing 仍未接入。
+- **边界**：这是 WDRR 的准入/交接调度，不是严格线速调度：五个 writer 可以同时在不同 Kwik stream 上写，实际 wire interleaving 仍受 Kwik SendBuffer/拥塞控制影响。mailbox 容量、暂停门限和调度 weights 仍需实机/压力调优；目前没有实机或吞吐证据。**H1 高水位问题未改代码**：非 HOL 仅在 mailbox+队列有界缓冲内；超过约 3 MiB/流或 12 MiB/总后 upload 停读所有流。writer 超过默认固定 30s 的 stall watchdog 会通过 fail→remoteAbort 关闭会话（前提 abort 能解除阻塞；无配置项/无动态阈值），所以 H1 的“高水位连带停读”仍在，但不是永久无超时。接收端 ordering/coalescing 仍未接入。
 
 ## 3. Backpressure / 队列（3.3）
 
@@ -104,7 +104,7 @@
 
 - 目标（部分未达成/未验收）：WDRR 调度正常、低优先级不永久饥饿、Realtime 不被 Bulk 长阻塞（**仅限有界缓冲内，见 H1；高水位后停读全部流，未达验收**）、队列有字节上限、背压正常、合并走语义白名单、不可合并操作不丢失、Sequence 校验（核心已有）、跨 Stream 依赖（未接线）、高负载游戏状态一致（未验收）。
 - 非目标/本阶段不做：Phase4 的连接恢复、复杂 TLS/安全全项；WDRR 不承诺真实带宽比例或比 TCP 快。
-- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、接收端 ordering/coalescing、连续 MAX_DATA 事件或实机/长时/多玩家验证。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。H1：持续阻塞 writer + 高水位会停读全部 upload；writer 无超时。
+- 当前已接入 WDRR/队列/背压/flow 到 `MultiStreamRelay` 的 upload→scheduler→per-stream writer 路径（3.3b）；没有接入 QUIC 级非阻塞发送 API、接收端 ordering/coalescing、连续 MAX_DATA 事件或实机/长时/多玩家验证。**不能宣称线速 WDRR 公平性、整体性能或背压已完成验收**。H1：持续阻塞 writer + 高水位会停读全部 upload；writer 有默认 30s stall watchdog（fail→remoteAbort，必要前提是 abort 能解除 writer 阻塞），在超时前仍全部停读，不能称为严格非 HOL。
 
 ## 7. 已交付纯核心（3.2 + 3.3 + 3.4 + 3.5，2026-12-20 晚）
 
