@@ -84,7 +84,7 @@ PONG_MATCH=true
 
 ## 4. 产物与证据清单
 
-- 模组 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,591,186 bytes，SHA-256 `99E0FAC3E03D2CAD175E486E2289E9FE0330F7C53364C78AEBF4DE4D99215DB9`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整；已包含 Phase 2 Frame codec 类）。
+- 模组 JAR：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,603,064 bytes，SHA-256 `6631C274DEC4A98B9CA3FDBB69BD681B9B21CBDF585D668C4E6B52CFBA7DC1FA`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整；已包含 Phase 2 Frame codec 类）。
 - 测试 XML：`build/test-results/test/TEST-*.xml`（13 tests / 0 failures）。
 - 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`。
 ## 5. 下一阶段增量（2026-12-20）
@@ -93,5 +93,14 @@ PONG_MATCH=true
 - Phase 2A：`docs/research/minecraft-network-pipeline.md` 完成四条调用链、状态切换、加密/压缩时序、threading、Youer 差异与方案 A/B 取舍。静态审计；未做 online-mode 实测。
 - Phase 2B 基础：新增 `top.lsfstudio.quic.protocol.v2` 的 Frame/FrameDecoder/FrameCodec/FrameType/StreamType/ProtocolLimits/PacketEnvelope/ProtocolVersion 及 `docs/protocol/lsf-quic-v2.md`。
 - 新增测试：`FrameCodecTest` 11、`FrameDecoderTest` 9；全量 `gradlew build` 通过，共 **33 个测试，0 失败**（Phase 1 的 13 + Frame v2 的 20）。
-- 新 JAR 大小 9,591,186 bytes，SHA-256 `99E0FAC3E03D2CAD175E486E2289E9FE0330F7C53364C78AEBF4DE4D99215DB9`。
+- Phase 2B 时 JAR 大小 9,591,186 bytes，SHA-256 `99E0FAC3E03D2CAD175E486E2289E9FE0330F7C53364C78AEBF4DE4D99215DB9`（随后被 Phase 2C 构建覆盖）。
 - **尚未做**：Frame 尚未接入 Minecraft；未修改 ALPN/运行时默认行为；未做 2B 的 cipher-skip、pipeline 集成、online-mode 测试、多 Stream/WDRR/依赖。
+## 6. Phase 2C 第一批（feature/phase-2c-packet-transport，2026-12-20）
+
+- 分支：`feature/phase-2c-packet-transport`；基线 main@6d31c7d；起点提交 `09198aa`（收录最终路线图）。
+- 新文档：`docs/research/packet-pipeline-integration.md`（四向数据流、handler 插入位置、cipher/compression/filter 处理、context 绑定与 pre-connect 时序）。
+- 新代码：`top.lsfstudio.quic.connection` 的 `TransportMode`（TCP / QUIC_TUNNEL_V1 / QUIC_PACKET_V2）、`LsfConnectionContext`（状态机、独立进出站 sequence 1..0xFFFFFFFF、close action）、`LsfConnectionContextRegistry`（按 loopback port 的临时 handoff）、`QuicConnectionNegotiator`（ALPN `lsf-quic/2` preflight + context/session 返回）。
+- 传输层扩展：`QuicServerTransport.Builder.additionalProtocol(alpn, handler)` 支持同一 UDP 端口注册多个 ALPN handler；`QuicProtocol.ALPN_PACKET_V2 = "lsf-quic/2"`。
+- 测试：`LsfConnectionContextTest` 7、`QuicConnectionNegotiatorTest` 3（真实 QUIC 回环：v2 ALPN 选中独立 handler、错误 pin 保持安全失败且不会到达 handler、仅 v1 server 返回可回退的 unavailable）。全量 **43 个测试，0 失败**，`gradlew build` 成功。
+- 当前 JAR：9,603,064 bytes，SHA-256 `6631C274DEC4A98B9CA3FDBB69BD681B9B21CBDF585D668C4E6B52CFBA7DC1FA`。
+- **尚未完成**：Packet adapters（Frame 与 PacketEncoder/Decoder 字节对接）、在 channelActive 安装 context、cipher/compression 跳过、真实 Minecraft 进服测试、online-mode Youer 测试。运行时仍使用 Phase 1 路径。

@@ -6,6 +6,8 @@ Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务
 > **还没有实现**方案.md 的 Phase 3–6：五条逻辑 Stream、Frame 协议、依赖屏障、WDRR/优先级、状态合并、诊断 UI、Youer 核心补丁、生产级证书轮换。不要把这一版当成“多 Stream 加速已完成”。
 >
 > **下一阶段进展（2026-12-20）**：已完成 `git init` 与 Phase 1 基线首次提交；Phase 2A 源码审计见 `docs/research/minecraft-network-pipeline.md`；Phase 2B 的 Frame 协议 v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个新增测试）已落地，但**尚未接入 Minecraft pipeline**，运行时行为仍是 Phase 1 的单流 QUIC。
+>
+> **Phase 2C 第一批（`feature/phase-2c-packet-transport` 分支）**：已写 `docs/research/packet-pipeline-integration.md` 并实现 `TransportMode`、`LsfConnectionContext`、pre-connect `QuicConnectionNegotiator`、多 ALPN server 支持和 `lsf-quic/2` 预检（43 个测试通过）。**尚未安装 Packet adapters / 跳过 cipher/compression / 接入游戏 pipeline**，因此运行时行为仍未改变、Packet-aware 尚不可用。
 
 ## 这一版做了什么
 
@@ -129,6 +131,7 @@ D:\lsfdc\Projects\Youer\.agents\worktrees\fix-clip-overload-compat
 - [docs/plans/next-phase.md](docs/plans/next-phase.md)：下一阶段实施计划（用户提供）
 - [docs/research/minecraft-network-pipeline.md](docs/research/minecraft-network-pipeline.md)：Phase 2A 网络栈审计与 Packet-aware 接入结论
 - [docs/protocol/lsf-quic-v2.md](docs/protocol/lsf-quic-v2.md)：Frame 协议 v2 / 校验规则 / 当前 codec API
+- [docs/research/packet-pipeline-integration.md](docs/research/packet-pipeline-integration.md)：Phase 2C.1 Packet-aware pipeline 四向集成设计
 - [docs/research/baseline.md](docs/research/baseline.md)：Youer 源码↔JAR、Mixin、事件、Netty 版本证据
 - [docs/research/kwik-api.md](docs/research/kwik-api.md)：Kwik 0.12.5 API、超时、流与证书行为实测
 - [docs/research/transport-api.md](docs/research/transport-api.md)：传输内核 API 与用法
