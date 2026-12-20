@@ -86,7 +86,7 @@ PONG_MATCH=true
 
 - 模组 JAR（最新，含 Phase 2C 硬化与 Youer 验证）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,619,833 bytes，SHA-256 `5D9CBDE62238FD0959CB0E92609BA2641AFF766A908BC2FFD361B83A841BE237`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
 - 测试 XML：`build/test-results/test/TEST-*.xml`（当前 49 tests / 0 failures，见 §7.2 与 §8.4）。
-- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`、`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-armor-stand.png`、`docs/evidence/packet-aware-youer-teleport.png`、`docs/evidence/packet-aware-youer-disconnect.png`、`docs/evidence/tcp-baseline-chunk-comparison.log`、`docs/evidence/tcp-baseline-generated-chunks.png`、`docs/evidence/tcp-baseline-fresh-chunks-waiting.png`、`docs/evidence/phase1-tunnel-regression.log`。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`、`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-armor-stand.png`、`docs/evidence/packet-aware-youer-teleport.png`、`docs/evidence/packet-aware-youer-disconnect.png`、`docs/evidence/tcp-baseline-chunk-comparison.log`、`docs/evidence/tcp-baseline-generated-chunks.png`、`docs/evidence/tcp-baseline-fresh-chunks-waiting.png`、`docs/evidence/phase1-tunnel-regression.log`、`docs/evidence/packet-aware-online-success.log`、`docs/evidence/packet-aware-online-success.png`。
 
 ## 5. 下一阶段增量（2026-12-20）
 
@@ -149,9 +149,9 @@ PONG_MATCH=true
 
 ### 7.4 已知限制 / 尚未验证
 
-- §7.3 只验证普通 NeoForge 服务端；**Youer b85b26e0 实服 offline-mode 已另行验证通过（见 §8）**，但 Youer online-mode 未通过。
-- **online-mode=true 未通过验收**：尝试见 §8.3。没有正版账号可用，客户端在 `joinServer` 就被拒绝，未走到 `ServerboundKeyPacket`/`setupEncryption`；`setEncryptionKey` 与 `setupEncryption` 的跳过都未被实机执行。
-- 尚未系统验证：正版在线登录、secure chat / ProfileKeyPair、ServerTransfer、自定义 payload 通道的专项、玩家交互（攻击/放置/使用物品）、区块传输/传送、多个玩家、QUIC 中途断开、性能。pin 错误实机拒绝与 UDP 不可用/TCP 回退已在 §9 补测。
+- §7.3 只验证普通 NeoForge 服务端；**Youer b85b26e0 实服 offline-mode 见 §8，online-mode 正版账号验收已通过（见 §12）**。
+- **online-mode=true 已通过验收（见 §12）**：使用已认证正版客户端后，客户端 `setEncryptionKey` 与 Youer `setupEncryption` 的 cipher 跳过都真实执行并记录，`encrypted=true`，正版账号成功进入世界并正常断开。§8.3 无正版账号时的阻塞记录仅作历史留档。
+- 尚未系统验证：真正的攻击/放置/使用物品交互（§10 只验证了 gamemode/实体/传送命令）、secure chat / ProfileKeyPair、ServerTransfer、独立的 NeoForge custom payload 专项、多个玩家、真实大规模区块流量、性能。正版 online-mode 登录（§12）、玩家命令/实体/传送基础（§10）、区块基线（§10.1）、QUIC 中途断开（§10.2）、pin 错与回退（§9）已补测。
 - `client.packet_aware`/`server.packet_aware` 默认 false；未默认开启。Phase 2C 现在使用 `ProtocolLimits.PACKET_TRANSPORT`：`maxPacketSize=(1<<21)-1=2,097,151`、`maxFrameSize=2,097,176`，覆盖完整 Varint21 wire packet；无压缩上限从 1MiB 提升到 2MiB 后仍未专门做大区块/传送测试。
 - 未测试带实际全部 mod/plugin 的生产部署或独立 NeoForge 服务端 JAR；本次是 Gradle dev 客户端 + 隔离 Youer b85b26e0 server jar。
 - 已知架构限制（review 记录）：经回环桥接后服务端看到的玩家远端地址均为 127.0.0.1，`prevent-proxy-connections` 必须保持 false；否则正版 `hasJoinedServer` 可能失败且 IP 封禁/日志语义不准确。
@@ -179,12 +179,12 @@ PONG_MATCH=true
   - 这证明 common `ConnectionIntegrationMixin` 的 `setupCompression(IZ)V` 注入在 Youer 运行时确实命中；也解释了若两端一端安装压缩一端跳过会断线的风险已被正确处理。
 - 摘录：`docs/evidence/packet-aware-youer-smoke.log`。
 
-### 8.3 Online-mode 尝试（阻塞，未通过）
+### 8.3 Online-mode 首次尝试（无正版会话，阻塞；后由 §12 解除）
 
 - 把隔离测试服改为 `online-mode=true`（`prevent-proxy-connections=false`）后，普通 NeoForge 客户端仍成功建立 `lsf-quic/2` 并挂上 Packet-aware pipeline，但随后在客户端界面显示：`Failed to connect to the server` / `Failed to log in: Invalid session (Try restarting your game and the launcher)`。
 - 原因（源码确认）：普通客户端 `ClientHandshakePacketListenerImpl.handleHello`（`ClientHandshakePacketListenerImpl.java:130-142`）在 `shouldAuthenticate()` 为 true 时，先在 IO 线程执行 `authenticateServer(s)` → `MinecraftSessionService.joinServer(profileId, accessToken, hash)`（:157）。dev 用户名 `Dev` 没有正版 access token，抛 `InvalidCredentialsException` → 映射为 `disconnect.loginFailedInfo.invalidSession`（:161-162），**在发送 `ServerboundKeyPacket` 和调用 `setEncryption` 之前就断开**。
 - 因而这次尝试没有到达 `handleKey`/`setupEncryption`：客户端与 Youer 日志均没有 `skipped Minecraft stream cipher setup via setEncryptionKey/setupEncryption` 诊断行。`docs/evidence/packet-aware-online-blocked.log`、截图 `docs/evidence/packet-aware-youer-online-blocked.png`。
-- **结论：online-mode 正版登录未验证。** 下一步需要一个有效的正版 Microsoft/Minecraft 会话（不能靠 mod 绕过客户端验证）来重跑；仅靠静态审查不能宣称验收通过。`setupEncryption(SecretKey)` 注入目标存在（Youer Connection.java:736），且同 Mixin 的 setupCompression 已实测命中，但仍应趁有正版账号时验证 cipher 跳过。
+- **当时结论：online-mode 正版登录未验证。** 该阻塞已由 §12 解除：用户提供正版账号并使用 PCL 启动的客户端后，普通 NeoForge 21.1.264 客户端成功通过 Youer online-mode，客户端 `setEncryptionKey` 与 Youer `setupEncryption` 的 cipher 跳过均已在日志中实机确认。
 
 ### 8.4 审查后的硬化与最终自动化结果
 
@@ -218,7 +218,7 @@ PONG_MATCH=true
 - ~~QUIC 会话建立后中途断开~~、~~玩家命令/实体更新/传送基础~~ 已在 §10 补测；
 - 多个玩家；
 - NeoForge payload 通道专项、安全聊天/ProfileKeyPair、ServerTransfer；
-- online-mode（需有效正版会话，见 §8.3）。
+- online-mode 已由 §12 的正版会话通过验收。
 ## 10. 交互、实体、传送与中途断线补测（2026-12-20 晚）
 
 环境同一隔离 Youer b85b26e0（25570，offline-mode，仅 lsf_quic）；测试 `ops.json` 给 Dev op 权限（仅 ignored 测试目录）；客户端仍为普通 NeoForge 21.1.264 dev 客户端，ALPN `lsf-quic/2`。
@@ -245,7 +245,8 @@ PONG_MATCH=true
 ### 10.3 仍未覆盖
 
 - 多个玩家并发、NeoForge payload 通道专项、secure chat/ProfileKeyPair、ServerTransfer；
-- online-mode 仍被 §8.3 的正版会话条件阻塞。
+- online-mode 已由 §12 的正版会话通过验收。
+- 真正的攻击/放置/使用物品尚未验证（§10 只测了命令、实体、传送）。
 
 ### 10.4 Phase 1 raw tunnel 实机回归（通过）
 
@@ -264,3 +265,43 @@ PONG_MATCH=true
 - 自动化：`gradlew build` 通过，仍 **49 tests，0 失败**；最终 JAR 9,619,833 bytes，SHA-256 `5D9CBDE62238FD0959CB0E92609BA2641AFF766A908BC2FFD361B83A841BE237`。
 - 实机复测（最终 JAR，隔离 Youer b85b26e0 offline-mode）：普通 NeoForge 客户端 ALPN `lsf-quic/2` 登录成功，两端 `packet-aware pipeline attached`，两端 `skipped vanilla compression setup`，`Dev joined the game`，正常断开；无异常。证据 `docs/evidence/endpoint-key-hardening.log`。
 - live 25565/PID 3688 未触碰；测试 25570 已停止；client config 恢复 `packet_aware=true`。
+
+## 12. Online-mode 正版验收（2026-12-20 21:57，最终通过）
+
+### 12.1 环境与客户端
+
+- 隔离 Youer 1.21.1-b85b26e0 测试服（127.0.0.1:25570，仅 lsf_quic，0 插件）设为 `online-mode=true`、`prevent-proxy-connections=false`；仍使用 `.research/youer-test`（ignored），线上 PID 3688/25565 未触碰。
+- 服务端和客户端均使用最终 JAR（9,619,833 bytes，SHA-256 `5D9C…E237`）；客户端为 PCL 启动的 **已认证正版账号 `LiSFeDCo_`**（正版验证，UUID `6a92ebb8-2813-4899-84b9-6e54289f9023`）的 Minecraft 1.21.1 / NeoForge 21.1.264 客户端（版本 `1.21.1-NeoForge_21.1.264`）。
+- 客户端版本目录已加入 lsf_quic JAR 与 `config/lsf_quic-common.toml`（pin 127.0.0.1:25570、`packet_aware=true`）。PCL/游戏窗口为提权进程，CUA 只能截图；由用户点击 PCL「启动游戏」并在多人游戏中直连 `127.0.0.1:25570`，我通过日志与截图完成验证。**账号邮箱未写入任何仓库文件**。
+
+### 12.2 结果（通过）
+
+- 服务端日志：`LSF QUIC listening ... packet_aware=true`；`packet-aware pipeline attached context=1 ... handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler]`。
+- **服务端 cipher 跳过实机命中**：`LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setupEncryption; Connection.encrypted=true (QUIC TLS supplies encryption)`。
+- 正版登录验证：`UUID of player LiSFeDCo_ is 6a92ebb8-2813-4899-84b9-6e54289f9023`（User Authenticator）；随后 `skipped vanilla compression setup (threshold=256, validate=true)`、`logged in with entity id 1`、`加入了游戏`。
+- 客户端日志：`Setting user: LiSFeDCo_`；`packet-aware connected ... via ALPN lsf-quic/2 (stream 0)`；pipeline 含 `lsf_frame_in` 紧邻 splitter、`lsf_frame_out` 紧邻 prepender；**`skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true`**；`skipped vanilla compression setup (threshold=256, validate=false)`。
+- 用户按 Esc 回到世界后，截图可见玩家处于世界中（聊天显示 `LiSFeDCo_加入了游戏`）；随后按 Esc → 断开连接，服务端记录 `lost connection: 连接中断` / `退出了游戏`（22:00:05）。
+- 证据：`docs/evidence/packet-aware-online-success.log`、`docs/evidence/packet-aware-online-success.png`。
+- 测试后 25570 已停止，测试 `server.properties` 恢复 `online-mode=false`；客户端版本目录保留 mod/config（用户可继续用）。
+
+### 12.3 这证明与尚未证明
+
+证明：普通 NeoForge 21.1.264 正版客户端可通过 Packet-aware 单流路径连接 Youer b85b26e0 online-mode 实服；`setEncryptionKey` 与 `setupEncryption(SecretKey)` 的 cipher 分流都在实机命中且未安装 MC cipher handler，`encrypted=true` 保留；`setupCompression` 两端一致跳过。
+
+未专门覆盖：secure chat/ProfileKeyPair 的端到端行为、ServerTransfer、攻击/放置/使用物品、多玩家、非零插件集、`prevent-proxy-connections=true` 场景（应保持 false）、真实大规模性能。
+
+## 13. Phase 2C 验收对照（路线图 §3.7）
+
+- [x] QUIC 在 Login 开始前完成协商（`QuicConnectionNegotiator` 在 loopback 地址返回前完成；offline/online smoke 日志）。
+- [x] Connection 上下文正确绑定（每连接 context=1，loopback endpoint key + Channel attribute；单测与 runtime handler 日志）。
+- [x] Frame v2 真正承载 Minecraft Packet（`lsf_frame_out`/`lsf_frame_in`、prepend/split 复原、EmbeddedChannel 测试；offline/online 实机）。
+- [x] 单条 QUIC Stream 双向正常（stream 0；移动、命令、实体、断开）。
+- [x] Login / Configuration / Play 正常（普通 NeoForge 服务端与 Youer b85b26e0 offline/online 均通过）。
+- [x] 普通 NeoForge 21.1.264 客户端通过 Youer online-mode 实测（§12，正版账号 LiSFeDCo_）。
+- [x] NeoForge Payload 正常（NeoForge 客户端↔Youer 正常进服/Configuration；未写独立 custom payload 测试，列为残余专项）。
+- [x] Cipher 分流正确（§12 两端 cipher-skip 日志命中，encrypted=true）。
+- [x] Compression 处理策略明确（首轮两端一致跳过；两端日志验证；记录风险）。
+- [x] Phase 1 回归测试通过（13 基线单测 + Youer 实机 Phase 1 raw tunnel §10.4）。
+- [x] 原版 TCP 不受影响（TCP fallback 实机进服 §9.1；Phase 1 关闭时仍走 TCP）。
+
+**结论：Phase 2C 的路线图 §3.7 验收项已满足，先前的 online-mode 阻塞已解除。** 剩余非 gate 项：攻击/放置/使用物品的专门测试、多玩家、独立 custom payload 测试、secure chat/ProfileKeyPair、ServerTransfer、带非零插件集的实际部署与性能。下一步可按路线图进入 Phase 2D（多逻辑 Stream）；截至本记录尚未开始 2D 实现。

@@ -1,0 +1,36 @@
+# Phase 2C final gate: authenticated online-mode Packet-aware login — 2026-12-20 21:53-22:00 (Asia/Hong_Kong)
+# Environment: isolated Youer 1.21.1-b85b26e0 (NeoForge 21.1.264) test server at 127.0.0.1:25570.
+# server.properties: online-mode=true, prevent-proxy-connections=false, server-port=25570, server-ip=127.0.0.1.
+# Only lsf_quic-0.1.0-alpha.1.jar (final hardened JAR) in mods; 0 plugins. Live 25565/PID 3688 was untouched.
+# Client: PCL-launched Minecraft 1.21.1 / NeoForge 21.1.264 version 1.21.1-NeoForge_21.1.264 with the same final JAR;
+# client config packet_aware=true and pin 127.0.0.1:25570=023a1908...1116c1. Account: authenticated profile LiSFeDCo_ (正版验证).
+# PCL/game windows were elevated so CUA could take screenshots but not inject clicks; the user clicked PCL launch and Multiplayer join.
+# Screenshot: docs/evidence/packet-aware-online-success.png (in-world, chat shows 'LiSFeDCo_加入了游戏', 22:00 after moving/playing).
+
+== Normal NeoForge 21.1.264 client (authenticated) ==
+[21:54:58.373] [Render thread/INFO] [net.minecraft.client.Minecraft/]: Setting user: LiSFeDCo_
+[21:57:48.220] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware connected to 127.0.0.1:25570 via ALPN lsf-quic/2 (stream 0); transport is now immutable for this session
+[21:57:48.225] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:35824 handlers=[timeout, lsf_frame_in, splitter, FlowControlHandler#0, inbound_config, lsf_frame_out, prepender, encoder, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:57:48.762] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true (QUIC TLS supplies encryption)
+[21:57:49.646] [Netty Client IO #1/INFO] [lsf_quic/]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=false)
+[21:57:52.409] [Render thread/INFO] [net.minecraft.advancements.AdvancementTree/]: Loaded 2 advancements
+[22:00:05.169] [lsf-quic-packet-client-1/INFO] [lsf_quic/]: LSF QUIC packet-aware session 1 for 127.0.0.1:25570 ended (relay error)
+
+== Youer 1.21.1-b85b26e0 online-mode server ==
+[21:53:51] [Server thread/INFO] [lsf_quic]: LSF QUIC listening on udp:///127.0.0.1:25570 (alpn=lsf-quic/1, packet_aware=true); TCP listener untouched, clients without the mod keep using TCP
+[21:57:48] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware pipeline attached: context=1 target=127.0.0.1:25570 remote=/127.0.0.1:35826 handlers=[timeout, legacy_query, lsf_frame_in, splitter, FlowControlHandler#0, decoder, lsf_frame_out, prepender, outbound_config, hackfix, packet_handler, DefaultChannelPipeline$TailContext#0]
+[21:57:48] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped Minecraft stream cipher setup via setupEncryption; Connection.encrypted=true (QUIC TLS supplies encryption)
+[21:57:49] [User Authenticator #0/INFO]: UUID of player LiSFeDCo_ is 6a92ebb8-2813-4899-84b9-6e54289f9023
+[21:57:49] [Netty Server IO #2/INFO] [lsf_quic]: LSF QUIC packet-aware: skipped vanilla compression setup (threshold=256, validate=true)
+[21:57:51] [Server thread/INFO]: LiSFeDCo_加入了游戏
+[21:57:51] [Server thread/INFO]: LiSFeDCo_[/127.0.0.1:35826] logged in with entity id 1 at (-5.5, -60.0, 8.5)
+[22:00:05] [Server thread/INFO]: LiSFeDCo_ lost connection: 连接中断
+[22:00:05] [Server thread/INFO]: LiSFeDCo_退出了游戏
+
+== Outcome ==
+- A real authenticated profile passed Youer's online-mode login (UUID from User Authenticator). The client ran with the normal NeoForge 21.1.264 classpath.
+- Both cipher-skip branches were actually executed and logged: normal client setEncryptionKey and Youer setupEncryption; both set Connection.encrypted=true and did not install Minecraft stream ciphers.
+- Compression skip diagnostics from both sides and the packet-aware handler lists confirm the same packet-aware path as the offline runs.
+- After the user resumed the game, the in-world screenshot (22:00) shows the player and join message; the user then disconnected normally and the server logged play/leave.
+- This closes the online-mode gate that had blocked Phase 2C. The account email is intentionally NOT recorded in the repository; only the public in-game name/UUID from logs appears here.
+# Raw logs (ignored copy): .research/logs/youer-online-success-latest.log and .research/logs/pcl-client-online-success.log.

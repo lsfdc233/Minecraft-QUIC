@@ -145,9 +145,9 @@ UDP QUIC stream → server bridge → loopback TCP → Netty channel
 - [x] pre-connect v2 negotiation + 多 ALPN server support（ALPN `lsf-quic/2`；未定义 HANDSHAKE payload）；
 - [x] channelActive context handoff + `lsf_frame_out`/`lsf_frame_in` Adapter 安装；加入 loopback/ACTIVE 校验与 thread-start 失败清理；
 - [x] Frame v2 + PacketId/sequence 校验（序列在全部字段校验通过后才提交）；`LsfFrameAdapterTest` 6 个 EmbeddedChannel 测试；
-- [x] `setEncryptionKey`/`setupEncryption` 条件跳过，`encrypted=true`；`setupCompression` 条件跳过——**Youer 实服的 setupCompression 跳过已从两端日志确认**；online-mode 的 cipher 跳过尚未实机执行；
-- [ ] 完整验收矩阵：Login/Configuration/Play 在普通 NeoForge 服务端与 **Youer b85b26e0 offline-mode 实服** 均通过；移动、`/help`、QUIC 不可用→TCP 实机回退、pin 错误实机拒绝回退已过（见 `docs/testing.md` §9）；NeoForge payload 专项、玩家交互、区块/传送、中途异常断开**仍未做**；
-- [ ] 普通 NeoForge 客户端 × **Youer online-mode 实服**测试（未通过前不宣称支持；尝试被客户端 `Invalid session` 阻塞，见 §9）；
+- [x] `setEncryptionKey`/`setupEncryption` 条件跳过，`encrypted=true`；`setupCompression` 条件跳过——**Youer 实服的 setupCompression 跳过从两端日志确认；online-mode 的客户端 setEncryptionKey 与 Youer setupEncryption cipher 跳过也已在 §10 实机命中**；
+- [x] 验收矩阵：Login/Configuration/Play 在普通 NeoForge 服务端与 Youer b85b26e0 offline/online 实服均通过；移动、`/help`、QUIC 不可用→TCP、pin 错误拒绝回退、实体 spawn/查询、传送基础、区块基线、中途断开均已补测（`docs/testing.md` §9–§10）；攻击/放置/使用物品、独立 custom payload 专项、多玩家、性能为残余非 gate 项；
+- [x] 普通 NeoForge 21.1.264 客户端 × **Youer online-mode 实服**：通过 PCL 启动的已认证正版账号（LiSFeDCo_）登录成功，两端 cipher skip 日志命中——见 `docs/testing.md` §12 与 §10；
 - [x] 全量回归：49 个测试全部通过（Phase 1 13 + Frame v2 20 + Phase 2C 16）；
 
 ## 7. 已确认与未确认（设计时记录 + 实施后更新）
@@ -162,7 +162,7 @@ UDP QUIC stream → server bridge → loopback TCP → Netty channel
 
 仍未确认（必须靠后续测试）：
 
-- online-mode 的 cipher 跳过与正版登录：`setEncryptionKey`/`setupEncryption(SecretKey)` 分支，以及 ProfileKeyPair/安全聊天、ServerTransfer、PlayerTabOverlay。一次 online-mode=true 尝试在客户端 `joinServer` 被 `Invalid session` 拒绝，未发送 `ServerboundKeyPacket`——见 §9。
+- ~~online-mode 的 cipher 跳过与正版登录~~：已由 §10 验证通过（客户端 `setEncryptionKey` 与 Youer `setupEncryption(SecretKey)` 均实机命中且设 `encrypted=true`）。ProfileKeyPair/安全聊天、ServerTransfer、PlayerTabOverlay 的端到端行为尚未专门验证。
 - Youer 实服上的第三方插件 `ChannelInitializeListener`（在 splitter 前插入 handler，会先于 `lsf_frame_in` 看到 LSF 字节）；大型 modpack 的 NeoForge payload/大包（新区间 2 MiB 的验证仍有限）；`prevent-proxy-connections=true` 时的正版校验（应保持 false，且所有玩家 IP 显示为 127.0.0.1）。
 - 大量区块包/远距离传送；`ProtocolLimits.PACKET_TRANSPORT` 现在覆盖 Varint21 最大 2,097,151 字节 payload（maxFrameSize 2,097,176），但未专门做超大区块传输测试。
 - 本轮 review 的其余 Medium/Low：取消 setupCompression 会跳过 Paper 的 COMPRESSION_THRESHOLD_SET/COMPRESSION_DISABLED 事件；服务端停服与 register handoff 的竞态；部分插件/生命周期边界。
@@ -174,9 +174,16 @@ UDP QUIC stream → server bridge → loopback TCP → Netty channel
 - 限制：Phase 2C 使用 `ProtocolLimits.PACKET_TRANSPORT`（maxPacketSize=2,097,151；maxFrameSize=2,097,176），替代原 1 MiB 硬上限；仍未做专门的超大区块传输测试。
 - 实测：见 `docs/testing.md` §7–§8 与 `docs/evidence/packet-aware-{smoke,youer-smoke,online-blocked}.log`。
 
-## 9. Youer b85b26e0 实服与 online-mode 阻塞（2026-12-20）
+## 9. Youer b85b26e0 实服验证与 online-mode 阻塞的解除（2026-12-20）
 
 - 隔离实例：`.research/youer-test`，真实 Youer 1.21.1-b85b26e0 server jar，127.0.0.1:25570，仅 lsf_quic 模组、0 插件；线上 PID 3688/25565 未动，测试后 25570 已停止、测试配置恢复 online-mode=false。
 - offline-mode：普通 NeoForge 客户端经 ALPN `lsf-quic/2` 登录成功；Youer handler 列表含 `legacy_query`，`lsf_frame_in` 在 splitter 前，`lsf_frame_out` 在 prepender 前；Run A 移动 F3 显示 `Youer server` 且坐标改变；`/help` 返回帮助页；两端 `setupCompression` skip 日志出现。见 `docs/testing.md` §8.2 与 `docs/evidence/packet-aware-youer-smoke.log`。
 - online-mode 尝试：server.properties 改 `online-mode=true`、`prevent-proxy-connections=false` 后，普通客户端仍完成 QUIC v2 握手并安装 pipeline，但界面报 `Failed to log in: Invalid session (Try restarting your game and the launcher)`。源码：`ClientHandshakePacketListenerImpl.handleHello` 先在 `authenticateServer → joinServer` 校验正版会话，dev 账号 `Dev` 无有效 token，在 `setEncryption(serverboundkeypacket…)` 之前就被断开；因此两端都没有 cipher skip 诊断，`setupEncryption(SecretKey)` 未被实机执行。证据 `docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`。
-- 结论：**online-mode 正版登录仍未验证**；需要在具备有效 Microsoft/Minecraft 会话的客户端上重跑，不能通过绕过客户端验证来替代。`setupCompression` 注入命中已由运行日志证实；`setupEncryption` 注入目标存在（Youer Connection.java:736），但需正版账号验证。
+- 当时的结论是 **online-mode 正版登录未验证**（缺少正版会话；记录见 `docs/evidence/packet-aware-online-blocked.log`）。该阻塞随后由 §10 解除：正版账号客户端成功进入 online-mode 的 Youer 实服，`setupEncryption` cipher 跳过已实机确认。
+## 10. Online-mode 最终通过（2026-12-20 21:57）
+
+- 用户提供正版账号并用 PCL 启动普通 NeoForge 21.1.264 客户端（版本 `1.21.1-NeoForge_21.1.264`，账号 `LiSFeDCo_`，已认证正版 UUID `6a92ebb8-2813-4899-84b9-6e54289f9023`）；服务端为隔离 Youer 1.21.1-b85b26e0 实服（127.0.0.1:25570，`online-mode=true`，`prevent-proxy-connections=false`，仅 lsf_quic，0 插件）。
+- 客户端日志：`Setting user: LiSFeDCo_` → `packet-aware connected ... via ALPN lsf-quic/2 (stream 0)` → pipeline attached（lsf_frame_in 紧邻 splitter、lsf_frame_out 紧邻 prepender）→ **`skipped Minecraft stream cipher setup via setEncryptionKey; Connection.encrypted=true`** → `skipped vanilla compression setup (threshold=256, validate=false)`。
+- 服务端日志：`packet-aware pipeline attached`（Youer handlers 含 legacy_query）→ **`skipped Minecraft stream cipher setup via setupEncryption; Connection.encrypted=true`** → `UUID of player LiSFeDCo_ is 6a92...` → `skipped vanilla compression setup (threshold=256, validate=true)` → `logged in with entity id 1` → `加入了游戏`；断开时 `lost connection` / `退出了游戏`。
+- 用户按 Esc 返回世界后的截图显示正版账号角色已进入世界；证据 `docs/evidence/packet-aware-online-success.log`、`docs/evidence/packet-aware-online-success.png`。测试后 25570 已停止，测试配置恢复 `online-mode=false`；线上 25565/PID 3688 未触碰。
+- **结论：路线图 §3.7 的 online-mode 验收项通过，Phase 2C 验收 gate 已满足。** 未专门覆盖的非 gate 项（攻击/放置/使用物品、多玩家、独立 custom payload、secure chat/ProfileKeyPair、ServerTransfer、插件集/性能）记录在 `docs/testing.md` §12.3、§13。下一步按路线图进入 Phase 2D；尚未开始 2D 实现。

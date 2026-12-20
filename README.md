@@ -7,7 +7,7 @@ Minecraft **1.21.1** · NeoForge **21.1.264** · Java **21** · 客户端/服务
 >
 > **Phase 2A/2B（2026-12-20）**：`git init` + Phase 1 初始提交；网络栈审计 `docs/research/minecraft-network-pipeline.md`；Frame v2 codec（`top.lsfstudio.quic.protocol.v2`，20 个单元测试）。
 >
-> **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已实测普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）与 **Youer 1.21.1-b85b26e0 实服（offline-mode，隔离 25570 测试实例）** 的登录、Configuration、Play、移动；两端日志确认跳过原版压缩，运行时 handler 顺序符合设计；并实测 QUIC 不可用→TCP 回退、错误 pin 拒绝回退。**online-mode 正版登录尚未通过**：一次 online-mode=true 尝试被客户端 `Invalid session` 阻塞（没有正版测试账号，未走到 cipher 跳过路径），因此仍属实验功能。详见 `docs/testing.md` §7–§8 与 `docs/research/packet-pipeline-integration.md`。
+> **Phase 2C（`feature/phase-2c-packet-transport` 分支，默认关闭）**：设置 `client.packet_aware=true` 和 `server.packet_aware=true` 后，客户端在 Login 前完成 ALPN `lsf-quic/2` 预检，单条 QUIC 流承载 Frame v2 的 Minecraft 包；PacketEncoder/Decoder/ProtocolInfo 保持原版，Packet-aware 连接由 QUIC TLS 承担加密并跳过 MC cipher/压缩。已实测普通 NeoForge 客户端 ↔ 普通 NeoForge 服务端（offline-mode dev）与 **Youer 1.21.1-b85b26e0 实服（offline-mode，隔离 25570 测试实例）** 的登录、Configuration、Play、移动；两端日志确认跳过原版压缩，运行时 handler 顺序符合设计；并实测 QUIC 不可用→TCP 回退、错误 pin 拒绝回退。**online-mode 正版登录已通过（2026-12-20）**：通过 PCL 启动的已认证正版账号（`LiSFeDCo_`）经普通 NeoForge 21.1.264 客户端连接隔离 Youer b85b26e0 online-mode 实服；两端日志确认跳过 Minecraft cipher（客户端 `setEncryptionKey`、Youer `setupEncryption`）并设 `encrypted=true`，随后正常进入世界与断开。仍默认关闭、属实验功能。详见 `docs/testing.md` §7–§12 与 `docs/research/packet-pipeline-integration.md`。
 
 ## 这一版做了什么
 
@@ -77,7 +77,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 5. 连接后看客户端日志：成功时 `LSF QUIC connected to <host>:<port> via QUIC ...`；回退时 `LSF QUIC unavailable ... falling back to TCP`，之后出现 `LSF TCP fallback connected ...`。
 6. **没有对应 pin 时不会尝试 QUIC**，直接走原版 TCP；pin 错误/证书无效则拒绝连接，不会悄悄回退。
 
-> **Packet-aware（实验，默认关闭）**：客户端 `[client]` 与服务端 `[server]` 同时设 `packet_aware = true` 才会使用 `lsf-quic/2`；改配置后需重启。目前只验证到 offline-mode 的普通 NeoForge 开发服与隔离 Youer b85b26e0；online-mode 未通过，不要用于生产；已知限制见 [docs/testing.md](docs/testing.md) §7.4 与 §8。
+> **Packet-aware（实验，默认关闭）**：客户端 `[client]` 与服务端 `[server]` 同时设 `packet_aware = true` 才会使用 `lsf-quic/2`；改配置后需重启。已在普通 NeoForge 开发服、隔离 Youer b85b26e0（offline-mode 与 online-mode 正版账号）验证；仍属实验功能，不要用于生产；已知限制见 [docs/testing.md](docs/testing.md) §7.4、§8 与 §12。
 
 ### 服务端配置要点
 
@@ -106,7 +106,7 @@ max_connections = 256
 ## 已知边界与风险
 
 - **Phase 1 只有单流**：一条 QUIC 双向流承载原版 TCP 字节流。它在丢包/大区块流量下依然可能被流内队头阻塞，**不宣称比 TCP 快**。多 Stream 与优先级是后续阶段，需要按包分类并重做加密/压缩/顺序模型。
-- **服务端看到的玩家 IP 是回环地址**（`127.0.0.1`）。`prevent-proxy-connections=true` 会因验证 IP 与连接 IP 不同而踢人；依赖真实 IP 的封禁/地区/审计插件也会受影响。首版未做 IP 伪造或 PROXY protocol。本轮用 offline-mode 服务端验证了完整进服与离开；**online-mode 正版登录尚未实测**。
+- **服务端看到的玩家 IP 是回环地址**（`127.0.0.1`）。`prevent-proxy-connections=true` 会因验证 IP 与连接 IP 不同而踢人；依赖真实 IP 的封禁/地区/审计插件也会受影响。首版未做 IP 伪造或 PROXY protocol。已用 offline-mode 与 online-mode 正版账号在隔离 Youer 服务端验证了完整进服与离开；**`prevent-proxy-connections` 必须保持 false**。
 - **依赖 QUIC 时两端都必须装模组**；只有一端安装只会走 TCP。pin 配置是必须的显式信任步骤，没有 TOFU 或不安全开关。
 - **只覆盖普通多人游戏、QuickPlay 和服务器 transfer 路径**。Realms 的 `RealmsConnect` 绕过 `ConnectScreen.startConnecting`，不会走 QUIC（继续 TCP）；服务器列表延迟 ping 与单机内存连接不受影响。
 - **只支持 dedicated server 且端口非 0**。整合服/局域网默认关闭。
