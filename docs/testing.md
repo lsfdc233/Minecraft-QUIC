@@ -86,7 +86,7 @@ PONG_MATCH=true
 
 - 模组 JAR（最新，含 Phase 2C 硬化与 Youer 验证）：`build/libs/lsf_quic-0.1.0-alpha.1.jar`，9,619,533 bytes，SHA-256 `386F611F73257B495B92CBE422E6B4699144F98C044D80D72B0BED91256A80C5`（7 个嵌套库，`META-INF/jarjar/metadata.json`、`META-INF/neoforge.mods.toml`、`lsf_quic.mixins.json` 完整）。
 - 测试 XML：`build/test-results/test/TEST-*.xml`（当前 49 tests / 0 failures，见 §7.2 与 §8.4）。
-- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`、`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-armor-stand.png`、`docs/evidence/packet-aware-youer-teleport.png`、`docs/evidence/packet-aware-youer-disconnect.png`。
+- 证据：`docs/evidence/quic-status-probe.log`、`docs/evidence/quic-login-excerpt.log`、`docs/evidence/client-ingame.png`、`docs/evidence/packet-aware-smoke.log`、`docs/evidence/packet-aware-f3-moved.png`、`docs/evidence/packet-aware-play-list.png`、`docs/evidence/packet-aware-youer-smoke.log`、`docs/evidence/packet-aware-youer-f3-moved.png`、`docs/evidence/packet-aware-youer-help.png`、`docs/evidence/packet-aware-online-blocked.log`、`docs/evidence/packet-aware-youer-online-blocked.png`、`docs/evidence/packet-aware-fallback-and-pin.log`、`docs/evidence/packet-aware-youer-tcp-fallback.png`、`docs/evidence/packet-aware-wrong-pin.png`、`docs/evidence/packet-aware-youer-interaction.log`、`docs/evidence/packet-aware-youer-armor-stand.png`、`docs/evidence/packet-aware-youer-teleport.png`、`docs/evidence/packet-aware-youer-disconnect.png`、`docs/evidence/tcp-baseline-chunk-comparison.log`、`docs/evidence/tcp-baseline-generated-chunks.png`、`docs/evidence/tcp-baseline-fresh-chunks-waiting.png`。
 
 ## 5. 下一阶段增量（2026-12-20）
 
@@ -216,7 +216,7 @@ PONG_MATCH=true
 ### 9.3 仍未补测
 
 - ~~QUIC 会话建立后中途断开~~、~~玩家命令/实体更新/传送基础~~ 已在 §10 补测；
-- 远距离传送后的区块流式加载状态未完全确认（F3 'Waiting for chunk...'）；多个玩家；
+- 多个玩家；
 - NeoForge payload 通道专项、安全聊天/ProfileKeyPair、ServerTransfer；
 - online-mode（需有效正版会话，见 §8.3）。
 ## 10. 交互、实体、传送与中途断线补测（2026-12-20 晚）
@@ -229,7 +229,11 @@ PONG_MATCH=true
 - `/summon minecraft:armor_stand -4.0 -60 6` 后客户端真实显示盔甲架（截图 `packet-aware-youer-armor-stand.png`），`/data get entity ... Pos` 返回 `[-4.0d, -60.0d, 6.5d]`：证明实体 spawn/数据包通过 Frame v2 到达。
   - 同一测试里 zombie/pig 的 summon 命令成功但随后 `@e[type=...]` 查询不到（测试服 difficulty=peaceful）；原因未深究，不据此判失败。
 - `/tp Dev 100 -60 100` 成功，客户端收到 `Teleported Dev to 100.5,-60,100.5`，随后 `/data get entity @s Pos` 返回新坐标；F3 的 Targeted Block 位于该处（100,-61,105 grass_block）。
-- **但 F3 在传送后持续显示 `Waiting for chunk...`（>10 秒），加载 chunk 数没有回到初始的 225。** 远距离区块流式加载**不能算完全通过**；需要先做同一 Youer 的纯 TCP 基线对比，判断是 Youer/客户端现象还是 Packet-aware 问题。
+- 初测时 Packet-aware 在传送到未生成的 100,100 后 F3 持续显示 `Waiting for chunk...`（>10 秒）。
+- **TCP 基线对比（同 Youer、同一世界，CLIENT 经 TCP fallback 连接）**：
+  - 传送到已经由前次生成过的 100,100：约 1.2 秒后 F3 不再显示 waiting，XYZ 100.5/-60/100.5，chunk 154（`docs/evidence/tcp-baseline-generated-chunks.png`）。
+  - 传送到全新远点 5000,5000：2.5 秒与 >20 秒后 F3 同样显示 `Waiting for chunk...`，XYZ 5000.5/-60/5000.5，chunk 197（`docs/evidence/tcp-baseline-fresh-chunks-waiting.png`）。
+  - 结论：fresh far chunk 的 “Waiting for chunk...” 在 plain TCP 上也复现，**不是 Packet-aware 特有回归**；已生成区块的快速加载和初始进服区块加载都正常。Youer dev 测试世界生成/加载新远处区块较慢，后续可用“已生成区块快速传送”作为区块流式加载验证。
 
 ### 10.2 QUIC 中途断开（通过不回退要求）
 
@@ -240,7 +244,8 @@ PONG_MATCH=true
 
 ### 10.3 仍未覆盖
 
-- 远距离区块传送的 F3 `Waiting for chunk...` 原因（见 10.1）；
 - 多个玩家并发、NeoForge payload 通道专项、secure chat/ProfileKeyPair、ServerTransfer；
 - Phase 1 实机回归（本轮已通过 live TCP 回退，但未单独跑一次 Phase 1 全流程）；
 - online-mode 仍被 §8.3 的正版会话条件阻塞。
+
+> 10.1 的基线证据：`docs/evidence/tcp-baseline-chunk-comparison.log`；Packet-aware 首次传送截图：`docs/evidence/packet-aware-youer-teleport.png`。
