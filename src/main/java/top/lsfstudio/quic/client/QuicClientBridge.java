@@ -11,13 +11,14 @@ import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamType;
 import top.lsfstudio.quic.stream.FrameInputStream;
-import top.lsfstudio.quic.transport.CertificatePin;
+import top.lsfstudio.quic.transport.PinRotationPolicy;
 import top.lsfstudio.quic.transport.QuicClientOptions;
 import top.lsfstudio.quic.transport.QuicClientSession;
 import top.lsfstudio.quic.transport.QuicClientTransport;
 import top.lsfstudio.quic.transport.QuicMultiStreamSession;
 import top.lsfstudio.quic.transport.QuicSecurityException;
 import top.lsfstudio.quic.transport.QuicTransportException;
+import top.lsfstudio.quic.transport.ServerPinResolver;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -86,7 +87,7 @@ public final class QuicClientBridge {
                 return resolved;
             }
             boolean fallbackTcp = QuicConfig.CLIENT_FALLBACK_TCP.get();
-            CertificatePin pin = findPin(target.host(), target.port());
+            PinRotationPolicy pin = findPinPolicy(target.host(), target.port());
             if (pin == null) {
                 if (fallbackTcp) {
                     LOGGER.info("LSF QUIC: no certificate pin configured for {}:{}; using normal TCP", target.host(), target.port());
@@ -155,7 +156,7 @@ public final class QuicClientBridge {
     private static InetSocketAddress tryPacketAwarePreflight(
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin logicalPin
+            PinRotationPolicy logicalPolicy
     ) {
         QuicConnectionNegotiator.Negotiated negotiated;
         try {
@@ -164,7 +165,7 @@ public final class QuicClientBridge {
                     target.port(),
                     dialTarget.getAddress().getHostAddress(),
                     dialTarget.getPort(),
-                    logicalPin,
+                    logicalPolicy,
                     Duration.ofMillis(QuicConfig.CLIENT_CONNECT_TIMEOUT_MS.get()),
                     Duration.ofMillis(QuicConfig.CLIENT_IDLE_TIMEOUT_MS.get()),
                     ProtocolLimits.PACKET_TRANSPORT
@@ -226,7 +227,7 @@ public final class QuicClientBridge {
     private static InetSocketAddress tryMultiStreamPreflight(
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin logicalPin
+            PinRotationPolicy logicalPolicy
     ) {
         QuicConnectionNegotiator.NegotiatedMulti negotiated;
         try {
@@ -235,7 +236,7 @@ public final class QuicClientBridge {
                     target.port(),
                     dialTarget.getAddress().getHostAddress(),
                     dialTarget.getPort(),
-                    logicalPin,
+                    logicalPolicy,
                     Duration.ofMillis(QuicConfig.CLIENT_CONNECT_TIMEOUT_MS.get()),
                     Duration.ofMillis(QuicConfig.CLIENT_IDLE_TIMEOUT_MS.get()),
                     ProtocolLimits.PACKET_TRANSPORT
@@ -390,7 +391,7 @@ public final class QuicClientBridge {
             negotiated.close();
         }
     }
-    private static CertificatePin findPin(String host, int port) {
+    private static PinRotationPolicy findPinPolicy(String host, int port) {
         List<? extends String> entries;
         try {
             entries = QuicConfig.CLIENT_TRUSTED_SERVER_PINS.get();
@@ -398,40 +399,18 @@ public final class QuicClientBridge {
             LOGGER.warn("LSF QUIC: could not read client.trusted_server_pins: {}", t.toString());
             return null;
         }
-        CertificatePin first = null;
-        for (Object raw : entries) {
-            String spec = String.valueOf(raw).trim();
-            if (spec.isEmpty()) {
-                continue;
-            }
-            CertificatePin pin;
-            try {
-                pin = CertificatePin.parse(spec);
-            } catch (IllegalArgumentException e) {
-                LOGGER.warn("LSF QUIC: ignoring invalid client pin entry '{}': {}", spec, e.getMessage());
-                continue;
-            }
-            if (!pin.isEndpointBound()) {
-                LOGGER.warn("LSF QUIC: ignoring endpoint-independent pin; bind it as <host>:<port>=<sha256>");
-                continue;
-            }
-            if (!pin.appliesTo(host, port)) {
-                continue;
-            }
-            if (first != null) {
-                LOGGER.warn("LSF QUIC: multiple pins configured for {}:{}; using the first one", host, port);
-                break;
-            }
-            first = pin;
+        ServerPinResolver.Resolution resolved = ServerPinResolver.resolveForEndpoint(entries, host, port);
+        for (String warning : resolved.warnings()) {
+            LOGGER.warn("LSF QUIC: {}", warning);
         }
-        return first;
+        return resolved.policy();
     }
 
     private static void serve(
             ServerSocket listener,
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin pin,
+            PinRotationPolicy pin,
             boolean fallbackTcp,
             long id
     ) {
@@ -462,7 +441,7 @@ public final class QuicClientBridge {
             Socket local,
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin logicalPin,
+            PinRotationPolicy logicalPolicy,
             boolean fallbackTcp,
             long id
     ) {
@@ -478,8 +457,9 @@ public final class QuicClientBridge {
                     .build();
             // The pin was selected for the logical user-entered address above. Once selected,
             // the same fingerprint authenticates the already-resolved physical destination.
-            CertificatePin dialPin = CertificatePin.ofHex(logicalPin.hex());
-            session = QuicClientTransport.connect(dialHost, dialPort, dialPin, options);
+            // Phase 4E: the optional previous pin and its expiry are preserved unchanged.
+            PinRotationPolicy dialPolicy = logicalPolicy.withoutEndpointBinding();
+            session = QuicClientTransport.connect(dialHost, dialPort, dialPolicy, options);
         } catch (QuicTransportException e) {
             // No Minecraft byte has been copied from the local socket yet; only here is TCP
             // fallback permitted. A certificate/security failure never falls back.

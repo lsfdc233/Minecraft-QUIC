@@ -3,11 +3,14 @@ package top.lsfstudio.quic.connection;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.transport.CertificatePin;
+import top.lsfstudio.quic.transport.PinRotationPolicy;
 import top.lsfstudio.quic.transport.QuicClientOptions;
 import top.lsfstudio.quic.transport.QuicClientSession;
 import top.lsfstudio.quic.transport.QuicClientTransport;
 import top.lsfstudio.quic.transport.QuicMultiStreamSession;
+import top.lsfstudio.quic.transport.QuicSecurityException;
 import top.lsfstudio.quic.transport.QuicTransportException;
+import top.lsfstudio.quic.transport.SecurityFailureReason;
 
 import java.time.Duration;
 import java.util.Objects;
@@ -68,19 +71,15 @@ public final class QuicConnectionNegotiator {
     }
 
     /**
-     * Opens QUIC with ALPN {@code lsf-quic/2}, creates the initial bidirectional stream and
-     * returns an active packet-aware context.
+     * Phase 2D: opens ALPN {@code lsf-quic/3}, explicitly initializes all five logical
+     * streams (each has its own StreamInit handshake), and returns an active multi-stream
+     * context. Callers must not start Minecraft Login until this returns.
      *
      * @param logicalHost host the user entered; stored in the context and used for logs
      * @param logicalPort port the user entered; stored in the context and used for logs
      * @param dialHost    already-resolved host/IP actually dialled
      * @param dialPort    actually dialled port
      * @param logicalPin  pin selected for logicalHost:logicalPort; its fingerprint authenticates dialHost:dialPort
-     */
-    /**
-     * Phase 2D: opens ALPN {@code lsf-quic/3}, explicitly initializes all five logical
-     * streams (each has its own StreamInit handshake), and returns an active multi-stream
-     * context. Callers must not start Minecraft Login until this returns.
      */
     public static NegotiatedMulti negotiateMultiStreamV2(
             String logicalHost,
@@ -92,14 +91,40 @@ public final class QuicConnectionNegotiator {
             Duration idleTimeout,
             ProtocolLimits limits
     ) throws QuicTransportException {
+        Objects.requireNonNull(logicalPin, "logicalPin");
+        return negotiateMultiStreamV2(logicalHost, logicalPort, dialHost, dialPort,
+                PinRotationPolicy.currentOnly(logicalPin), connectTimeout, idleTimeout, limits);
+    }
+
+    /**
+     * Phase 4E overload: {@code logicalPolicy} is the current-plus-optional-previous policy
+     * selected for the user-visible logical endpoint. Its pins are checked against that
+     * endpoint and then rebound to the already-resolved physical dial target without
+     * losing the previous pin's expiry. No pin can be added from the handshake.
+     */
+    public static NegotiatedMulti negotiateMultiStreamV2(
+            String logicalHost,
+            int logicalPort,
+            String dialHost,
+            int dialPort,
+            PinRotationPolicy logicalPolicy,
+            Duration connectTimeout,
+            Duration idleTimeout,
+            ProtocolLimits limits
+    ) throws QuicTransportException {
         Objects.requireNonNull(logicalHost, "logicalHost");
         Objects.requireNonNull(dialHost, "dialHost");
-        Objects.requireNonNull(logicalPin, "logicalPin");
+        Objects.requireNonNull(logicalPolicy, "logicalPolicy");
         Objects.requireNonNull(connectTimeout, "connectTimeout");
         Objects.requireNonNull(idleTimeout, "idleTimeout");
         Objects.requireNonNull(limits, "limits");
         if (logicalPort < 1 || logicalPort > 65535 || dialPort < 1 || dialPort > 65535) {
             throw new IllegalArgumentException("ports must be in 1..65535");
+        }
+        if (!logicalPolicy.appliesTo(logicalHost, logicalPort)) {
+            throw new QuicSecurityException(SecurityFailureReason.PIN_SCOPE_MISMATCH,
+                    "Certificate pin policy is not scoped to the logical endpoint "
+                            + logicalHost + ":" + logicalPort);
         }
         Duration initTimeout = connectTimeout.compareTo(Duration.ofSeconds(5)) < 0
                 ? Duration.ofSeconds(5) : connectTimeout;
@@ -108,9 +133,9 @@ public final class QuicConnectionNegotiator {
                 .connectTimeout(connectTimeout)
                 .idleTimeout(idleTimeout)
                 .build();
-        CertificatePin dialPin = CertificatePin.ofHex(logicalPin.hex());
+        PinRotationPolicy dialPolicy = logicalPolicy.withoutEndpointBinding();
         QuicMultiStreamSession session = QuicClientTransport.connectMultiStream(
-                dialHost, dialPort, dialPin, options, limits, initTimeout);
+                dialHost, dialPort, dialPolicy, options, limits, initTimeout);
         try {
             LsfConnectionContext context = LsfConnectionContext.negotiatingMultiStream(
                     logicalHost, logicalPort, limits, session.router(), session::close);
@@ -123,6 +148,11 @@ public final class QuicConnectionNegotiator {
         }
     }
 
+    /**
+     * Opens QUIC with ALPN {@code lsf-quic/2}, creates the initial bidirectional stream and
+     * returns an active packet-aware context. {@code logicalPin} is selected for
+     * logicalHost:logicalPort and its fingerprint authenticates dialHost:dialPort.
+     */
     public static Negotiated negotiatePacketV2(
             String logicalHost,
             int logicalPort,
@@ -133,14 +163,39 @@ public final class QuicConnectionNegotiator {
             Duration idleTimeout,
             ProtocolLimits limits
     ) throws QuicTransportException {
+        Objects.requireNonNull(logicalPin, "logicalPin");
+        return negotiatePacketV2(logicalHost, logicalPort, dialHost, dialPort,
+                PinRotationPolicy.currentOnly(logicalPin), connectTimeout, idleTimeout, limits);
+    }
+
+    /**
+     * Phase 4E overload: applies the same current-plus-time-bounded-previous policy as the
+     * raw tunnelling path. A pin/previous-pin expiry failure remains a
+     * {@link QuicSecurityException} and never becomes fallback-allowed.
+     */
+    public static Negotiated negotiatePacketV2(
+            String logicalHost,
+            int logicalPort,
+            String dialHost,
+            int dialPort,
+            PinRotationPolicy logicalPolicy,
+            Duration connectTimeout,
+            Duration idleTimeout,
+            ProtocolLimits limits
+    ) throws QuicTransportException {
         Objects.requireNonNull(logicalHost, "logicalHost");
         Objects.requireNonNull(dialHost, "dialHost");
-        Objects.requireNonNull(logicalPin, "logicalPin");
+        Objects.requireNonNull(logicalPolicy, "logicalPolicy");
         Objects.requireNonNull(connectTimeout, "connectTimeout");
         Objects.requireNonNull(idleTimeout, "idleTimeout");
         Objects.requireNonNull(limits, "limits");
         if (logicalPort < 1 || logicalPort > 65535 || dialPort < 1 || dialPort > 65535) {
             throw new IllegalArgumentException("ports must be in 1..65535");
+        }
+        if (!logicalPolicy.appliesTo(logicalHost, logicalPort)) {
+            throw new QuicSecurityException(SecurityFailureReason.PIN_SCOPE_MISMATCH,
+                    "Certificate pin policy is not scoped to the logical endpoint "
+                            + logicalHost + ":" + logicalPort);
         }
 
         QuicClientOptions options = QuicClientOptions.builder()
@@ -149,8 +204,8 @@ public final class QuicConnectionNegotiator {
                 .idleTimeout(idleTimeout)
                 .build();
         // The pin was selected for the user-visible endpoint; the same fingerprint is the identity of the resolved one.
-        CertificatePin dialPin = CertificatePin.ofHex(logicalPin.hex());
-        QuicClientSession session = QuicClientTransport.connect(dialHost, dialPort, dialPin, options);
+        PinRotationPolicy dialPolicy = logicalPolicy.withoutEndpointBinding();
+        QuicClientSession session = QuicClientTransport.connect(dialHost, dialPort, dialPolicy, options);
         try {
             LsfConnectionContext context = LsfConnectionContext.negotiating(
                     TransportMode.QUIC_PACKET_V2, logicalHost, logicalPort, limits, session::close);

@@ -39,7 +39,10 @@ import java.util.concurrent.TimeoutException;
  * of the pinned-identity policy. A pin failure is reported as
  * {@link QuicSecurityException} with {@code fallbackAllowed() == false}; ordinary
  * handshake unavailability is reported as {@link QuicUnavailableException} with
- * {@code fallbackAllowed() == true}.</p>
+ * {@code fallbackAllowed() == true}. Phase 4E adds overloads taking an immutable
+ * {@link PinRotationPolicy} (current pin plus an optional previous pin accepted only
+ * strictly before its configured expiry); the legacy {@link CertificatePin} overloads
+ * delegate to a current-only policy and keep their behaviour unchanged.</p>
  */
 public final class QuicClientTransport {
 
@@ -56,18 +59,28 @@ public final class QuicClientTransport {
     public static QuicClientSession connect(String host, int port, CertificatePin pin, QuicClientOptions options)
             throws QuicTransportException {
         Objects.requireNonNull(pin, "pin");
+        return connect(host, port, PinRotationPolicy.currentOnly(pin), options);
+    }
+
+    /**
+     * Phase 4E: connects using a current pin plus an optional time-bounded previous pin,
+     * then creates the initial bidirectional stream. Identity is still the explicit
+     * SHA-256 pin policy; no certificate from the network can add or extend a pin.
+     */
+    public static QuicClientSession connect(String host, int port, PinRotationPolicy policy, QuicClientOptions options)
+            throws QuicTransportException {
+        Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(options, "options");
         String targetHost = requireHost(host);
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("Port must be in 1..65535, got " + port);
         }
-        if (!pin.appliesTo(targetHost, port)) {
+        if (!policy.appliesTo(targetHost, port)) {
             throw new QuicSecurityException(SecurityFailureReason.PIN_SCOPE_MISMATCH,
-                    "Certificate pin is scoped to " + pin.boundHost() + ":" + pin.boundPort()
-                            + " and cannot be used for " + targetHost + ":" + port);
+                    scopeMismatchMessage(policy, targetHost, port));
         }
 
-        PinnedTrustManager trustManager = new PinnedTrustManager(pin);
+        PinnedTrustManager trustManager = new PinnedTrustManager(policy);
         QuicClientConnection connection = null;
         try {
             connection = openConnection(targetHost, port, options, trustManager);
@@ -121,6 +134,18 @@ public final class QuicClientTransport {
                                                              QuicClientOptions options, ProtocolLimits limits,
                                                              Duration initTimeout) throws QuicTransportException {
         Objects.requireNonNull(pin, "pin");
+        return connectMultiStream(host, port, PinRotationPolicy.currentOnly(pin), options, limits, initTimeout);
+    }
+
+    /**
+     * Phase 4E multi-stream variant: the same rotation policy semantics as
+     * {@link #connect(String, int, PinRotationPolicy, QuicClientOptions)} apply before any
+     * stream is initialized.
+     */
+    public static QuicMultiStreamSession connectMultiStream(String host, int port, PinRotationPolicy policy,
+                                                             QuicClientOptions options, ProtocolLimits limits,
+                                                             Duration initTimeout) throws QuicTransportException {
+        Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(limits, "limits");
         Objects.requireNonNull(initTimeout, "initTimeout");
@@ -134,13 +159,12 @@ public final class QuicClientTransport {
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("Port must be in 1..65535, got " + port);
         }
-        if (!pin.appliesTo(targetHost, port)) {
+        if (!policy.appliesTo(targetHost, port)) {
             throw new QuicSecurityException(SecurityFailureReason.PIN_SCOPE_MISMATCH,
-                    "Certificate pin is scoped to " + pin.boundHost() + ":" + pin.boundPort()
-                            + " and cannot be used for " + targetHost + ":" + port);
+                    scopeMismatchMessage(policy, targetHost, port));
         }
 
-        PinnedTrustManager trustManager = new PinnedTrustManager(pin);
+        PinnedTrustManager trustManager = new PinnedTrustManager(policy);
         QuicClientConnection connection = null;
         ExecutorService initExecutor = null;
         try {
@@ -318,6 +342,20 @@ public final class QuicClientTransport {
             throw new IllegalArgumentException("Host must not be blank");
         }
         return host.trim();
+    }
+
+    private static String scopeMismatchMessage(PinRotationPolicy policy, String host, int port) {
+        CertificatePin current = policy.currentPin();
+        if (current.isEndpointBound() && !current.appliesTo(host, port)) {
+            return "Certificate pin is scoped to " + current.boundHost() + ":" + current.boundPort()
+                    + " and cannot be used for " + host + ":" + port;
+        }
+        CertificatePin previous = policy.previousPin().orElse(null);
+        if (previous != null && previous.isEndpointBound() && !previous.appliesTo(host, port)) {
+            return "Previous certificate pin is scoped to " + previous.boundHost() + ":" + previous.boundPort()
+                    + " and cannot be used for " + host + ":" + port;
+        }
+        return "Certificate pin policy cannot be used for " + host + ":" + port;
     }
 
     private static void closeQuietly(QuicClientConnection connection) {
