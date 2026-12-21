@@ -272,7 +272,8 @@ public final class QuicClientTransport {
     }
 
     /** Maps ordinary (non-security) IO failures to a finer diagnostic kind without changing fallback. */
-    private static TransportFailureKind classifyUnavailableKind(IOException failure) {
+    /** Package-private pure classifier for deterministic failure-kind tests. */
+    static TransportFailureKind classifyUnavailableKind(IOException failure) {
         String text = (failure.getMessage() == null ? "" : failure.getMessage()).toLowerCase(Locale.ROOT);
         if (text.contains("alpn") || text.contains("application protocol")) {
             return TransportFailureKind.ALPN_MISMATCH;
