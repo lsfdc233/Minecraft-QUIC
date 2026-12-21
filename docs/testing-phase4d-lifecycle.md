@@ -93,3 +93,11 @@ $env:Path="$env:JAVA_HOME\bin;$env:Path"
 8. **未直接计量的 4D.3 项**：Packet Promise 完成/未完成没有专门计数器；Dependency pending 的路径没有新增测试（依赖既有 `MultiStreamRelayTest`）；TCP fallback 负路径没有新增测试（既有安全测试覆盖）。
 9. **时序/平台**：测试使用 loopback UDP、ephemeral 端口（除 restart 测试复用刚释放的 ephemeral 端口）；测试未标注并行执行，线程泄漏断言基于测试前快照，假定 Gradle/JUnit 单 worker 顺序执行。Kwik idle timer 粒度约 1 s，闭耗时约 1.9–3.0 s；机器负载极高时可能变慢，但均有 60–150 s 的 `@Timeout` 上限并带轮询 `await`。`UdpRelayProxy` 只支持单客户端（新源端口即新客户端），对当前每个测试单客户端足够。
 10. **构建环境**：新 worktree 需要 `.research/local-maven`（从主工作区只读复制、ignored）才能离线解析 NeoForge 依赖；这是环境准备，不在提交里。
+
+## 7. 2026-12-22 task-34 复审跟进（Medium-1）
+
+- task-33 复审指出 `UdpFaultInjectionIntegrationTest.completeBlackout...` 与 `switchingToANewUdpPath...` 在 `blackhole()` 后不再发送数据，仅等待 `!isOpen()`，可能只是无流量的普通 idle timeout（假阳性）。已在 `feature/p4f-compat-team` 分支（main 4cd1845 之上）修正该测试：
+  - 黑洞后通过 `pulseUntilClosed` 每 100 ms 在旧流写 1 字节 ack-eliciting 心跳直到会话关闭，断言心跳尝试 > 0；
+  - 断言 `droppedToServer() > 0`（黑洞确实丢掉了发出的心跳数据报）；
+  - 断言关闭耗时 ≥ `idle` 下限；断言 client `ConnectionListener` 恰好 1 次且 `closeReason` 为 `IdleTimeout` 或 `ConnectionLost`（switch 测试也补上原缺的 closeReason 断言）。
+- 实测（全量 2026-12-22，task-34 修正后）：`[p4d-udp] blackout closed client session in 2019 ms; reason=ConnectionLost; heartbeats=20; droppedToServer=22`；`[p4d-udp] switched path: old blackholed session closed in 2018 ms; reason=ConnectionLost; heartbeats=20; droppedToServer=22`（idle=1200 ms）。`UdpFaultInjectionIntegrationTest` 5/5 通过；其余测试与结论不变。
