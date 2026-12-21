@@ -118,6 +118,11 @@ public final class PinRotationPolicy {
      * Returns an equivalent policy whose pins are endpoint-independent, used after the
      * logical host:port has been validated and resolved to the physical dial target.
      * The previous pin and its expiry are preserved.
+     *
+     * <p>This deliberately removes the endpoint binding, mirroring the pre-4E bridge pattern
+     * of re-creating an unbound pin from the validated logical pin's hex. Callers must have
+     * checked {@link #appliesTo(String, int)} for the logical endpoint first; it must never
+     * be called on unvalidated user input.</p>
      */
     public PinRotationPolicy withoutEndpointBinding() {
         if (!current.isEndpointBound() && (previous == null || !previous.isEndpointBound())) {

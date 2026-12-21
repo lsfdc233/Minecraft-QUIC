@@ -25,20 +25,54 @@ import java.util.Objects;
  *       expires when the current match would always win.</li>
  * </ul>
  *
+ * <p><strong>Fail-closed misconfiguration (Phase 4E review follow-up):</strong> if at
+ * least one pin entry targets this endpoint (a valid previous-only entry, or a malformed
+ * entry whose endpoint prefix addresses this host:port) but no usable current pin exists,
+ * the result is {@link Status#MISCONFIGURED} instead of "no pin configured". Callers
+ * must then refuse the connection without any plaintext TCP fallback. Only an endpoint
+ * with no attributable pin intent at all is {@link Status#UNCONFIGURED}, which keeps the
+ * legacy no-pin-then-TCP behaviour. Malformed entries that cannot be attributed to any
+ * endpoint (for example bare hex or a spec without host:port) remain warnings only.</p>
+ *
  * <p>The returned policy is derived exclusively from the supplied local config
  * entries. No network input is accepted here or stored: a server that presents an
  * unknown certificate is rejected and can never teach the client a new pin.</p>
  */
 public final class ServerPinResolver {
 
-    /** Resolution outcome for one endpoint; {@code policy} is null when no usable current pin exists. */
-    public record Resolution(PinRotationPolicy policy, List<String> warnings) {
+    /** Classification of the local pin configuration for one logical endpoint. */
+    public enum Status {
+        /** A usable current pin (and optionally a previous pin) exists. */
+        CONFIGURED,
+        /** No pin entry targets this endpoint at all: legacy "no pin configured" behaviour. */
+        UNCONFIGURED,
+        /** This endpoint has pin-configuration intent but no usable current pin: fail closed, never TCP. */
+        MISCONFIGURED
+    }
+
+    /**
+     * Resolution outcome. {@code policy} is non-null only for {@link Status#CONFIGURED};
+     * {@code problem} is non-null only for {@link Status#MISCONFIGURED} and is safe to log
+     * (it contains only endpoint names and public configuration text, never private material).
+     */
+    public record Resolution(PinRotationPolicy policy, List<String> warnings, Status status, String problem) {
         public Resolution {
+            Objects.requireNonNull(status, "status");
             warnings = List.copyOf(Objects.requireNonNull(warnings, "warnings"));
+            if ((status == Status.CONFIGURED) != (policy != null)) {
+                throw new IllegalArgumentException("policy must be present exactly for CONFIGURED resolutions");
+            }
+            if ((status == Status.MISCONFIGURED) != (problem != null)) {
+                throw new IllegalArgumentException("problem must be present exactly for MISCONFIGURED resolutions");
+            }
         }
 
         public boolean hasPolicy() {
             return policy != null;
+        }
+
+        public boolean isMisconfigured() {
+            return status == Status.MISCONFIGURED;
         }
     }
 
@@ -52,13 +86,16 @@ public final class ServerPinResolver {
             throw new IllegalArgumentException("Port must be in 1..65535, got " + port);
         }
         List<String> warnings = new ArrayList<>();
+        List<String> endpointProblems = new ArrayList<>();
         if (entries == null || entries.isEmpty()) {
-            return new Resolution(null, warnings);
+            return new Resolution(null, warnings, Status.UNCONFIGURED, null);
         }
         TrustedPinEntry currentEntry = null;
         TrustedPinEntry previousEntry = null;
         for (Object raw : entries) {
             if (raw == null) {
+                // Keep the pre-4E observable warning for a null list element.
+                warnings.add("ignoring invalid client pin entry 'null': entry is null");
                 continue;
             }
             String spec = String.valueOf(raw).trim();
@@ -70,6 +107,9 @@ public final class ServerPinResolver {
                 entry = TrustedPinEntry.parse(spec);
             } catch (RuntimeException e) {
                 warnings.add("ignoring invalid client pin entry '" + spec + "': " + e.getMessage());
+                if (CertificatePin.endpointScopeMatches(spec, host, port)) {
+                    endpointProblems.add("malformed pin entry for " + host + ":" + port + " ('" + spec + "')");
+                }
                 continue;
             }
             CertificatePin pin = entry.pin();
@@ -98,18 +138,32 @@ public final class ServerPinResolver {
             if (previousEntry != null) {
                 warnings.add("previous pin configured for " + host + ":" + port
                         + " without a current pin; ignoring the previous pin");
+                endpointProblems.add("only a previous pin is configured for " + host + ":" + port);
             }
-            return new Resolution(null, warnings);
+            if (!endpointProblems.isEmpty()) {
+                String problem = "certificate pin configuration for " + host + ":" + port
+                        + " has no usable current pin: " + String.join("; ", endpointProblems);
+                return new Resolution(null, warnings, Status.MISCONFIGURED, problem);
+            }
+            return new Resolution(null, warnings, Status.UNCONFIGURED, null);
         }
-        if (previousEntry == null) {
-            return new Resolution(PinRotationPolicy.currentOnly(currentEntry.pin()), warnings);
+        try {
+            if (previousEntry == null) {
+                return new Resolution(PinRotationPolicy.currentOnly(currentEntry.pin()), warnings, Status.CONFIGURED, null);
+            }
+            if (MessageDigest.isEqual(currentEntry.pin().sha256(), previousEntry.pin().sha256())) {
+                warnings.add("previous pin for " + host + ":" + port
+                        + " repeats the current fingerprint; ignoring the previous pin");
+                return new Resolution(PinRotationPolicy.currentOnly(currentEntry.pin()), warnings, Status.CONFIGURED, null);
+            }
+            return new Resolution(PinRotationPolicy.of(currentEntry.pin(), previousEntry.pin(),
+                    previousEntry.previousValidUntil()), warnings, Status.CONFIGURED, null);
+        } catch (RuntimeException e) {
+            // A valid current pin exists but the combined policy could not be built: never
+            // let this surface as an exception that a bridge might mistake for unavailability.
+            warnings.add("could not build certificate pin policy for " + host + ":" + port + ": " + e.getMessage());
+            return new Resolution(null, warnings, Status.MISCONFIGURED,
+                    "certificate pin configuration for " + host + ":" + port + " is invalid: " + e.getMessage());
         }
-        if (MessageDigest.isEqual(currentEntry.pin().sha256(), previousEntry.pin().sha256())) {
-            warnings.add("previous pin for " + host + ":" + port
-                    + " repeats the current fingerprint; ignoring the previous pin");
-            return new Resolution(PinRotationPolicy.currentOnly(currentEntry.pin()), warnings);
-        }
-        return new Resolution(PinRotationPolicy.of(currentEntry.pin(), previousEntry.pin(),
-                previousEntry.previousValidUntil()), warnings);
     }
 }

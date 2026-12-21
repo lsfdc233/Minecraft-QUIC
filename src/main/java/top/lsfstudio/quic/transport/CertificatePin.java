@@ -18,8 +18,10 @@ import java.util.Objects;
  * separated by colons, spaces or dashes) and {@code host:port=HEX}
  * (IPv6 hosts must be bracketed, e.g. {@code [::1]:25565=HEX}).</p>
  *
- * <p>This class contains no trust-store logic. The fingerprint is enforced during the
- * TLS handshake by {@link PinnedTrustManager}; a mismatch is a security failure.</p>
+ * <p>This class parses only a single pin value; it does not understand the Phase 4E
+ * rotation suffix {@code ;previous_until=...} (that grammar lives in {@link TrustedPinEntry}).
+ * It contains no trust-store logic. The fingerprint is enforced during the TLS handshake
+ * by {@link PinnedTrustManager}; a mismatch is a security failure.</p>
  */
 public final class CertificatePin {
     /** SHA-256 digest length in bytes. */
@@ -196,6 +198,34 @@ public final class CertificatePin {
             return HexFormat.of().parseHex(compact);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Invalid SHA-256 fingerprint hex: " + raw, e);
+        }
+    }
+
+    /**
+     * Attribution-only helper for the pin-config resolver: whether the endpoint prefix of
+     * {@code spec} addresses {@code host:port}, without requiring the fingerprint or its
+     * attributes to be valid. It is used solely to fail closed when an entry for this
+     * endpoint is malformed and no usable current pin exists; it is never a trust decision.
+     */
+    static boolean endpointScopeMatches(String spec, String host, int port) {
+        if (spec == null || host == null) {
+            return false;
+        }
+        String text = spec.trim();
+        int semicolon = text.indexOf(';');
+        if (semicolon >= 0) {
+            text = text.substring(0, semicolon).trim();
+        }
+        int equals = text.lastIndexOf('=');
+        String endpoint = (equals > 0 ? text.substring(0, equals) : text).trim();
+        if (endpoint.isEmpty()) {
+            return false;
+        }
+        try {
+            Endpoint parsed = parseEndpoint(endpoint, spec);
+            return parsed.host().equalsIgnoreCase(host.trim()) && parsed.port() == port;
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 

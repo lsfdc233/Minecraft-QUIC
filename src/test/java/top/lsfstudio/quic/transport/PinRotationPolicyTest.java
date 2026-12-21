@@ -25,6 +25,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -202,6 +203,8 @@ class PinRotationPolicyTest {
 
         ServerPinResolver.Resolution legacy = ServerPinResolver.resolveForEndpoint(List.of(currentSpec), "play.example.com", 25565);
         assertTrue(legacy.hasPolicy());
+        assertEquals(ServerPinResolver.Status.CONFIGURED, legacy.status());
+        assertNull(legacy.problem());
         assertTrue(legacy.warnings().isEmpty(), legacy.warnings().toString());
         assertEquals(CertificatePin.parse(currentSpec), legacy.policy().currentPin());
         assertTrue(legacy.policy().previousPin().isEmpty());
@@ -210,6 +213,7 @@ class PinRotationPolicyTest {
         ServerPinResolver.Resolution both = ServerPinResolver.resolveForEndpoint(
                 List.of(currentSpec, previousSpec), "PLAY.EXAMPLE.COM", 25565);
         assertTrue(both.hasPolicy());
+        assertEquals(ServerPinResolver.Status.CONFIGURED, both.status());
         assertTrue(both.warnings().isEmpty(), both.warnings().toString());
         assertEquals(HEX_A, both.policy().currentPin().hex());
         assertEquals(HEX_B, both.policy().previousPin().orElseThrow().hex());
@@ -218,13 +222,18 @@ class PinRotationPolicyTest {
         ServerPinResolver.Resolution reversed = ServerPinResolver.resolveForEndpoint(
                 List.of(previousSpec, currentSpec), "play.example.com", 25565);
         assertTrue(reversed.hasPolicy());
+        assertEquals(ServerPinResolver.Status.CONFIGURED, reversed.status());
         assertTrue(reversed.warnings().isEmpty(), reversed.warnings().toString());
         assertEquals(both.policy(), reversed.policy());
 
         ServerPinResolver.Resolution none = ServerPinResolver.resolveForEndpoint(List.of(), "play.example.com", 25565);
         assertFalse(none.hasPolicy());
+        assertEquals(ServerPinResolver.Status.UNCONFIGURED, none.status());
+        assertNull(none.problem());
         assertTrue(none.warnings().isEmpty());
-        assertFalse(ServerPinResolver.resolveForEndpoint(null, "play.example.com", 25565).hasPolicy());
+        ServerPinResolver.Resolution nullEntries = ServerPinResolver.resolveForEndpoint(null, "play.example.com", 25565);
+        assertFalse(nullEntries.hasPolicy());
+        assertEquals(ServerPinResolver.Status.UNCONFIGURED, nullEntries.status());
     }
 
     @Test
@@ -233,18 +242,28 @@ class PinRotationPolicyTest {
         ServerPinResolver.Resolution badAttribute = ServerPinResolver.resolveForEndpoint(
                 List.of(ENDPOINT + "=" + HEX_A + ";expires=2027-01-15T00:00:00Z"), "play.example.com", 25565);
         assertFalse(badAttribute.hasPolicy());
+        assertEquals(ServerPinResolver.Status.MISCONFIGURED, badAttribute.status());
+        assertTrue(badAttribute.isMisconfigured());
+        assertNotNull(badAttribute.problem());
+        assertTrue(badAttribute.problem().contains("no usable current pin"), badAttribute.problem());
+        assertTrue(badAttribute.problem().contains("malformed pin entry"), badAttribute.problem());
         assertEquals(1, badAttribute.warnings().size());
         assertTrue(badAttribute.warnings().get(0).contains("ignoring invalid client pin entry"));
 
         ServerPinResolver.Resolution badInstant = ServerPinResolver.resolveForEndpoint(
                 List.of(ENDPOINT + "=" + HEX_B + ";previous_until=2027-01-15T00:00:00"), "play.example.com", 25565);
         assertFalse(badInstant.hasPolicy());
+        assertEquals(ServerPinResolver.Status.MISCONFIGURED, badInstant.status());
         assertTrue(badInstant.warnings().get(0).contains("ignoring invalid client pin entry"));
 
         // A previous pin is never accepted on its own: it needs a current pin in the same endpoint config.
         ServerPinResolver.Resolution previousOnly = ServerPinResolver.resolveForEndpoint(
                 List.of(ENDPOINT + "=" + HEX_B + ";previous_until=2027-01-15T00:00:00Z"), "play.example.com", 25565);
         assertFalse(previousOnly.hasPolicy());
+        assertEquals(ServerPinResolver.Status.MISCONFIGURED, previousOnly.status());
+        assertTrue(previousOnly.isMisconfigured());
+        assertNotNull(previousOnly.problem());
+        assertTrue(previousOnly.problem().contains("only a previous pin"), previousOnly.problem());
         assertEquals(1, previousOnly.warnings().size());
         assertTrue(previousOnly.warnings().get(0).contains("without a current pin"));
 
@@ -259,11 +278,65 @@ class PinRotationPolicyTest {
                 ENDPOINT + "=" + HEX_A);
         ServerPinResolver.Resolution mixed = ServerPinResolver.resolveForEndpoint(mixedEntries, "play.example.com", 25565);
         assertTrue(mixed.hasPolicy());
+        assertEquals(ServerPinResolver.Status.CONFIGURED, mixed.status());
+        assertNull(mixed.problem());
         assertEquals(HEX_A, mixed.policy().currentPin().hex());
         assertTrue(mixed.policy().previousPin().isEmpty());
-        assertEquals(2, mixed.warnings().size(), mixed.warnings().toString());
+        assertEquals(3, mixed.warnings().size(), mixed.warnings().toString());
         assertTrue(mixed.warnings().stream().anyMatch(w -> w.contains("endpoint-independent")));
-        assertTrue(mixed.warnings().stream().anyMatch(w -> w.contains("ignoring invalid client pin entry")));
+        assertTrue(mixed.warnings().stream().anyMatch(w -> w.contains("ignoring invalid client pin entry 'null'")));
+        assertTrue(mixed.warnings().stream().anyMatch(w -> w.contains("ignoring invalid client pin entry 'not a pin spec'")));
+    }
+
+    @Test
+    void resolverFailsClosedOnlyWhenPinIntentTargetsTheEndpoint() {
+        // Malformed entries for another endpoint must not poison this endpoint.
+        ServerPinResolver.Resolution otherEndpoint = ServerPinResolver.resolveForEndpoint(
+                List.of("other.example.com:25565=" + "zz".repeat(32)), "play.example.com", 25565);
+        assertEquals(ServerPinResolver.Status.UNCONFIGURED, otherEndpoint.status());
+        assertNull(otherEndpoint.policy());
+        assertNull(otherEndpoint.problem());
+
+        // Unattributable garbage / bare hex do not target an endpoint: warning only, legacy unconfigured path.
+        ServerPinResolver.Resolution unattributable = ServerPinResolver.resolveForEndpoint(
+                List.of("not a pin spec", "zz".repeat(32), HEX_C), "play.example.com", 25565);
+        assertEquals(ServerPinResolver.Status.UNCONFIGURED, unattributable.status());
+        assertNull(unattributable.policy());
+        assertNull(unattributable.problem());
+        assertEquals(3, unattributable.warnings().size(), unattributable.warnings().toString());
+
+        ServerPinResolver.Resolution otherPort = ServerPinResolver.resolveForEndpoint(
+                List.of("play.example.com:25566=" + "zz".repeat(32)), "play.example.com", 25565);
+        assertEquals(ServerPinResolver.Status.UNCONFIGURED, otherPort.status());
+
+        // Malformed current entries targeting this endpoint must fail closed, never be treated as unconfigured.
+        ServerPinResolver.Resolution badFingerprint = ServerPinResolver.resolveForEndpoint(
+                List.of(ENDPOINT + "=" + "zz".repeat(32)), "play.example.com", 25565);
+        assertEquals(ServerPinResolver.Status.MISCONFIGURED, badFingerprint.status());
+        assertTrue(badFingerprint.problem().contains("malformed pin entry"), badFingerprint.problem());
+        assertTrue(badFingerprint.problem().contains(ENDPOINT), badFingerprint.problem());
+
+        ServerPinResolver.Resolution noEquals = ServerPinResolver.resolveForEndpoint(
+                List.of(ENDPOINT), "play.example.com", 25565);
+        assertEquals(ServerPinResolver.Status.MISCONFIGURED, noEquals.status());
+        assertTrue(noEquals.problem().contains("malformed pin entry"), noEquals.problem());
+
+        ServerPinResolver.Resolution badPreviousInstant = ServerPinResolver.resolveForEndpoint(
+                List.of(ENDPOINT + "=" + HEX_B + ";previous_until=not-a-date"), "play.example.com", 25565);
+        assertEquals(ServerPinResolver.Status.MISCONFIGURED, badPreviousInstant.status());
+
+        ServerPinResolver.Resolution ipv6 = ServerPinResolver.resolveForEndpoint(
+                List.of("[::1]:25565=" + "zz".repeat(32)), "::1", 25565);
+        assertEquals(ServerPinResolver.Status.MISCONFIGURED, ipv6.status());
+
+        // With a valid current pin, an extra malformed entry is warning-only: TLS still authenticates via current.
+        ServerPinResolver.Resolution validCurrentPlusMalformed = ServerPinResolver.resolveForEndpoint(
+                List.of(ENDPOINT + "=" + HEX_A, ENDPOINT + "=" + "zz".repeat(32)), "play.example.com", 25565);
+        assertEquals(ServerPinResolver.Status.CONFIGURED, validCurrentPlusMalformed.status());
+        assertEquals(HEX_A, validCurrentPlusMalformed.policy().currentPin().hex());
+        assertNull(validCurrentPlusMalformed.problem());
+        assertTrue(validCurrentPlusMalformed.warnings().stream()
+                .anyMatch(w -> w.contains("ignoring invalid client pin entry")));
     }
 
     @Test
@@ -275,6 +348,7 @@ class PinRotationPolicyTest {
                 ENDPOINT + "=" + HEX_C + ";previous_until=2028-01-15T00:00:00Z"),
                 "play.example.com", 25565);
         assertTrue(duplicates.hasPolicy());
+        assertEquals(ServerPinResolver.Status.CONFIGURED, duplicates.status());
         assertEquals(HEX_A, duplicates.policy().currentPin().hex());
         assertEquals(HEX_B, duplicates.policy().previousPin().orElseThrow().hex());
         assertEquals(FIXED_UNTIL, duplicates.policy().previousValidUntil().orElseThrow());
@@ -289,6 +363,7 @@ class PinRotationPolicyTest {
                 ENDPOINT + "=" + HEX_A + ";previous_until=2027-01-15T00:00:00Z"),
                 "play.example.com", 25565);
         assertTrue(repeated.hasPolicy());
+        assertEquals(ServerPinResolver.Status.CONFIGURED, repeated.status());
         assertEquals(HEX_A, repeated.policy().currentPin().hex());
         assertTrue(repeated.policy().previousPin().isEmpty());
         assertEquals(1, repeated.warnings().size());
