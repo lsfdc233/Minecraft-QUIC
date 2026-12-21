@@ -29,6 +29,7 @@ public final class QuicConfig {
     public static final ModConfigSpec.BooleanValue SERVER_ENABLED;
     public static final ModConfigSpec.BooleanValue SERVER_PACKET_AWARE;
     public static final ModConfigSpec.BooleanValue SERVER_MULTI_STREAM;
+    public static final ModConfigSpec.BooleanValue SERVER_PROJECT_REMOTE_ADDRESS;
     public static final ModConfigSpec.BooleanValue SERVER_INTEGRATED_ENABLED;
     public static final ModConfigSpec.ConfigValue<String> SERVER_BIND_ADDRESS;
     public static final ModConfigSpec.ConfigValue<String> SERVER_BACKEND_ADDRESS;
@@ -89,6 +90,9 @@ public final class QuicConfig {
         SERVER_MULTI_STREAM = builder
                 .comment("Phase 2D experimental: additionally register the five-stream ALPN lsf-quic/3 when server.packet_aware=true. Multi-stream needs effective max_bidirectional_streams>=8 and connection_buffer_bytes>=8 MiB (raised at startup when configured lower). Default false keeps Phase 2C single-stream behavior.")
                 .define("multi_stream", false);
+        SERVER_PROJECT_REMOTE_ADDRESS = builder
+                .comment("Phase 5D experimental: project the server-observed initial UDP endpoint from an active packet-aware /2 or /3 LsfConnectionContext onto the Minecraft/Youer Connection semantic address (Connection.address, and getRemoteAddress while the context is active). Plain TCP, /1 raw tunnels and connections without an LSF context are never modified. The Netty channel.remoteAddress() (and Spigot raw-address APIs derived from it) is not changed. Default true; set false to keep the old loopback address semantics without disabling packet-aware transport. See docs/testing-phase5d-projection.md for proxy-forwarding and IPv6 boundaries.")
+                .define("project_remote_address", true);
         SERVER_INTEGRATED_ENABLED = builder
                 .comment("Also start the listener for the integrated single-player/LAN server. Experimental; disabled by default.")
                 .define("integrated_enabled", false);
