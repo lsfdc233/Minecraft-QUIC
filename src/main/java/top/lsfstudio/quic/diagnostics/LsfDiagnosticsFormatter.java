@@ -72,6 +72,7 @@ public final class LsfDiagnosticsFormatter {
                 .append(metrics.totalFramesReceived()).append(" frames / ")
                 .append(metrics.totalBytesReceived()).append(" B\n");
         out.append("congestion state: n/a (Kwik 0.12.5 exposes no congestion-controller state)\n");
+        out.append("note: SERVER backend= is the local Minecraft listener endpoint (not the remote client); reconnect=n/a for non-client rows\n");
         out.append("-- connections (").append(metrics.activeConnections()).append(") --\n");
         if (metrics.connections().isEmpty()) {
             out.append("(none)\n");
@@ -219,9 +220,19 @@ public final class LsfDiagnosticsFormatter {
 
     private static void appendConnectionHeader(StringBuilder out, LsfConnectionSnapshot c) {
         out.append('#').append(c.id()).append(' ').append(c.role()).append(' ').append(c.mode())
-                .append(' ').append(c.state()).append(" target=").append(c.targetHost()).append(':')
-                .append(c.targetPort()).append(" age=").append(c.ageMillis()).append("ms reconnect=")
-                .append(c.reconnectOrdinal()).append('\n');
+                .append(' ').append(c.state());
+        if (c.role() == LsfRole.SERVER) {
+            out.append(" backend=").append(c.targetHost()).append(':').append(c.targetPort());
+        } else {
+            out.append(" target=").append(c.targetHost()).append(':').append(c.targetPort());
+        }
+        out.append(" age=").append(c.ageMillis()).append("ms reconnect=");
+        if (c.role() == LsfRole.CLIENT) {
+            out.append(c.reconnectOrdinal());
+        } else {
+            out.append("n/a");
+        }
+        out.append('\n');
     }
 
     private static void appendQuicLine(StringBuilder out, LsfQuicStats quic) {

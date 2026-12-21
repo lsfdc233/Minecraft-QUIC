@@ -429,38 +429,71 @@ class LsfRelayDiagnosticsTest {
                         && conn.relay().queueOldestAgeNanos() > 0L;
             });
 
-            LsfConnectionSnapshot blocked = find(LsfDiagnosticsManager.snapshot(), ctx.id());
-            assertNotNull(blocked);
+            // Wait for a quiescent spill state while the BULK writer stays blocked: the refill loop may
+            // still be moving records from the spill file into the memory queue, and compaction may
+            // reclaim an already-consumed prefix. Measure real files between two identical snapshots.
+            LsfConnectionSnapshot blocked = null;
+            long diskBytes = 0L;
+            for (int attempt = 0; attempt < 100 && blocked == null; attempt++) {
+                LsfConnectionSnapshot before = find(LsfDiagnosticsManager.snapshot(), ctx.id());
+                if (before == null || before.relay().spillPendingFrames() < 1L) {
+                    Thread.sleep(10L);
+                    continue;
+                }
+                List<Path> sessionDirectories;
+                try (Stream<Path> listing = Files.list(spillDir)) {
+                    sessionDirectories = listing.toList();
+                }
+                assertEquals(1, sessionDirectories.size(), "one relay owns exactly one spill session directory");
+                long measured = 0L;
+                try (Stream<Path> files = Files.list(sessionDirectories.get(0))) {
+                    for (Path file : files.toList()) {
+                        measured += Files.size(file);
+                    }
+                }
+                LsfConnectionSnapshot after = find(LsfDiagnosticsManager.snapshot(), ctx.id());
+                if (after != null
+                        && after.relay().spillPendingFrames() == before.relay().spillPendingFrames()
+                        && after.relay().spillDeliveredFrames() == before.relay().spillDeliveredFrames()
+                        && after.relay().spillFileBytes() == before.relay().spillFileBytes()
+                        && after.relay().spillFileBytes() == measured) {
+                    blocked = after;
+                    diskBytes = measured;
+                } else {
+                    Thread.sleep(10L);
+                }
+            }
+            assertNotNull(blocked, "spill state should settle while the BULK writer stays blocked");
+            assertTrue(diskBytes > 0L);
             assertTrue(blocked.relay().spillEnabled());
             assertEquals("FLOW_BLOCKED", blocked.relay().stream(StreamType.BULK).state());
             assertEquals(blocked.relay().spillPendingBytes(), blocked.relay().stream(StreamType.BULK).spillPendingBytes());
             assertEquals(blocked.relay().spillPendingFrames(), blocked.relay().stream(StreamType.BULK).spillPendingFrames());
-            assertEquals(blocked.relay().spillPendingBytes() + blocked.relay().spillDeliveredBytes(),
-                    blocked.relay().spillFileBytes(),
-                    "single-lane file bytes = pending tail + consumed prefix already refilled to the memory queue");
+            assertTrue(blocked.relay().spillFileBytes() >= blocked.relay().spillPendingBytes(),
+                    "the spill file must at least contain the pending tail");
+            assertTrue(blocked.relay().spillFileBytes()
+                            <= blocked.relay().spillPendingBytes() + blocked.relay().spillDeliveredBytes(),
+                    "consumed records are either still a prefix of the file or were reclaimed by compaction");
+            long reclaimedBytes = blocked.relay().spillPendingBytes() + blocked.relay().spillDeliveredBytes()
+                    - blocked.relay().spillFileBytes();
+            assertTrue(reclaimedBytes >= 0L);
+            if (reclaimedBytes > 0L) {
+                assertTrue(blocked.relay().spillCompactions() > 0L || blocked.relay().spillTruncations() > 0L,
+                        "a file smaller than pending + delivered requires compaction or drain truncation");
+            }
             assertEquals(blocked.relay().spillAppendedBytes(),
                     blocked.relay().spillDeliveredBytes() + blocked.relay().spillPendingBytes());
             assertTrue(blocked.relay().scheduledFrames() >= 1L);
             assertEquals(blocked.relay().scheduledFrames(), blocked.relay().stream(StreamType.BULK).scheduledFrames());
             assertEquals(0L, blocked.relay().stream(StreamType.REALTIME).outboundFrames());
-            assertEquals(blocked.relay().spillFileBytes(), LsfDiagnosticsManager.snapshot().totalSpillFileBytes());
-            assertEquals(blocked.relay().queuedBytes(), LsfDiagnosticsManager.snapshot().totalQueuedBytes());
-
-            List<Path> sessionDirectories;
-            try (Stream<Path> listing = Files.list(spillDir)) {
-                sessionDirectories = listing.toList();
-            }
-            assertEquals(1, sessionDirectories.size(), "one relay owns exactly one spill session directory");
-            long diskBytes = 0L;
-            try (Stream<Path> files = Files.list(sessionDirectories.get(0))) {
-                for (Path file : files.toList()) {
-                    diskBytes += Files.size(file);
-                }
-            }
-            assertTrue(diskBytes > 0L);
             assertEquals(blocked.relay().spillFileBytes(), diskBytes,
                     "snapshot spill bytes must equal the real spill file size");
-            assertEquals(blocked.relay().spillAppendedBytes(), diskBytes);
+            assertTrue(blocked.relay().spillAppendedBytes() >= diskBytes);
+            LsfTransportMetrics current = LsfDiagnosticsManager.snapshot();
+            LsfConnectionSnapshot currentConnection = find(current, ctx.id());
+            assertNotNull(currentConnection);
+            assertEquals(currentConnection.relay().spillFileBytes(), current.totalSpillFileBytes());
+            assertEquals(currentConnection.relay().queuedBytes(), current.totalQueuedBytes());
 
             releaseBulk.countDown();
             awaitUntil("spill drain and FIN bookkeeping", () -> {

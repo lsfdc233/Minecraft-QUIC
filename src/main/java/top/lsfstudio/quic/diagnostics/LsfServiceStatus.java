@@ -15,7 +15,8 @@ public record LsfServiceStatus(
         Objects.requireNonNull(bindAddress, "bindAddress");
     }
 
+    /** A stopped status stamped with the current time, so observers know when the listener went down. */
     public static LsfServiceStatus stopped() {
-        return new LsfServiceStatus(false, -1, "", false, false, 0L);
+        return new LsfServiceStatus(false, -1, "", false, false, System.currentTimeMillis());
     }
 }

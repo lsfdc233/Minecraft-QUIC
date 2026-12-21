@@ -426,7 +426,7 @@ public final class QuicServerService {
             }
         } catch (Throwable t) {
             if (!stopping) {
-                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "packet-bridge", t.getClass().getSimpleName());
+                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "packet-bridge", LsfDiagnosticsManager.failureLabel(t));
                 LOGGER.warn("LSF QUIC packet-aware stream {} could not be bridged to the local Minecraft listener: {}", id, t.toString());
             }
             abortStream(stream);
@@ -476,7 +476,7 @@ public final class QuicServerService {
                         }
                     } else {
                         LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "multi-group",
-                                error.getClass().getSimpleName());
+                                LsfDiagnosticsManager.failureLabel(error));
                         cleanupMultiGroup(c, candidate);
                     }
                 });
@@ -588,7 +588,7 @@ public final class QuicServerService {
             LOGGER.info("LSF QUIC multi-stream group {} ended ({}); frames: {}", id, failed ? "relay error" : "closed", group.manager().summary());
         } catch (Throwable t) {
             if (!stopping) {
-                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "multi-bridge", t.getClass().getSimpleName());
+                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "multi-bridge", LsfDiagnosticsManager.failureLabel(t));
                 LOGGER.warn("LSF QUIC multi-stream group {} could not be bridged to the local Minecraft listener: {}",
                         id, t.toString());
             }

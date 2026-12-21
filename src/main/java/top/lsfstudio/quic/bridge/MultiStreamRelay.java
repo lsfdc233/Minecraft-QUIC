@@ -840,10 +840,19 @@ public final class MultiStreamRelay {
     }
 
     /**
-     * Phase 5A on-demand sampler over one relay's in-memory state. Gauges are read under the relay
-     * lock so queue/mailbox/dependency/spill values are mutually consistent; the lock is never held
-     * across blocking QUIC IO. Counters are atomic because writers and download threads update them
-     * outside that lock. sample() performs no IO, logging or allocation beyond the snapshot itself.
+     * Phase 5A on-demand sampler over one relay's in-memory state. {@link #sample()} holds the relay
+     * lock for the whole read so queue, mailbox, flow, scheduler, spill and ordering gauges are
+     * observed together; the relay never holds that lock across blocking QUIC IO.
+     *
+     * <p>Counter lock timing: {@code recordScheduled} (scheduler thread) and
+     * {@code recordOutboundWritten} (writer thread) run while the relay lock is already held, so
+     * they are ordered with those gauges. {@code recordInboundDelivered} (download thread) runs
+     * under {@code inboundWriteLock}, outside the relay lock, so the inbound frame/byte counters
+     * can advance by one in-flight delivery relative to a snapshot; ordering gauges are still read
+     * safely because {@code inboundOrdering} uses its own monitor while the relay lock is held.
+     * All counters are atomic and monotonic; that bounded skew is the documented weak consistency
+     * of an on-demand diagnostics snapshot. {@code sample()} performs no IO or logging; apart
+     * from the returned immutable snapshot it allocates only short-lived record/array objects.</p>
      */
     static final class RelayDiagnostics implements LsfRelayMetricsSource {
         private final Object lock;

@@ -3,7 +3,7 @@
 - 日期：2026-12-22（UTC 2026-12-21 晚）。
 - 分支 / 基线：`feature/p5-diag-team`，worktree `.worktrees/p5-diag`，已 rebase 到 `main` `be72934`（含 Phase4E pin 轮换 `e7a3a72` 与 Phase4F `9984683`；原提交 `ad89d67` 基于 `f1c8f99`，rebase 后为单一 commit，HEAD 以 `git log` 为准）；未 push。
 - 结论：Phase 5A 的最小内存诊断已实现并接入现有路径；Phase 5C 只完成了**可单测的权限 / 子命令分发 / 文本格式化**逻辑，**没有注册 NeoForge 命令**。Phase 5B 的 HUD/诊断界面、Phase 5D 的 Youer 真实 IP 修复、Phase 5E 的 Youer 核心集成均**未做**，本文件不宣称这些能力。
-- 全量测试（rebase 后）：**258 tests / 46 suites / 0 failures / 0 errors / 0 skipped**（JUnit XML 合计耗时 68.78 s，Gradle 墙钟 1m46s）；rebase 前分支自己运行为 225 tests / 41 suites（全绿），改动前原始基线为 203 tests / 37 suites。新增 22 个测试（4 个新测试类共 21 个，加上真实协商器测试类新增 1 个）；rebase 后 Phase4E/4F 的 `PinRotation*`、`CompatibilityMatrixTest` 等全部通过。
+- 全量测试（task-32 复审跟进后）：**261 tests / 46 suites / 0 failures / 0 errors / 0 skipped**（JUnit XML 合计耗时 66.42 s，Gradle 墙钟 1m31s）；新增 25 个测试（Core 18 + Relay 3 + Lifecycle 2 + Scheduler 1 + Negotiator +1）。rebase 后/复审前曾为 258 tests / 46 suites（全绿）；rebase 前分支为 225 / 41；原始基线为 203 / 37。Phase4E/4F 的 `PinRotation*`、`CompatibilityMatrixTest` 等全部通过。
 - 范围声明：全部验证是 JVM 单元/集成测试（真实 `MultiStreamRelay`、真实 loopback TCP socket、真实 Kwik QUIC 握手 / `QuicConnectionNegotiator`），**不是** Minecraft 实机、不是 NeoForge 命令运行、不是 Youer 实机，也没有碰 25565 或启动游戏/服务端。
 
 ## 0. Rebase 到 main be72934（Phase4E Pin 轮换保留）
@@ -12,7 +12,7 @@
 - 唯一冲突文件 `connection/QuicConnectionNegotiator.java`：保留 Phase4E 的 `CertificatePin` 兼容重载 + `PinRotationPolicy` 重载、`logicalPolicy.appliesTo(logicalHost, logicalPort)` 的 `PIN_SCOPE_MISMATCH` 作用域拒绝，以及 `dialPolicy = logicalPolicy.withoutEndpointBinding()` 后传给 `QuicClientTransport.connect/connectMultiStream`；同时保留诊断的 `context = null`、`registerClientDiagnostics(...)` 注册 / Kwik 统计 / reconnect ordinal、失败 catch 的 `context.close()` 清理与文件尾 helper。两处冲突的旧 `dialPin` 行已丢弃，没有回退 pin 语义。
 - `client/QuicClientBridge.java` 自动合并成功：`findPinPolicy` / `ServerPinResolver` / `PinRotationPolicy` / `withoutEndpointBinding()` 等 Phase4E 语义完整保留；`git diff main -- QuicClientBridge` 只剩诊断的 `recordFallback` / `recordFailure` 与多流 relay 的 `LsfConnectionMetrics` 参数；2C/2D preflight 传入 `PinRotationPolicy` 不变。
 - 其他改动（`MultiStreamRelay` / `LsfConnectionContext` / `QuicServerService` / `LsfStreamScheduler` / diagnostics 包 / 测试 / 文档）无冲突。
-- rebase 后测试：`gradlew.bat --offline test` → `BUILD SUCCESSFUL in 1m 46s`；JUnit XML **46 suites / 258 tests / 0 failures / 0 errors / 0 skipped**（68.78 s）。诊断新增类全部通过：`LsfDiagnosticsCoreTest` 15、`LsfRelayDiagnosticsTest` 3、`LsfDiagnosticsConnectionLifecycleTest` 2、`LsfSchedulerDeficitDiagnosticsTest` 1、`QuicConnectionNegotiatorTest` 6；Phase4E `PinRotationIntegrationTest` 5 / `PinRotationPolicyTest` 9、Phase4F `CompatibilityMatrixTest` 6 也全绿。
+- rebase 后（task-32 复审跟进前）测试：`gradlew.bat --offline test` → `BUILD SUCCESSFUL in 1m 46s`；JUnit XML **46 suites / 258 tests / 0 failures / 0 errors / 0 skipped**（68.78 s）。诊断新增类全部通过：`LsfDiagnosticsCoreTest` 15、`LsfRelayDiagnosticsTest` 3、`LsfDiagnosticsConnectionLifecycleTest` 2、`LsfSchedulerDeficitDiagnosticsTest` 1、`QuicConnectionNegotiatorTest` 6；Phase4E `PinRotationIntegrationTest` 5 / `PinRotationPolicyTest` 9、Phase4F `CompatibilityMatrixTest` 6 也全绿。
 
 ## 1. 新增与修改的文件
 
@@ -39,7 +39,7 @@
 - `scheduler/LsfStreamScheduler.java`：新增只读 `deficit(StreamType)`，不改变 WDRR 行为。
 - `QuicConnectionNegotiatorTest.java`：新增 1 个真实协商器诊断接线测试。
 
-新增测试：`diagnostics/LsfDiagnosticsCoreTest`（15）、`bridge/LsfRelayDiagnosticsTest`（3）、`connection/LsfDiagnosticsConnectionLifecycleTest`（2）、`scheduler/LsfSchedulerDeficitDiagnosticsTest`（1）。未改 README、`docs/testing-phase4.md`、Phase 4 既有测试逻辑。
+新增测试：`diagnostics/LsfDiagnosticsCoreTest`（18，复审跟进前 15）、`bridge/LsfRelayDiagnosticsTest`（3）、`connection/LsfDiagnosticsConnectionLifecycleTest`（2）、`scheduler/LsfSchedulerDeficitDiagnosticsTest`（1）。未改 README、`docs/testing-phase4.md`、Phase 4 既有测试逻辑。
 
 ## 2. 指标项与来源
 
@@ -47,7 +47,7 @@
 
 | 指标 | 字段 / 计算 | 来源 | 说明 / 单位 |
 |---|---|---|---|
-| 连接 / 模式 / 状态 | `id`, `role`, `mode`, `state`, `targetHost`, `targetPort`, `ageMillis` | `LsfConnectionContext.id()/mode()/state()/targetHost()/targetPort()`；注册时的时间戳 | 仅跟踪已创建 `LsfConnectionContext` 的 packet-aware 连接：客户端 2C/2D、服务端 2C/2D |
+| 连接 / 模式 / 状态 | `id`, `role`, `mode`, `state`, `targetHost`, `targetPort`, `ageMillis` | `LsfConnectionContext.id()/mode()/state()/targetHost()/targetPort()`；注册时的时间戳 | 仅跟踪已创建 `LsfConnectionContext` 的 packet-aware 连接：客户端 2C/2D、服务端 2C/2D。`targetHost/targetPort` 对 CLIENT 是用户输入的逻辑服务器端点；对 SERVER 是**本地 Minecraft backend 端点**（不是远端客户端地址），formatter 用 `backend=` 标注 |
 | RTT | `quic.smoothedRttMillis`, `rttVarianceMillis`, `latestRttMillis` | Kwik `QuicConnection.getStats()`（`smoothedRtt()/rttVar()/latestRtt()`） | 毫秒整数（Kwik `RttEstimator` 单位）；仅在快照时采样。首次采样前 Kwik 返回初始估计（约 500 / 125 / 0） |
 | Loss | `quic.lostPackets`, `packetsSent`, 派生 `lossRatePerMille` | Kwik `Statistics.lostPackets()/packetsSent()` | 发送侧累计丢包计数，不是滑动窗口丢包率 |
 | Congestion | 无字段；formatter 固定打印 `congestion: n/a` | Kwik 0.12.5 `Statistics` 未暴露 congestion 状态 | **未采集**，不猜测、不伪造 |
@@ -60,15 +60,16 @@
 | Spill Bytes / Pending | `relay.spillEnabled`, `spillPendingBytes/Frames`, `spillFileBytes`, `spillMaxFileBytes`, `spillAppended*`, `spillDelivered*`, `spillCompactions`, `spillTruncations`；每流 `spillPendingBytes/Frames` | `LsfStreamSpill.stats()` + 每流 `pendingBytes/pendingFrames` | `spillFileBytes` = 各 lane 实际 writeOffset 合计；测试中与 `Files.size` 的真实溢出文件逐字节比较 |
 | Dependency Pending | `relay.dependencyPending`, 每流 `dependencyPending`, `dependencyFramesWithDependency` | `LsfPacketOrderingManager.pendingFrames()/pendingForStream()`；既有 `inboundDependencyFrames` 计数 | pending 为入站因依赖等待的帧数；with-dependency 为入站 dependency!=0 的累计帧数 |
 | Fallback Count | `fallbackCount`, `fallbacksByReason` | `QuicClientBridge` 中实际走普通 TCP 的决策点调用 `recordFallback(reason)` | 原因：`NO_PIN`, `UNRESOLVED_ENDPOINT`, `BRIDGE_SETUP_FAILED`, `PREFLIGHT_UNAVAILABLE`, `UNEXPECTED_PRE_SESSION_FAILURE`。`fallback_tcp=false` 与安全失败不计数；preflight 失败但继续走 2C/tunnel（仍是 QUIC）不计数；因为是在发起 TCP 连接前计数，所以统计的是 fallback 决策，即使随后 TCP 连接失败也已计数 |
-| Reconnect Count | `reconnectCount`, `connections[].reconnectOrdinal` | `QuicConnectionNegotiator` 在客户端 QUIC 会话建立后调用 `recordClientSessionEstablished(logicalHost, logicalPort)` | 进程生命周期内、同一逻辑 `host:port` 每新建立一次 QUIC 会话 ordinal +1；首次为 1 不计数，之后每次全局 `reconnectCount` +1。`LsfReconnectTracker` 为 64 个 endpoint 的有界 LRU；不持久化、不是重连协议 |
-| 最近故障 | `recentFailures`（最多 32 条，保留最新） | `recordFailure(role, source, detail)`；客户端/服务端关键 catch / relay failed 路径 | detail 只有 `TransportFailureKind.name()`、`SECURITY_<kind>`、异常 simple class name 或 `RELAY_ERROR` 等机器标签，不含异常 message / 地址 / 玩家名 |
-| 服务状态 | `service.running/listenPort/bindAddress/packetAware/multiStream/changedAtMillis` | `QuicServerService.start` 成功后设置 RUNNING；`cleanupResources()` 设 STOPPED | 仅在启动 / 停止时更新；不代表实时 listener 探测 |
+| Reconnect Count | `reconnectCount`, `connections[].reconnectOrdinal` | `QuicConnectionNegotiator` 在客户端 QUIC 会话建立后调用 `recordClientSessionEstablished(logicalHost, logicalPort)` | 进程生命周期内、同一逻辑 `host:port` 每新建立一次 QUIC 会话 ordinal +1；首次为 1 不计数，之后每次全局 `reconnectCount` +1。`LsfReconnectTracker` 为 64 个 endpoint 的有界 LRU；不持久化、不是重连协议。**仅 CLIENT 行有数值**：SERVER 行从未调用该函数，`reconnectOrdinal` 只是记录默认值 1，`reconnectCount` 也只累计客户端会话；formatter 对非 CLIENT 行打印 `reconnect=n/a` |
+| 最近故障 | `recentFailures`（最多 32 条，保留最新） | `recordFailure(role, source, detail)`；客户端/服务端关键 catch / relay failed 路径 | detail 由 `LsfDiagnosticsManager.failureLabel(Throwable)` 统一生成：`QuicTransportException` → `TransportFailureKind.name()`（安全失败加 `SECURITY_` 前缀，如 `SECURITY_PIN_MISMATCH`）；其他异常 → simple class name（解包 `CompletionException`/`ExecutionException`，匿名类回退 `UNKNOWN_ERROR`）；relay failed 用常量 `RELAY_ERROR`。绝不含异常 message / 地址 / 玩家名 |
+| 服务状态 | `service.running/listenPort/bindAddress/packetAware/multiStream/changedAtMillis` | `QuicServerService.start` 成功后设置 RUNNING；`cleanupResources()` 设 STOPPED（`LsfServiceStatus.stopped()` 用 `System.currentTimeMillis()` 作为 changedAt） | 仅在启动 / 停止时更新；不代表实时 listener 探测；STOPPED（含测试 reset）的 `changedAtMillis` 不再为 0 |
 | 聚合 | `LsfTransportMetrics` 的 `activeConnections`, `totalConnectionsCreated/Closed`, `total*` 方法 | `LsfDiagnosticsManager.snapshot()` 从当前注册表按值汇总 | 创建/关闭计数单调递增（本次 JVM 内）；`activeConnections` 为当前快照中的连接数 |
 
 ## 3. 接线与生命周期保证
 
 - **多连接不污染**：注册表 `ConcurrentHashMap<Long, Registration>` 以 `LsfConnectionContext.id()`（进程内单调递增）为键，绝不按端口或 streamId 查找；relay 采样器、Kwik 统计源、reconnect ordinal 都在各自 `LsfConnectionMetrics` 句柄上。两条并发 relay 的独立计数与合计在 `LsfRelayDiagnosticsTest` 中验证。
-- **断开清理**：`LsfConnectionContext.close()` 和延迟关闭分支 `onChannelInactive()` 都会调用幂等的 `onContextClosed(id)`；重复关闭不会重复计入 `totalConnectionsClosed`。延迟分支让 Minecraft channel 一断开就从未激活快照移除，而不是等 QUIC drain。快照构建时还会跳过并发中已 `isClosed()` 的上下文。
+- **断开清理**：`LsfConnectionContext.close()` 和延迟关闭分支 `onChannelInactive()` 都会调用幂等的 `onContextClosed(id)`；重复关闭不会重复计入 `totalConnectionsClosed`。延迟分支让 Minecraft channel 一断开就从未激活快照移除，而不是等 QUIC drain。快照构建时对每个连接**只读一次** `context.state()`：读到 `CLOSED` 就跳过，入快照也使用同一个 state（不会出现 `isClosed()==false` 之后又读到 `CLOSED` 并计 active 的竞态，见 §8）。
+- **服务端行的 target / ordinal 语义**：SERVER 行的 `targetHost/targetPort` 来自 `LsfConnectionContext.negotiating*(backendAddress, backendPort)`，是本地 Minecraft backend 监听端点（loopback），**不是远端客户端地址**；`reconnectOrdinal` 只在客户端协商器赋值，SERVER snapshot 中的默认 1 没有“重连次数”含义。`formatConnections` / `formatDiagnostics` 对 SERVER 行打印 `backend=<host>:<port>` 与 `reconnect=n/a`（CLIENT 仍 `target=` + 数值），diagnostics 并带一条 note；`status` 不含逐连接 target。
 - **注册点**：客户端 `QuicConnectionNegotiator.negotiatePacketV2` / `negotiateMultiStreamV2`（`markActive()` 之前）；服务端 `QuicServerService.handlePacketAwareStream` / `startMultiSession`（`markActive()` 之前）。协商阶段创建上下文后若 `markActive` 抛异常，`context.close()` 会移除注册（既有 catch 已补上）。
 - **采样成本**：每帧新增的是 `AtomicLongArray` 的 `incrementAndGet/addAndGet`（仅当该连接带 diagnostics 句柄）；`RelayDiagnostics.sample()` 才在 relay lock 内读取 queue / mailbox / ordering / flow / scheduler 并取 `spill.stats()`；`LsfQuicStatsSource` 只在快照时调用 Kwik `getStats()`。没有新线程、没有定时器、没有磁盘写入、没有诊断日志。
 - **Kwik 统计来源**：客户端 2C/2D 在协商成功后有 `QuicConnection`；服务端 2C 通过把 `lsf-quic/2` 的 ALPN 注册从 `Consumer<QuicStream>` 换为 `ConnectionStreamHandler` 获得连接所有者（不改变 `StreamRelay` 路径）；服务端 2D 用 `group.connection()`。
@@ -95,14 +96,14 @@
 
 | 测试类 | 数量 | 耗时 (JUnit) | 覆盖 |
 |---|---|---|---|
-| `diagnostics.LsfDiagnosticsCoreTest` | 15 | 0.088 s | 多连接隔离与聚合、关闭移除与幂等、NEGOTIATING→ACTIVE→移除、采样异常降级、fallback 分类计数、故障环形缓冲上界、reconnect 计数/大小写/端口/LRU 上界、服务状态、派生状态与平均帧率、formatter 四种输出、权限矩阵、拒绝不泄露、允许分发与未知子命令 |
-| `bridge.LsfRelayDiagnosticsTest` | 3 | 0.529 s | ① 两条真实 `MultiStreamRelay.pump` 并发：各连接 tx/rx 帧数、字节、per-stream、scheduled 与合计不串，结束后保持最终值、context.close 后清空；② 跨流 dependency 等待：pending=1、BULK `WAITING_DEPENDENCY`、目标到达后按序交付两帧并归零；③ 小限额 + 真实 spill：阻塞 BULK writer，queue/mailbox/spill 量规与 `pending+queued+mailbox=10`，快照 `spillFileBytes` 等于真实 `Files.list + Files.size` 溢出文件、`spillAppendedBytes == drained bytes`，放行后 10 帧 FIFO payload 全收、`spillPending=0`、`spillFileBytes=0`、appended==delivered |
-| `connection.LsfDiagnosticsConnectionLifecycleTest` | 2 | 0.006 s | `context.close()` 移除；延迟关闭分支 `onChannelInactive()` 在 transport 关闭前就移除且后续 `close()` 不重复计数 |
-| `scheduler.LsfSchedulerDeficitDiagnosticsTest` | 1 | 0.004 s | `deficit(type)` 初值 / 量化扣除 / reset / null 拒绝，WDRR 选择不变 |
-| `connection.QuicConnectionNegotiatorTest`（既有类 +1） | 6 | 2.461 s（rebase 后） | 真实 Kwik loopback 协商：注册 CLIENT 连接、ACTIVE、mode=QUIC_PACKET_V2、Kwik 统计 `available=true`、close 后注销；同一逻辑 endpoint 第二次建立 ordinal=2 且 `reconnectCount=1` |
+| `diagnostics.LsfDiagnosticsCoreTest` | 18 | 0.176 s | 多连接隔离与聚合、关闭移除与幂等、NEGOTIATING→ACTIVE→移除、采样异常降级、fallback 分类计数、故障环形缓冲上界、reconnect 计数/大小写/端口/LRU 上界、服务状态与 STOPPED 时间戳、派生状态与平均帧率、formatter 四种输出、权限矩阵、拒绝不泄露、允许分发与未知子命令；复审跟进追加：并发 close 不发布 CLOSED、SERVER 行 `backend=`/`reconnect=n/a`、`failureLabel` 统一标签 |
+| `bridge.LsfRelayDiagnosticsTest` | 3 | 0.259 s | ① 两条真实 `MultiStreamRelay.pump` 并发：各连接 tx/rx 帧数、字节、per-stream、scheduled 与合计不串，结束后保持最终值、context.close 后清空；② 跨流 dependency 等待：pending=1、BULK `WAITING_DEPENDENCY`、目标到达后按序交付两帧并归零；③ 小限额 + 真实 spill：阻塞 BULK writer，queue/mailbox/spill 量规与 `pending+queued+mailbox=10`，在静默窗口内两次 snapshot 与真实 `Files.list + Files.size` 对账（`spillFileBytes == diskBytes`），允许 compaction/truncation 回收已消费前缀（reclaimed 不变量；`--rerun` 连跑 3 次通过），放行后 10 帧 FIFO payload 全收、`spillPending=0`、`spillFileBytes=0`、appended==delivered |
+| `connection.LsfDiagnosticsConnectionLifecycleTest` | 2 | 0.002 s | `context.close()` 移除；延迟关闭分支 `onChannelInactive()` 在 transport 关闭前就移除且后续 `close()` 不重复计数 |
+| `scheduler.LsfSchedulerDeficitDiagnosticsTest` | 1 | 0.009 s | `deficit(type)` 初值 / 量化扣除 / reset / null 拒绝，WDRR 选择不变 |
+| `connection.QuicConnectionNegotiatorTest`（既有类 +1） | 6 | 1.443 s（复审后全量） | 真实 Kwik loopback 协商：注册 CLIENT 连接、ACTIVE、mode=QUIC_PACKET_V2、Kwik 统计 `available=true`、close 后注销；同一逻辑 endpoint 第二次建立 ordinal=2 且 `reconnectCount=1` |
 
-- 针对性运行：调试期间先跑过滤测试定位并修正 3 个测试期望/时序问题，再分组重跑通过（`diagnostics.LsfDiagnosticsCoreTest` + `bridge.LsfRelayDiagnosticsTest` 过滤运行退出码 0；`LsfDiagnosticsConnectionLifecycleTest` / `QuicConnectionNegotiatorTest` / `LsfSchedulerDeficitDiagnosticsTest` 在首轮过滤运行中通过），随后执行全量。过滤命令模板见第 8 节。
-- 全量（rebase 后）：`gradlew.bat --offline test` → `BUILD SUCCESSFUL in 1m 46s`；`build/test-results/test/TEST-*.xml` 汇总 **46 suites / 258 tests / 0 failures / 0 errors / 0 skipped**（测试执行合计 68.78 s）。rebase 前分支（基于 `f1c8f99`）自己的全量为 41 suites / 225 tests 全绿；原始基线 203 / 37 全部保持通过；rebase 带入的 Phase4E/4F 测试也通过。
+- 针对性运行：调试期间先跑过滤测试定位并修正 3 个测试期望/时序问题，再分组重跑通过（`diagnostics.LsfDiagnosticsCoreTest` + `bridge.LsfRelayDiagnosticsTest` 过滤运行退出码 0；`LsfDiagnosticsConnectionLifecycleTest` / `QuicConnectionNegotiatorTest` / `LsfSchedulerDeficitDiagnosticsTest` 在首轮过滤运行中通过），随后执行全量。过滤命令模板见第 9 节。
+- 全量（task-32 复审跟进后）：`gradlew.bat --offline test` → `BUILD SUCCESSFUL in 1m 31s`；`build/test-results/test/TEST-*.xml` 汇总 **46 suites / 261 tests / 0 failures / 0 errors / 0 skipped**（测试执行合计 66.42 s）。此前 rebase 后（复审前）为 46 / 258（1m46s / 68.78 s），rebase 前分支为 41 / 225，原始基线 203 / 37，均全绿。
 - 说明：本机上游 Maven 不可达，需在 worktree 内从主工作区复制未跟踪的 `.research/local-maven` 后用 `--offline` 构建；该目录不进提交。Phase 4A 的 `Phase4ASpillAcceptanceTest` 会重写 `docs/evidence/spill-*.log`，本轮运行后已 `git checkout -- docs/evidence` 还原，这些文件不在本分支差异中。
 
 ## 6. 明确未做 / 未自动覆盖
@@ -123,9 +124,21 @@
 - 快照是弱一致点值：计数器与量规在不同线程更新（download 在 `inboundWriteLock` 下更新原子计数，relay lock 负责出站队列 / mailbox / spill 读取）；适合诊断展示，不适合作为严格账务/审计数据。
 - `spillFileBytes` 来自 spill lane 的 `writeOffset`（跨 lane 合计），测试稳态下与真实文件大小相等；并发 append/compaction 中某一瞬间可能与磁盘短暂不一致。
 - `relay` 采样器在 pump 结束后仍挂在 `LsfConnectionMetrics` 上，直到 context.close；这是为了保留最终值可读（测试断言），生命周期与 context 相同，不存在越过连接关闭的保留。
-- 故障 detail 使用异常 simple class name 等短标签，不含 message；如以后把带地址的 message 传进 `recordFailure` 会破坏权限隔离，需保持当前约定。
+- 故障 detail 统一由 `failureLabel(Throwable)` 生成短标签（`TransportFailureKind` / `SECURITY_<kind>` / 异常 simple class name / `UNKNOWN_ERROR` / `RELAY_ERROR`），不含 message；如以后把带地址的 message 传进 `recordFailure` 会破坏权限隔离，需保持当前约定。
 
-## 8. 复现
+## 8. 复审跟进（task-32，追加 commit）
+
+task-30 独立复审无 High/Blocker；2 Medium + 若干 Low 已在本分支 `1e3d429` 之后追加 commit 修复（不改主工作区、不 push）：
+
+- **Medium-1（snapshot 关闭竞态）**：`LsfDiagnosticsManager.snapshot()` 现在对每个 Registration 只调用一次 `context.state()` 并存入局部变量；`state == CLOSED` 直接 `continue`，入快照使用同一个 `state.name()`。不再先 `isClosed()` 再二次 `state()`。新增 `LsfDiagnosticsCoreTest.concurrentCloseNeverPublishesClosedStateInsideTheActiveSnapshot`：300 轮、另一线程并发 close、期间持续 snapshot，断言活动列表永不出现 `state=CLOSED`（只允许 `NEGOTIATING`/`ACTIVE`），close 后该 id 不再出现。
+- **Medium-2（服务端 target/ordinal 语义）**：SERVER 行的 `targetHost/targetPort` 是本地 loopback Minecraft backend 端点，不是远端客户端地址；`reconnectOrdinal` 仅 CLIENT 行有数值。`LsfDiagnosticsFormatter.appendConnectionHeader` 对 SERVER 行输出 `backend=<host>:<port>` 与 `reconnect=n/a`（CLIENT 仍 `target=` / `reconnect=<ordinal>`）；`formatDiagnostics` 增加 `note: SERVER backend= is the local Minecraft listener endpoint ... reconnect=n/a ...`；同步 `LsfConnectionSnapshot` javadoc 与本文档指标表 / §3。新增 `serverRowsShowLocalBackendAndReconnectNotApplicable`。`status` 本来只出总数，不含 target。
+- **Low-1（stopped changedAt）**：`LsfServiceStatus.stopped()` 改用 `System.currentTimeMillis()` 作为 `changedAtMillis`（不再 0）；`cleanupResources()` 与 `resetForTests()` 通过它得到真实 STOPPED 时间。更新 `serviceStatusIsCarriedAndResetToStopped` 断言时间落在调用区间并检查其它 STOPPED 字段。
+- **Low-2（RelayDiagnostics 锁时机注释）**：重写 Javadoc：`sample()` 在整个读取期间持 relay lock；`recordScheduled`（scheduler）与 `recordOutboundWritten`（writer）是在该 lock 已持有时递增计数、与量规有序；`recordInboundDelivered`（download）在 `inboundWriteLock` 下、relay lock 之外递增，因此入站帧/字节计数相对快照最多领先一个在途交付；`inboundOrdering` 用自身 monitor 并在 relay lock 内读取。无行为改动。
+- **Low-4（统一 failure 标签）**：新增 `LsfDiagnosticsManager.failureLabel(Throwable)`：`QuicTransportException` → `TransportFailureKind.name()`（安全失败加 `SECURITY_` 前缀，如 `SECURITY_PIN_MISMATCH`）；其它异常 → simple class name（解包 `CompletionException`/`ExecutionException`，匿名类回退 `UNKNOWN_ERROR`）；`QuicClientBridge` / `QuicServerService` 所有异常 detail 的 `recordFailure` 改走该函数，relay failed 仍为常量 `RELAY_ERROR`。不含异常 message。新增 `failureLabelsAreStableOneTokenStringsAndNeverIncludeMessages`。
+- **测试稳健性修复（复审全量时暴露）**：`LsfRelayDiagnosticsTest` 原先把 `spillFileBytes == spillPendingBytes + spillDeliveredBytes` 当无条件不变量，但 spill lane 的 `compaction` 或排空后的 `truncation` 会回收已消费前缀，在全量负载下的一次时序中该断言失败（不是生产指标错误）。现在等待 spill/refill 静默（前后两次 snapshot 的 pending/delivered/file 字段一致、且与真实 `Files.size` 一致）后断言 `spillFileBytes == diskBytes`（真实文件对账保留）、`spillFileBytes >= spillPendingBytes`、`reclaimed = pending + delivered - fileBytes >= 0` 且 `reclaimed > 0` 时必有 compaction 或 truncation；`spillAppendedBytes == spillDeliveredBytes + spillPendingBytes` 仍恒等。该测试随后 `--rerun` 连跑 3 次 + 全量通过。
+- **复审跟进后测试**：`gradlew.bat --offline test` → `BUILD SUCCESSFUL in 1m 31s`；JUnit XML **46 suites / 261 tests / 0 failures / 0 errors / 0 skipped**（66.42 s）；`LsfDiagnosticsCoreTest` 18（+3）、`LsfRelayDiagnosticsTest` 3（稳定性修复，`--rerun` ×3 通过），其它诊断与 Phase4E/4F 套件全绿。刷新过的 `docs/evidence/*` 已还原。
+
+## 9. 复现
 
 ```powershell
 # 在 .worktrees/p5-diag 下；本机需先复制未跟踪的本地 Maven 镜像后 --offline

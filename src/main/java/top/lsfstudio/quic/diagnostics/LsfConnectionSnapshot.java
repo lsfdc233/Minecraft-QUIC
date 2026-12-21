@@ -4,7 +4,15 @@ import top.lsfstudio.quic.connection.TransportMode;
 
 import java.util.Objects;
 
-/** Immutable point-in-time view of one tracked connection. */
+/**
+ * Immutable point-in-time view of one tracked connection.
+ *
+ * <p>{@code targetHost}/{@code targetPort} are the user-entered logical server endpoint for
+ * {@link LsfRole#CLIENT} connections, but the local Minecraft backend endpoint for
+ * {@link LsfRole#SERVER} connections (never the remote client address). {@code reconnectOrdinal}
+ * is assigned by the client negotiator only and is meaningless for server rows; the formatter
+ * prints {@code reconnect=n/a} for them.</p>
+ */
 public record LsfConnectionSnapshot(
         long id,
         LsfRole role,

@@ -1,6 +1,7 @@
 package top.lsfstudio.quic.diagnostics;
 
 import top.lsfstudio.quic.connection.LsfConnectionContext;
+import top.lsfstudio.quic.transport.QuicTransportException;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -9,7 +10,9 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -125,7 +128,10 @@ public final class LsfDiagnosticsManager {
         List<LsfConnectionSnapshot> connections = new ArrayList<>();
         for (Registration registration : ACTIVE.values()) {
             LsfConnectionContext context = registration.context();
-            if (context.isClosed()) {
+            // Read the lifecycle state exactly once. Checking isClosed() and then calling state()
+            // again let a concurrent close publish state=CLOSED inside the active list (review M1).
+            LsfConnectionContext.State state = context.state();
+            if (state == LsfConnectionContext.State.CLOSED) {
                 continue; // close() removes concurrently; never publish an already-closed session as active
             }
             LsfConnectionMetrics metrics = registration.metrics();
@@ -133,7 +139,7 @@ public final class LsfDiagnosticsManager {
                     context.id(),
                     registration.role(),
                     context.mode(),
-                    context.state().name(),
+                    state.name(),
                     context.targetHost(),
                     context.targetPort(),
                     Math.max(0L, now - metrics.createdAtMillis()),
@@ -156,6 +162,27 @@ public final class LsfDiagnosticsManager {
         return new LsfTransportMetrics(now, serviceStatus, TOTAL_CONNECTIONS_CREATED.get(),
                 TOTAL_CONNECTIONS_CLOSED.get(), fallbackCount, fallbacks, RECONNECT_COUNT.get(),
                 connections, failures);
+    }
+
+    /**
+     * Stable one-token label for a recent-failure detail. Transport failures use the
+     * machine-readable {@code TransportFailureKind} (with a {@code SECURITY_} prefix for security
+     * failures); other throwables use their simple class name (unwrapping CompletionException /
+     * ExecutionException, and falling back to {@code UNKNOWN_ERROR} for anonymous classes).
+     * Exception messages are never included, so addresses and player data cannot leak.
+     */
+    public static String failureLabel(Throwable failure) {
+        Objects.requireNonNull(failure, "failure");
+        if (failure instanceof QuicTransportException transport) {
+            String kind = transport.failureKind().name();
+            return transport.isSecurityFailure() ? "SECURITY_" + kind : kind;
+        }
+        if ((failure instanceof CompletionException || failure instanceof ExecutionException)
+                && failure.getCause() != null) {
+            return failureLabel(failure.getCause());
+        }
+        String simpleName = failure.getClass().getSimpleName();
+        return simpleName.isEmpty() ? "UNKNOWN_ERROR" : simpleName;
     }
 
     /** Test-only: clears every in-memory counter, the registry and bounded failure history. */

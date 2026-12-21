@@ -7,8 +7,19 @@ import top.lsfstudio.quic.connection.LsfConnectionContext;
 import top.lsfstudio.quic.connection.TransportMode;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.transport.QuicSecurityException;
+import top.lsfstudio.quic.transport.QuicTransportException;
+import top.lsfstudio.quic.transport.SecurityFailureReason;
+import top.lsfstudio.quic.transport.TransportFailureKind;
 
+import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -248,9 +259,107 @@ class LsfDiagnosticsCoreTest {
         assertEquals("0.0.0.0", status.bindAddress());
         assertTrue(status.packetAware());
         assertTrue(status.multiStream());
+        long beforeReset = System.currentTimeMillis();
         LsfDiagnosticsManager.resetForTests();
-        assertFalse(LsfDiagnosticsManager.snapshot().service().running());
-        assertEquals(LsfServiceStatus.stopped(), LsfDiagnosticsManager.snapshot().service());
+        LsfServiceStatus stopped = LsfDiagnosticsManager.snapshot().service();
+        assertFalse(stopped.running());
+        assertEquals(-1, stopped.listenPort());
+        assertEquals("", stopped.bindAddress());
+        assertFalse(stopped.packetAware());
+        assertFalse(stopped.multiStream());
+        assertTrue(stopped.changedAtMillis() >= beforeReset, "stopped status uses a real current timestamp, not 0");
+        assertTrue(stopped.changedAtMillis() <= System.currentTimeMillis());
+
+        long beforeFactory = System.currentTimeMillis();
+        LsfServiceStatus factory = LsfServiceStatus.stopped();
+        assertTrue(factory.changedAtMillis() >= beforeFactory);
+        assertTrue(factory.changedAtMillis() <= System.currentTimeMillis());
+    }
+
+    @Test
+    void serverRowsShowLocalBackendAndReconnectNotApplicable() {
+        LsfConnectionContext ctx = context("127.0.0.1", 25565);
+        LsfDiagnosticsManager.attachContext(ctx, LsfRole.SERVER);
+        ctx.markActive();
+        LsfConnectionSnapshot server = LsfDiagnosticsManager.snapshot().connections().get(0);
+        assertEquals(LsfRole.SERVER, server.role());
+        assertEquals("127.0.0.1", server.targetHost());
+        assertEquals(25565, server.targetPort());
+        assertEquals(1, server.reconnectOrdinal(), "the record keeps its internal default; meaning is client-only");
+
+        LsfTransportMetrics snapshot = LsfDiagnosticsManager.snapshot();
+        String connections = LsfDiagnosticsFormatter.formatConnections(snapshot);
+        assertTrue(connections.contains("#" + ctx.id() + " SERVER QUIC_PACKET_V2 ACTIVE backend=127.0.0.1:25565"));
+        assertTrue(connections.contains("reconnect=n/a"));
+        assertFalse(connections.contains("target=127.0.0.1"));
+        assertFalse(connections.contains("reconnect=1"));
+        String diagnostics = LsfDiagnosticsFormatter.formatDiagnostics(snapshot);
+        assertTrue(diagnostics.contains("backend=127.0.0.1:25565"));
+        assertTrue(diagnostics.contains("reconnect=n/a"));
+        assertTrue(diagnostics.contains("note: SERVER backend= is the local Minecraft listener endpoint"));
+        assertEquals(0L, snapshot.reconnectCount(), "server rows never contribute to client reconnect count");
+        ctx.close();
+    }
+
+    private static final class TestUnavailableException extends QuicTransportException {
+        TestUnavailableException(TransportFailureKind kind) {
+            super(Category.UNAVAILABLE, kind, "message very-secret.example.test must not leak", null);
+        }
+    }
+
+    @Test
+    void failureLabelsAreStableOneTokenStringsAndNeverIncludeMessages() {
+        assertEquals("QUIC_TIMEOUT", LsfDiagnosticsManager.failureLabel(
+                new TestUnavailableException(TransportFailureKind.QUIC_TIMEOUT)));
+        assertEquals("SECURITY_PIN_MISMATCH", LsfDiagnosticsManager.failureLabel(
+                new QuicSecurityException(SecurityFailureReason.PIN_MISMATCH, "very-secret.example.test")));
+        assertEquals("IOException", LsfDiagnosticsManager.failureLabel(new IOException("very-secret.example.test")));
+        assertEquals("RuntimeException", LsfDiagnosticsManager.failureLabel(new RuntimeException("very-secret.example.test")));
+        assertEquals("UNKNOWN_ERROR", LsfDiagnosticsManager.failureLabel(new RuntimeException() { }));
+        assertEquals("IOException", LsfDiagnosticsManager.failureLabel(
+                new CompletionException(new IOException("wrapped"))), "CompletionException is unwrapped");
+        assertFalse(LsfDiagnosticsManager.failureLabel(new IOException("very-secret.example.test"))
+                .contains("very-secret"), "labels never carry exception messages");
+        assertThrows(NullPointerException.class, () -> LsfDiagnosticsManager.failureLabel(null));
+    }
+
+    @Test
+    void concurrentCloseNeverPublishesClosedStateInsideTheActiveSnapshot() throws Exception {
+        ExecutorService closer = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "diag-close-race");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            for (int i = 0; i < 300; i++) {
+                LsfConnectionContext ctx = context("race-" + i + ".example.test", 25565);
+                LsfDiagnosticsManager.attachContext(ctx, LsfRole.CLIENT);
+                ctx.markActive();
+                CountDownLatch start = new CountDownLatch(1);
+                Future<?> closing = closer.submit(() -> {
+                    start.await();
+                    ctx.close();
+                    return null;
+                });
+                start.countDown();
+                for (int sample = 0; sample < 8; sample++) {
+                    LsfTransportMetrics snapshot = LsfDiagnosticsManager.snapshot();
+                    // M1 regression: snapshot reads the lifecycle state exactly once. A context that
+                    // closes during the scan is either omitted or published with its real non-CLOSED
+                    // state; it must never appear as CLOSED among activeConnections.
+                    for (LsfConnectionSnapshot connection : snapshot.connections()) {
+                        assertFalse("CLOSED".equals(connection.state()),
+                                "CLOSED context must never be counted as an active connection");
+                        assertTrue("ACTIVE".equals(connection.state()) || "NEGOTIATING".equals(connection.state()));
+                    }
+                }
+                closing.get(5, TimeUnit.SECONDS);
+                LsfTransportMetrics after = LsfDiagnosticsManager.snapshot();
+                assertFalse(after.connections().stream().anyMatch(connection -> connection.id() == ctx.id()));
+            }
+        } finally {
+            closer.shutdownNow();
+        }
     }
 
     @Test
@@ -332,6 +441,7 @@ class LsfDiagnosticsCoreTest {
         assertTrue(diagnostics.contains("tx: 10 frames / 1000 B; rx: 4 frames / 400 B"));
         assertTrue(diagnostics.contains("congestion state: n/a"));
         assertTrue(diagnostics.contains("-- connections (1) --"));
+        assertTrue(diagnostics.contains("note: SERVER backend= is the local Minecraft listener endpoint"));
         assertTrue(diagnostics.contains("S1 Realtime state=FLOW_BLOCKED queue=123 B/2f queueDelay=5ms"));
         assertTrue(diagnostics.contains("deficit=123B scheduled=4 spill=77 B/1f dependencyPending=1 tx=1000 B/10f rx=400 B/4f"));
         assertTrue(diagnostics.contains("S0 Control state=IDLE"));
