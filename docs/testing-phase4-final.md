@@ -20,6 +20,11 @@
 | Phase 5C command | `92adf60` + merge 9230dc5：真实 NeoForge `RegisterCommandsEvent` 注册 `/lsfquic status|players|connections|diagnostics`；纯 runtime 路由；真实 Brigadier 权限 0–4 测试9个；拒绝前不取样、players 诚实空映射；复审 Medium-1 文档已补充 snapshot 可能在 relay lock 后被同步 spill IO 拖住 | 未实机聊天栏/console/真实权限提供者；players 无真实玩家→连接映射；报告任务36/复审39 |
 | Phase 5D peer | `1dae497` Youer remote IP 研究报告（450行，file:line+patch 草案）；`aa77441` LSF 侧捕获 server-observed initial QUIC UDP remote endpoint（Kwik `getInitialRemoteAddress`）并只读暴露于 /2 /3 的服务器上下文；普通TCP不继承、不读客户端输入、migration启用时fail-closed；task-38 初版7 tests，task-41 补生产 /2 /3 handler 接线测试2个（累计9） | /1 raw tunnel 仍未捕获 peer；未做 Youer Mixin/地址投影；未实机/未真迁移；Youer核心未改；remoteAddress 仅 observed initial UDP endpoint，非 authenticated/unforgeable identity（Kwik acceptEarlyData=true 0-RTT 边界） |
 
+## 真实 dedicated server smoke（2026-12-22）
+
+- 在 dev 环境用 `gradlew runServer` 启动 dedicated server（25570，offline），Mod 成功加载并监听 UDP 25570；日志见 `docs/evidence/phase5-real-server-smoke.log`。
+- 只验证到启动加载/无启动异常；通过终端 stdin 发送 `lsfquic status` 未得到服务器响应，因此真实 console 命令输出仍未验证；SIGINT 停止后 25570 free，25565 PID 23540 始终未动。
+
 ## 复审
 
 - task-27：Phase4E 复审无 High/Blocker；Medium-1 fail-open TCP 已由 task-28/31 修复（4cd1845）。

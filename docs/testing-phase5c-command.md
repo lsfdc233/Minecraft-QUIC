@@ -143,3 +143,9 @@ Remove-Item -Recurse -Force logs # 可选：测试加载 Minecraft 日志实现�
 6. **错误边界**：未知子命令交给 Brigadier 标准语法错误；若需要自定义 usage 错误文本或更严格隐藏子命令存在性（tab 补全会显示四个 literal 名称），需要另行决策；当前四个子命令名本身不视为敏感信息。
 7. **既有 Phase 5 数据边界仍适用**：只覆盖注册到 `LsfDiagnosticsManager` 的 packet-aware 2C/2D 连接；Phase 1 raw tunnel 与普通 TCP 不在表中；`SERVER backend=` 是本地 Minecraft 后端而不是远端客户端地址；`congestion` 仍是 `n/a`。这些来自既有 Phase 5A 快照语义，本轮未改变，详见 `docs/testing-phase5-diag.md`。
 8. **变更范围**：未改 `README.md`、`docs/testing-phase4.md`、既有测试源码或生产协议/配置默认值；`docs/testing-phase5-diag.md` 仅顶部增加指向本文件的后续说明。
+## 8. 真实 dedicated server 启动 smoke（2026-12-22，部分验证）
+
+- 在 `main 8bf668d` 用 `gradlew.bat runServer --no-daemon --console=plain` 启动 dev dedicated server；`run/server.properties`：`server-port=25570`, `online-mode=false`。日志证据：`docs/evidence/phase5-real-server-smoke.log`。
+- 结果：Mod 列表含 `LSF QUIC Transport 0.1.0-alpha.1`；`LSF QUIC Transport loaded`；`Done (...)`；UDP 25570 进入 `LSF QUIC listening`（multi-stream enabled）；启动期间无 command/mixin 异常。**说明真实 mod 生命周期加载与 `RegisterCommandsEvent` 监听器注册至少没有导致启动失败**。
+- 尝试通过终端 stdin 向 server console 输入 `lsfquic status`，但 Gradle `runServer` 在该测试终端下没有返回控制台响应（stdin 未能有效送达/不可观测），因此 **真实 console 中命令输出、权限与多行排版仍未验证**，不得把本 smoke 说成完整命令实机验收。
+- SIGINT 停止后 `25570` 未监听；启动前后 25565 始终只由既有 PID 23540 监听，未触碰、未重启、未发流量。两次启动均未观察到新异常。
