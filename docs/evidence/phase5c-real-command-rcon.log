@@ -1,0 +1,40 @@
+===== RCON: lsfquic status =====
+LSF QUIC status
+server: RUNNING
+listen: udp://0.0.0.0:25570 (packet_aware=true, multi_stream=true)
+active quic connections: 0
+connections created: 0, closed: 0
+fallback count: 0
+reconnect count: 0
+
+
+===== RCON: lsfquic players =====
+LSF QUIC players (0 mapped)
+note: per-player transport mapping is not implemented; no player rows are fabricated and this is not an online-player count
+
+
+===== RCON: lsfquic connections =====
+LSF QUIC connections (0 active)
+(none)
+
+
+===== RCON: lsfquic diagnostics =====
+LSF QUIC diagnostics
+-- service --
+server: RUNNING
+listen: udp://0.0.0.0:25570 (packet_aware=true, multi_stream=true)
+connections created: 0, closed: 0
+fallback count: 0
+reconnect count: 0
+-- aggregate --
+queued: 0 B / 0 frames; mailbox: 0 B / 0 frames
+spill pending: 0 B / 0 frames; spill file: 0 B; dependency pending: 0
+tx: 0 frames / 0 B; rx: 0 frames / 0 B
+congestion state: n/a (Kwik 0.12.5 exposes no congestion-controller state)
+note: SERVER backend= is the local Minecraft listener endpoint (not the remote client); reconnect=n/a for non-client rows
+-- connections (0) --
+(none)
+-- recent failures (0) --
+(none)
+
+

@@ -23,7 +23,7 @@
 ## 真实 dedicated server smoke（2026-12-22）
 
 - 在 dev 环境用 `gradlew runServer` 启动 dedicated server（25570，offline），Mod 成功加载并监听 UDP 25570；日志见 `docs/evidence/phase5-real-server-smoke.log`。
-- 只验证到启动加载/无启动异常；通过终端 stdin 发送 `lsfquic status` 未得到服务器响应，因此真实 console 命令输出仍未验证；SIGINT 停止后 25570 free，25565 PID 23540 始终未动。
+- 启动加载成功；终端 stdin 不可观测后改用**临时本地 RCON**，以 console 权限真实执行四个 `/lsfquic` 子命令并得到正确输出（证据 `docs/evidence/phase5c-real-command-rcon.log`）；RCON 配置已恢复，通过 RCON stop 正常停服，25570/25576 free，25565 PID23540 始终未动。低权限玩家/聊天栏未实机。
 
 ## 复审
 

@@ -135,8 +135,8 @@ Remove-Item -Recurse -Force logs # 可选：测试加载 Minecraft 日志实现�
 
 ## 7. 明确未验证 / 风险与后续边界
 
-1. **未实机 / 未进入服务器生命周期**：没有启动 Minecraft 客户端/服务端、没有在真实聊天栏或 dedicated console 键入 `/lsfquic`、没有连接 25565。`LsfQuic` 构造器里的 `NeoForge.EVENT_BUS.addListener(LsfQuicCommand::onRegisterCommands)` 与真实事件总线派发只做了编译与打包检查；适配器测试是直接调用监听方法并以真实 `RegisterCommandsEvent` 对象进入真实 Brigadier dispatcher，并非运行中的 mod 生命周期。
-2. **未验证真实权限提供者**：只用 `CommandSourceStack.hasPermission(int)` 注入的 vanilla 级别 0–4 测试；未在 OP 列表、dedicated console、单机作弊开关、权限插件（如 LuckPerms）下实机验证。`effectivePermissionLevel` 只探测 0..4 级，反映 vanilla/NeoForge 级别阈值；对权限系统返回的非标准/超过 4 级行为不宣称。
+1. **实机范围有限**：2026-12-22 已用 dev `runServer` 启动真实 dedicated server（25570），并通过临时 RCON 实际执行 `/lsfquic status|players|connections|diagnostics`（见 §9，证据 `docs/evidence/phase5c-real-command-rcon.log`）。但仍**没有**真实 Minecraft 客户端/PCL、没有在玩家聊天栏输入、没有连接 25565；命令的多人玩家/聊天栏排版仍未验证。RCON 是 console permission=4，不等同于普通玩家/OP 实机。
+2. **权限只做了单测 + RCON console=4 实机**：低权限 0–3 仅由真实 Brigadier 的 `CommandSourceStack.hasPermission(int)` 注入测试验证；未在 OP 列表、普通玩家聊天栏、单机作弊开关、权限插件（如 LuckPerms）下实机验证。`effectivePermissionLevel` 只探测 0..4 级，反映 vanilla/NeoForge 级别阈值；对权限系统返回的非标准/超过 4 级行为不宣称。
 3. **未验证实际聊天 UI 的多行排版**：测试断言的是 `Component.getString()` 的完整多行文本；客户端聊天栏是否按行换行显示未实机查看（服务端控制台/日志文本为原始多行字符串）。
 4. **`players` 无真实映射**：如上，只有故意空的视图与说明；多玩家显示准确性、断线清理、每玩家 transport 归因都未实现/未验收。
 5. **性能无 benchmark / 可能被 spill IO 间接阻塞**：`snapshot()` 的 O(连接数) 遍历与锁竞争未做延迟测量/压力测试；不建议把 `/lsfquic` 作为高频轮询接口。命令在 server 线程同步执行，没有异步调度/超时保护；snapshot 获取的 relay lock 可能正被持锁的同步 spill 文件 IO 占用（复审 Medium-1），慢盘下 server 线程可能被间接阻塞。极大连接数或慢盘下仍可能占用主线程时间。
@@ -147,5 +147,21 @@ Remove-Item -Recurse -Force logs # 可选：测试加载 Minecraft 日志实现�
 
 - 在 `main 8bf668d` 用 `gradlew.bat runServer --no-daemon --console=plain` 启动 dev dedicated server；`run/server.properties`：`server-port=25570`, `online-mode=false`。日志证据：`docs/evidence/phase5-real-server-smoke.log`。
 - 结果：Mod 列表含 `LSF QUIC Transport 0.1.0-alpha.1`；`LSF QUIC Transport loaded`；`Done (...)`；UDP 25570 进入 `LSF QUIC listening`（multi-stream enabled）；启动期间无 command/mixin 异常。**说明真实 mod 生命周期加载与 `RegisterCommandsEvent` 监听器注册至少没有导致启动失败**。
-- 尝试通过终端 stdin 向 server console 输入 `lsfquic status`，但 Gradle `runServer` 在该测试终端下没有返回控制台响应（stdin 未能有效送达/不可观测），因此 **真实 console 中命令输出、权限与多行排版仍未验证**，不得把本 smoke 说成完整命令实机验收。
-- SIGINT 停止后 `25570` 未监听；启动前后 25565 始终只由既有 PID 23540 监听，未触碰、未重启、未发流量。两次启动均未观察到新异常。
+- 初次尝试通过终端 stdin 向 server console 输入 `lsfquic status` 未观察到响应（Gradle `runServer` 在该测试终端下 stdin 未有效送达）；随后启用仅测试用的本地 RCON 成功完成真实命令验收（§9）。
+- 两次启动均无新异常；通过 RCON `stop` / SIGINT 停止后 `25570` 未监听；启动前后 25565 始终只由既有 PID 23540 监听，未触碰、未重启、未发流量。
+
+## 9. 真实 `/lsfquic` 命令通过 RCON 验收（2026-12-22）
+
+- 在 `run/server.properties` **临时**启用 `enable-rcon=true`、`rcon.port=25576`、一次性密码后启动 dev dedicated server（25570, offline）；测试结束已用备份恢复原配置（`enable-rcon=false`、空 rcon.password、rcon.port 原 25575）。
+- 通过自写最小 RCON 客户端（`.research/logs/rcon-query.ps1`，临时未入库）以 **console permission level 4** 执行：
+
+| 命令 | 实际响应摘要 |
+|---|---|
+| `/lsfquic status` | `LSF QUIC status`；`server: RUNNING`；`listen: udp://0.0.0.0:25570 (packet_aware=true, multi_stream=true)`；`active quic connections: 0`；`connections created: 0, closed: 0`；`fallback count: 0`；`reconnect count: 0` |
+| `/lsfquic players` | `LSF QUIC players (0 mapped)` + `note: per-player transport mapping is not implemented; ... not an online-player count` |
+| `/lsfquic connections` | `LSF QUIC connections (0 active)` + `(none)` |
+| `/lsfquic diagnostics` | 服务 RUNNING/listen/created/closed/fallback/reconnect；aggregate queued/mailbox/spill/dependency/tx/rx 全 0；congestion `n/a`；SERVER backend note；connections0；recent failures0 |
+| `/lsfquic nope` | Brigadier `Incorrect argument for command` + usage marker（未崩溃、无数值泄露） |
+
+- 证据：`docs/evidence/phase5c-real-command-rcon.log`。用 RCON `stop` 触发正常保存并停服（日志显示 `Stopping the server`、all chunks saved、RCON Listener stopped、BUILD SUCCESSFUL）；25570/25576 已确认释放，25565 仍仅 PID23540。
+- 这证明：**真实 dedicated server 生命周期中命令注册成功且四个子命令可实际执行并返回格式化快照**。仍不证明：低权限玩家实机、多人玩家映射、聊天栏多行显示、权限插件。
