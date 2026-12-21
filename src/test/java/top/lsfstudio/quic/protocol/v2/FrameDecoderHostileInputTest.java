@@ -87,4 +87,23 @@ class FrameDecoderHostileInputTest {
                 "mutation matrix should exercise both accepted and rejected mutations: accepted=" + accepted
                         + " rejected=" + rejected);
     }
+
+    @Test
+    void partialFeedsOfAMaxLegalFrameNeverExceedConfiguredBufferingBound() throws Exception {
+        ProtocolLimits limits = new ProtocolLimits(1024, 900, 64, 65536L, 16384L, 250L);
+        Frame original = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                StreamType.BULK.defaultPriority(), 7L, 0L, 0x27, new byte[800]);
+        byte[] encoded = FrameCodec.encode(original, limits);
+        assertTrue(encoded.length <= limits.maxFrameSize());
+        FrameDecoder decoder = new FrameDecoder(limits);
+        List<Frame> decoded = new java.util.ArrayList<>();
+        for (int i = 0; i < encoded.length; i++) {
+            decoded.addAll(decoder.feed(new byte[]{encoded[i]}));
+            assertTrue(decoder.bufferedBytes() <= limits.maxFrameSize(),
+                    "partial frame buffered " + decoder.bufferedBytes() + " > maxFrameSize after byte " + i);
+        }
+        assertEquals(1, decoded.size());
+        assertEquals(7L, decoded.get(0).sequence());
+        assertEquals(0, decoder.bufferedBytes());
+    }
 }
