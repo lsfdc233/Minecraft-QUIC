@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tech.kwik.core.QuicConnection;
 import tech.kwik.core.QuicStream;
+import tech.kwik.core.server.ServerConnection;
 import top.lsfstudio.quic.QuicConfig;
 import top.lsfstudio.quic.bridge.MultiStreamRelay;
 import top.lsfstudio.quic.bridge.StreamRelay;
@@ -63,6 +64,10 @@ public final class QuicServerService {
     private static final long MULTI_STREAM_EFFECTIVE_MAX_STREAM_BUFFER =
             MAX_EFFECTIVE_CONNECTION_BUFFER / StreamType.values().length;
 
+    /** Kwik enables connection migration only when this JVM property is exactly true (ignoring case). */
+    private static final String KWIK_CONNECTION_MIGRATION_PROPERTY =
+            "tech.kwik.server.connection-migration.enabled";
+
     private static final Set<Socket> BACKEND_SOCKETS = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<QuicConnection, LsfServerStreamGroup> MULTI_GROUPS = new ConcurrentHashMap<>();
     private static final Set<LsfServerStreamGroup> MULTI_GROUP_SLOTS = ConcurrentHashMap.newKeySet();
@@ -115,6 +120,34 @@ public final class QuicServerService {
             connectionBufferBytes = requiredBuffer;
         }
         return new EffectiveMultiStreamConfig(maxBidirectionalStreams, streamBufferBytes, connectionBufferBytes);
+    }
+
+    /**
+     * Returns the peer address Kwik observed on the UDP datagram that created this server
+     * connection. Only {@link ServerConnection} exposes the server-side initial remote address;
+     * a plain {@link QuicConnection} or a missing/unresolved endpoint fails closed. The value is
+     * never read from Minecraft payload fields.
+     *
+     * <p>Kwik's initial remote address is only the current path peer while connection migration is
+     * disabled (the default and the only supported LSF mode). If the Kwik migration property is
+     * enabled, fail closed instead of projecting an address that can become stale after a path
+     * change.</p>
+     */
+    static InetSocketAddress initialRemoteAddress(QuicConnection connection) {
+        if (Boolean.parseBoolean(System.getProperty(KWIK_CONNECTION_MIGRATION_PROPERTY, "false"))) {
+            throw new IllegalStateException(
+                    "Kwik connection migration is enabled; the initial remote address is not the current peer");
+        }
+        if (!(connection instanceof ServerConnection serverConnection)) {
+            throw new IllegalStateException(
+                    "QUIC connection does not expose a server-observed remote endpoint");
+        }
+        InetSocketAddress remote = serverConnection.getInitialRemoteAddress();
+        if (remote == null || remote.getAddress() == null) {
+            throw new IllegalStateException(
+                    "QUIC ServerConnection has no resolved initial remote endpoint");
+        }
+        return remote;
     }
 
     public static void onServerStarting(ServerStartingEvent event) {
@@ -314,6 +347,12 @@ public final class QuicServerService {
         }
     }
 
+    /**
+     * Phase 1 raw tunnel. Its callback receives only a QuicStream and Kwik 0.12.5 exposes no
+     * owner/connection getter on that interface, so this path cannot obtain a trustworthy remote
+     * endpoint. Do not approximate it from the loopback TCP socket or client payload; only the
+     * packet-aware /2 and /3 server contexts carry a verified peer ({@link #initialRemoteAddress}).
+     */
     private static void handleStream(QuicStream stream) {
         if (stopping || streamExecutor == null) {
             abortStream(stream);
@@ -387,12 +426,16 @@ public final class QuicServerService {
         InetSocketAddress sourceEndpoint = null;
         LsfConnectionContext context = null;
         try {
+            // Capture the Kwik-observed peer before the context becomes visible to the
+            // loopback handoff. Missing endpoint support fails closed through the catch below.
+            InetSocketAddress remoteAddress = initialRemoteAddress(connection);
             context = LsfConnectionContext.negotiating(
                     TransportMode.QUIC_PACKET_V2,
                     backendAddress.getHostAddress(),
                     backendPort,
                     ProtocolLimits.PACKET_TRANSPORT,
-                    () -> abortStream(stream));
+                    () -> abortStream(stream),
+                    remoteAddress);
             LsfConnectionMetrics diagnostics = LsfDiagnosticsManager.attachContext(context, LsfRole.SERVER);
             diagnostics.attachQuicStats(LsfQuicStatsSource.of(connection));
             context.markActive();
@@ -549,9 +592,12 @@ public final class QuicServerService {
         InetSocketAddress sourceEndpoint = null;
         LsfConnectionContext context = null;
         try {
+            // One QUIC connection owns one backend and one context; all five logical streams
+            // therefore share the single peer Kwik observed for group.connection().
+            InetSocketAddress remoteAddress = initialRemoteAddress(group.connection());
             context = LsfConnectionContext.negotiatingMultiStream(
                     backendAddress.getHostAddress(), backendPort, ProtocolLimits.PACKET_TRANSPORT,
-                    group.router(), group::close);
+                    group.router(), group::close, remoteAddress);
             LsfConnectionMetrics diagnostics = LsfDiagnosticsManager.attachContext(context, LsfRole.SERVER);
             diagnostics.attachQuicStats(LsfQuicStatsSource.of(group.connection()));
             context.markActive();

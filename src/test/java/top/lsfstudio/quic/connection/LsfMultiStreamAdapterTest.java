@@ -14,12 +14,14 @@ import top.lsfstudio.quic.protocol.v2.StreamType;
 import top.lsfstudio.quic.stream.LsfStreamManager;
 import top.lsfstudio.quic.stream.LsfStreamRouter;
 
+import java.net.InetSocketAddress;
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -71,6 +73,19 @@ class LsfMultiStreamAdapterTest {
         byte[] result = bytes(framed);
         framed.release();
         return result;
+    }
+
+    @Test
+    void serverMultiStreamFactoryExposesItsVerifiedInitialPeerReadOnly() {
+        InetSocketAddress observed = new InetSocketAddress("203.0.113.9", 54321);
+        LsfStreamManager manager = readyClientManager();
+        LsfConnectionContext context = LsfConnectionContext.negotiatingMultiStream(
+                "play.example.test", 25565, LIMITS, new LsfStreamRouter(manager), null, observed);
+        assertSame(observed, context.remoteAddress());
+        context.markActive();
+        context.close();
+        assertSame(observed, context.remoteAddress(), "remote peer stays readable and immutable after close");
+        assertNull(multiContext().remoteAddress(), "contexts without a server peer keep the null legacy value");
     }
 
     @Test

@@ -2,6 +2,7 @@ package top.lsfstudio.quic.server;
 
 import tech.kwik.core.QuicConnection;
 import tech.kwik.core.QuicStream;
+import tech.kwik.core.server.ServerConnection;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamInit;
@@ -16,6 +17,8 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -30,7 +33,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 /**
  * Deterministic fake Kwik connection/streams shared by the QuicServerService tests.
  * The QUIC interfaces are large, so java.lang.reflect.Proxy keeps the fakes honest about
- * only implementing what the production code under test actually calls.
+ * only implementing what the production code under test actually calls. The connection
+ * also implements ServerConnection so the production server handlers can read the
+ * Kwik-observed initial remote endpoint exactly as they do for a real server connection.
  */
 final class MultiStreamTestSupport {
     static final ProtocolLimits LIMITS = ProtocolLimits.PACKET_TRANSPORT;
@@ -74,12 +79,14 @@ final class MultiStreamTestSupport {
         final AtomicInteger hashCalls = new AtomicInteger();
         /** Optional hook invoked from hashCode() with the 1-based call number. */
         volatile IntConsumer hashCodeHook;
+        volatile InetSocketAddress remoteAddress =
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 54321);
         final QuicConnection proxy;
 
         FakeConnection() {
             this.proxy = (QuicConnection) Proxy.newProxyInstance(
                     QuicConnection.class.getClassLoader(),
-                    new Class<?>[]{QuicConnection.class},
+                    new Class<?>[]{QuicConnection.class, ServerConnection.class},
                     this::invoke);
         }
 
@@ -95,6 +102,13 @@ final class MultiStreamTestSupport {
                         closeReasons.add(String.valueOf(args[1]));
                     }
                     return null;
+                }
+                case "getInitialRemoteAddress" -> {
+                    return remoteAddress;
+                }
+                case "getInitialClientAddress" -> {
+                    InetSocketAddress address = remoteAddress;
+                    return address == null ? null : address.getAddress();
                 }
                 case "hashCode" -> {
                     int call = hashCalls.incrementAndGet();
