@@ -117,6 +117,47 @@ class LsfConnectionContextTest {
     }
 
     @Test
+    void verifiedServerPeerIsReadOnlyAndOnlyAvailableThroughItsServerHandoff() {
+        InetSocketAddress observed = new InetSocketAddress("203.0.113.9", 54321);
+        LsfConnectionContext client = context(TransportMode.QUIC_PACKET_V2, null);
+        assertNull(client.remoteAddress(), "client/legacy factory contexts have no server-observed peer");
+        client.close();
+
+        LsfConnectionContext server = LsfConnectionContext.negotiating(
+                TransportMode.QUIC_PACKET_V2, "play.example.test", 25565, ProtocolLimits.DEFAULT, null, observed);
+        assertSame(observed, server.remoteAddress());
+        server.markActive();
+        server.close();
+        assertSame(observed, server.remoteAddress(), "the exposed peer is immutable for the context lifetime");
+
+        assertThrows(IllegalArgumentException.class, () -> LsfConnectionContext.negotiating(
+                TransportMode.QUIC_PACKET_V2, "play.example.test", 25565, ProtocolLimits.DEFAULT, null,
+                InetSocketAddress.createUnresolved("not-resolved.invalid", 54321)));
+        assertThrows(NullPointerException.class, () -> LsfConnectionContext.negotiating(
+                TransportMode.QUIC_PACKET_V2, "play.example.test", 25565, ProtocolLimits.DEFAULT, null,
+                (InetSocketAddress) null));
+
+        // A local TCP connection only gets a context when its exact loopback source endpoint has
+        // been registered. Another ordinary local endpoint must not inherit this peer by IP/port similarity.
+        LsfConnectionContextRegistry.clear();
+        LsfConnectionContext registered = LsfConnectionContext.negotiating(
+                TransportMode.QUIC_PACKET_V2, "play.example.test", 25565, ProtocolLimits.DEFAULT, null, observed);
+        try {
+            InetSocketAddress serverEndpoint = new InetSocketAddress("127.0.0.1", 41001);
+            LsfConnectionContextRegistry.registerServerBackend(serverEndpoint, registered);
+            assertNull(LsfConnectionContextRegistry.takeServerBackend(
+                    new InetSocketAddress("127.0.0.1", 41002)), "an unrelated ordinary loopback TCP connection must not inherit a peer");
+            assertNull(LsfConnectionContextRegistry.takeServerBackend(
+                    new InetSocketAddress("127.0.0.2", 41001)), "the full loopback endpoint is the key");
+            assertSame(registered, LsfConnectionContextRegistry.takeServerBackend(serverEndpoint));
+            assertNull(LsfConnectionContextRegistry.takeServerBackend(serverEndpoint), "handoff is one-shot");
+        } finally {
+            LsfConnectionContextRegistry.clearServerHandoffs();
+            registered.close();
+        }
+    }
+
+    @Test
     void handoffRegistryTakesEachContextExactlyOncePerSide() {
         LsfConnectionContextRegistry.clear();
         LsfConnectionContext client = context(TransportMode.QUIC_PACKET_V2, null);

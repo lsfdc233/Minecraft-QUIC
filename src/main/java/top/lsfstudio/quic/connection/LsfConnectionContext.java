@@ -5,6 +5,8 @@ import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.stream.LsfStreamRouter;
 
+import javax.annotation.Nullable;
+import java.net.InetSocketAddress;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,6 +33,9 @@ public final class LsfConnectionContext implements AutoCloseable {
     private final TransportMode mode;
     private final String targetHost;
     private final int targetPort;
+    /** Server-observed initial QUIC peer; null for client/manual contexts and the legacy raw tunnel. */
+    @Nullable
+    private final InetSocketAddress remoteAddress;
     private final ProtocolLimits limits;
     private final Runnable closeAction;
     private final LsfStreamRouter streamRouter;
@@ -45,6 +50,7 @@ public final class LsfConnectionContext implements AutoCloseable {
             TransportMode mode,
             String targetHost,
             int targetPort,
+            @Nullable InetSocketAddress remoteAddress,
             ProtocolLimits limits,
             Runnable closeAction,
             LsfStreamRouter streamRouter
@@ -57,8 +63,12 @@ public final class LsfConnectionContext implements AutoCloseable {
         if (targetPort < 1 || targetPort > 65535) {
             throw new IllegalArgumentException("targetPort must be in 1..65535, got " + targetPort);
         }
+        if (remoteAddress != null && remoteAddress.getAddress() == null) {
+            throw new IllegalArgumentException("remoteAddress must be resolved: " + remoteAddress);
+        }
         this.targetHost = targetHost;
         this.targetPort = targetPort;
+        this.remoteAddress = remoteAddress;
         this.limits = Objects.requireNonNull(limits, "limits");
         if (mode.isMultiStream() && streamRouter == null) {
             throw new IllegalArgumentException("QUIC_MULTISTREAM_V2 requires a stream router");
@@ -78,7 +88,24 @@ public final class LsfConnectionContext implements AutoCloseable {
             ProtocolLimits limits,
             Runnable closeAction
     ) {
-        return new LsfConnectionContext(mode, targetHost, targetPort, limits, closeAction, null);
+        return new LsfConnectionContext(mode, targetHost, targetPort, null, limits, closeAction, null);
+    }
+
+    /**
+     * Server-only variant: binds the initial UDP peer that Kwik observed to this one connection's
+     * context. The caller must obtain the value from {@code ServerConnection#getInitialRemoteAddress()}
+     * for the accepted QUIC connection, never from Minecraft packet fields.
+     */
+    public static LsfConnectionContext negotiating(
+            TransportMode mode,
+            String targetHost,
+            int targetPort,
+            ProtocolLimits limits,
+            Runnable closeAction,
+            InetSocketAddress remoteAddress
+    ) {
+        return new LsfConnectionContext(mode, targetHost, targetPort,
+                Objects.requireNonNull(remoteAddress, "remoteAddress"), limits, closeAction, null);
     }
 
     /** Phase 2D context: per-stream sequences live in the stream router's manager. */
@@ -89,8 +116,35 @@ public final class LsfConnectionContext implements AutoCloseable {
             LsfStreamRouter streamRouter,
             Runnable closeAction
     ) {
-        return new LsfConnectionContext(TransportMode.QUIC_MULTISTREAM_V2, targetHost, targetPort, limits,
+        return new LsfConnectionContext(TransportMode.QUIC_MULTISTREAM_V2, targetHost, targetPort, null, limits,
                 closeAction, Objects.requireNonNull(streamRouter, "streamRouter"));
+    }
+
+    /**
+     * Server-only Phase 2D variant carrying the Kwik-observed initial peer for this QUIC connection.
+     * All five logical stream contexts share this one value through the group's connection.
+     */
+    public static LsfConnectionContext negotiatingMultiStream(
+            String targetHost,
+            int targetPort,
+            ProtocolLimits limits,
+            LsfStreamRouter streamRouter,
+            Runnable closeAction,
+            InetSocketAddress remoteAddress
+    ) {
+        return new LsfConnectionContext(TransportMode.QUIC_MULTISTREAM_V2, targetHost, targetPort,
+                Objects.requireNonNull(remoteAddress, "remoteAddress"), limits, closeAction,
+                Objects.requireNonNull(streamRouter, "streamRouter"));
+    }
+
+    /**
+     * Read-only, server-observed initial QUIC peer bound to this context. Null for client
+     * contexts and legacy raw-tunnel/unknown transports. This value is fixed at construction
+     * and is never populated from a Minecraft client field.
+     */
+    @Nullable
+    public InetSocketAddress remoteAddress() {
+        return remoteAddress;
     }
 
     /** Local-only identifier for logs/diagnostics. Never sent over the network. */
