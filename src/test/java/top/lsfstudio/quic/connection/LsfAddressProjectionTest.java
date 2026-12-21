@@ -251,7 +251,6 @@ class LsfAddressProjectionTest {
     @Test
     void projectionConfigIsAnEnabledServerOptOut() {
         assertEquals(List.of("server", "project_remote_address"), QuicConfig.SERVER_PROJECT_REMOTE_ADDRESS.getPath());
-        assertEquals(Boolean.TRUE, QuicConfig.SERVER_PROJECT_REMOTE_ADDRESS.getDefault());
+        assertEquals(Boolean.FALSE, QuicConfig.SERVER_PROJECT_REMOTE_ADDRESS.getDefault());
     }
 }
-

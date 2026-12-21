@@ -53,7 +53,7 @@ $env:JAVA_HOME = 'D:\lsfdc\IDE\jdk-21'   # 任意 JDK 21
 - 开发运行（可选）：`run/` 下已有离线测试用 `eula.txt` 和 `server.properties`（端口 25570，避免占用 25565）；正式使用时请用你自己的服务端配置或把 JAR 放入 `mods/`。
 - 完整测试命令：`.\gradlew.bat test`。最新 `build`：**320 个 JUnit 测试全部通过**（61 个测试类；在 Phase 3 clean 的 162 基础上 Phase 3.7 新增 13 + Phase4 hostile-frame fuzz 2 + Phase4 P1 spill valve 11 + spill High-fix regressions 2 + Phase 4A 真实验收 4（LsfStreamSpill 部分排空 compaction 回归 1 + 自动 harness 3；其余分布见 docs/testing-phase4.md）；纯状态机/编解码单测 + 本地 loopback/transport integration）。Phase 4A 自动 harness 真实触发 spill 三组（单 session负载 / 8 session并发 / 300 轮 churn）全部通过，见 docs/testing-phase4-spill.md；它不等同于 Youer 实机。另有开发环境真实客户端、Packet-aware、Youer 实服（offline/online）证据，见 [docs/testing.md](docs/testing.md) 与 [docs/testing-phase2d.md](docs/testing-phase2d.md)。Phase 4B–5A 团队成果与边界见 [docs/testing-phase4e-pin.md](docs/testing-phase4e-pin.md)、[docs/testing-phase4d-lifecycle.md](docs/testing-phase4d-lifecycle.md)、[docs/testing-phase4f-compat.md](docs/testing-phase4f-compat.md)、[docs/testing-phase3-final.md](docs/testing-phase3-final.md)、[docs/testing-phase5-diag.md](docs/testing-phase5-diag.md)。
 - Phase 3.7 最终 clean build：**JAR 9,742,738 bytes，SHA-256 `F17D10ECAC14E1AB17DC380CFC2A37BA570F05B960318B625CFBBD12E660AFD6`**（`gradlew clean build --no-build-cache`，175 tests）。
-- Phase 4A–5A 集成最终 clean build（2026-12-22）：**320 tests / 61 suites / 0 failures / 0 errors / 0 skipped**；JAR **9,845,450 bytes**，SHA-256 `6A2F633E6109DB63F409605886EE8229B6BD68EBE61632895262F4976EEE9627`。汇总与残余边界见 [docs/testing-phase4-final.md](docs/testing-phase4-final.md)。
+- Phase 4A–5A 集成最终 clean build（2026-12-22）：**320 tests / 61 suites / 0 failures / 0 errors / 0 skipped**；JAR **9,845,491 bytes**，SHA-256 `07F6BAABD2A0B63BBDF408CF1464B3647A291831276B5DD10657C64BE03C6C25`。汇总与残余边界见 [docs/testing-phase4-final.md](docs/testing-phase4-final.md)。
 - 本机网络访问受限时的构建准备见 `docs/testing.md`。
 
 ### 安装与配置 pin
@@ -107,7 +107,7 @@ idle_timeout_ms = 30000
 max_bidirectional_streams = 1   # multi_stream=true 时 effective ≥8
 max_connections = 256
 connection_buffer_bytes = 4194304  # multi_stream=true 时 effective ≥8 MiB
-project_remote_address = true     # /2 /3 将 server-observed initial UDP peer 投影到 Connection.address；false 恢复旧 loopback 语义
+project_remote_address = false    # opt-in：/2 /3 将 server-observed initial UDP peer 投影到 Connection.address；需目标服验证后再启用
 ```
 
 - 端口始终跟随 Minecraft 的 `server.getPort()`，不提供单独的 UDP 端口设置；`server-port=0` 目前不支持（`getPort()` 不回写实际临时端口）。
@@ -128,7 +128,7 @@ project_remote_address = true     # /2 /3 将 server-observed initial UDP peer �
 ## 已知边界与风险
 
 - **Phase 1/2C 仍是单流**：一条 QUIC 双向流承载原版 TCP 字节流或 Frame v2 包。丢包/大区块流量下仍可能流内队头阻塞，**不宣称比 TCP 快**。Phase 2D 的实验五流模式已可运行，但没有 WDRR/依赖屏障/状态合并，跨流无全局顺序风险仍在。
-- **远端地址投影已实现但未实机验收**：LSF 服务端 `/2` `/3` 捕获 Kwik 初始 UDP 源 `remoteAddress()`（server-observed initial UDP endpoint，非账号身份；`/1 raw` 未捕获），并由 `LsfAddressProjection`（`server.project_remote_address=true` 默认）投影到 server `Connection.address`，getRemoteAddress 在 context ACTIVE 时返回同值；普通 TCP、未挂载 context、`/1 raw` 不投影。**Unverified**：未在真实 Minecraft/Youer 测 IP Ban/白名单/`prevent-proxy-connections`；代理转发（Bungee/Velocity/PROXY/PlayerHandshakeEvent）覆盖 address 的路径未完全覆盖，`channel.remoteAddress()`/raw API 仍为 loopback，IPv6 IpBanList parse bug 仍在。**`prevent-proxy-connections` 仍须保持 false**；详见 [docs/testing-phase5d-projection.md](docs/testing-phase5d-projection.md)、[docs/research/phase5d-youer-remote-ip.md](docs/research/phase5d-youer-remote-ip.md)。
+- **远端地址投影已实现但未实机验收**：LSF 服务端 `/2` `/3` 捕获 Kwik 初始 UDP 源 `remoteAddress()`（server-observed initial UDP endpoint，非账号身份；`/1 raw` 未捕获），并由 `LsfAddressProjection`（`server.project_remote_address=true` 显式 opt-in；默认 false）投影到 server `Connection.address`，getRemoteAddress 在 context ACTIVE 时返回同值；普通 TCP、未挂载 context、`/1 raw` 不投影。**Unverified**：未在真实 Minecraft/Youer 测 IP Ban/白名单/`prevent-proxy-connections`；代理转发（Bungee/Velocity/PROXY/PlayerHandshakeEvent）覆盖 address 的路径未完全覆盖，`channel.remoteAddress()`/raw API 仍为 loopback，IPv6 IpBanList parse bug 仍在。**`prevent-proxy-connections` 仍须保持 false**；详见 [docs/testing-phase5d-projection.md](docs/testing-phase5d-projection.md)、[docs/research/phase5d-youer-remote-ip.md](docs/research/phase5d-youer-remote-ip.md)。
 - **依赖 QUIC 时两端都必须装模组**；只有一端安装只会走 TCP。pin 配置是必须的显式信任步骤，没有 TOFU 或不安全开关。
 - **只覆盖普通多人游戏、QuickPlay 和服务器 transfer 路径**。Realms 的 `RealmsConnect` 绕过 `ConnectScreen.startConnecting`，不会走 QUIC（继续 TCP）；服务器列表延迟 ping 与单机内存连接不受影响。
 - **只支持 dedicated server 且端口非 0**。整合服/局域网默认关闭。

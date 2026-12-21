@@ -2,7 +2,7 @@
 
 - 代码基线：main `4b0cd2a`（合并 Phase5C/5D 后；随后仅补本文档与 README 计数）。
 - 最终 clean build：`gradlew.bat clean build --no-build-cache --no-daemon --console=plain` → **BUILD SUCCESSFUL**；**320 tests / 61 suites / 0 failures / 0 errors / 0 skipped**。
-- JAR：**9,845,450 bytes**；SHA-256 `6A2F633E6109DB63F409605886EE8229B6BD68EBE61632895262F4976EEE9627`。
+- JAR：**9,845,491 bytes**；SHA-256 `07F6BAABD2A0B63BBDF408CF1464B3647A291831276B5DD10657C64BE03C6C25`。
 - 25565 服务本轮没有启动/重启/发送流量；所有验证都是 JUnit / loopback 进程内测试。
 
 ## 团队成果（task-22 至 task-39）

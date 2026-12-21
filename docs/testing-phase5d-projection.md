@@ -26,7 +26,7 @@
 | 新增 `getRemoteAddress()Ljava/net/SocketAddress;` HEAD 注入（:54-68） | `cancellable = true, require = 0`：在 context 仍 ACTIVE 时，logical getter 直接返回同一个 observed peer。这样即使 Youer 的 bungee / Velocity / PlayerHandshakeEvent 之后改写 `connection.address` 字段，走 `getRemoteAddress()` 的 IP Ban、`canPlayerLogin`、连接节流、`hasJoinedServer` / `prevent-proxy-connections` 等逻辑读取仍是 peer。该方法缺失时仅跳过这个额外保护。context 关闭/断开后 getter 回落为原版读取 `address` 字段（若字段从未被覆盖，仍是 peer）。 |
 | `lsfquic$projectRemoteAddressEnabled()`（:70-77） | 读取新配置 `server.project_remote_address`；配置尚未加载/读取异常时返回 false（fail-closed 到旧行为）。 |
 
-`src/main/java/top/lsfstudio/quic/QuicConfig.java:32,93-95`：新增 `server.project_remote_address`，**默认 true**（在已启用 `server.packet_aware=true` 且流量走 `/2`/`/3` 时才生效）。设为 `false` 可关闭字段投影与 getter 覆盖，恢复 5D 之前的 loopback 语义而无需关闭 packet-aware transport。
+`src/main/java/top/lsfstudio/quic/QuicConfig.java:32,93-95`：新增 `server.project_remote_address`，**默认 false（opt-in，复审 Medium-2 后改为 opt-in）**（在已启用 `server.packet_aware=true` 且流量走 `/2`/`/3` 时才生效）。设为 `true` 启用字段投影与 getter 覆盖；`false` 保持 5D 之前的 loopback 语义而无需关闭 packet-aware transport。
 
 ### 1.3 与 1.21.1 NeoForge、Youer 的兼容性（源对照）
 
@@ -64,7 +64,7 @@ Kwik ServerConnection.getInitialRemoteAddress()  [Phase 5D peer 已实现：Quic
 4. **后续写入 `Connection.address` 的覆盖**：Youer 源码存在这些写入 —— `ServerHandshakePacketListenerImpl` 的 PlayerHandshakeEvent（:145）与 BungeeCord（:159）、`ServerLoginPacketListenerImpl` 的 Velocity（:396）、`ServerConnectionListener` 的 PROXY protocol（:146，channelActive 前/初始化期）。本改动让 context ACTIVE 期间的 `getRemoteAddress()` 固定返回 peer（逻辑读取点安全），但**没有**给 `getLoggableAddress`、`Connection.handleDisconnection` 的 PlayerConnectionCloseEvent（直接读 `this.address`）以及事件中的 raw 字段加 Mixin：若这些转发/事件把字段覆盖成伪造值，字段直读路径可能仍看到伪造值。生产 LSF 直连应保持 `bungee=false`、不启用 Velocity/PROXY protocol、不让 `PlayerHandshakeEvent` 改写地址；本实现不检测、也不启用这些配置，对开启它们的部署不作真实 IP 保证。
 5. **观测端点不是身份**：`remoteAddress()` 是服务端在 QUIC 初始 datagram 观察到的 UDP 源端点（初始端点），不是已认证账号身份，也不可作抗多账号的身份证明；0-RTT（Kwik 默认 `acceptEarlyData=true`）与 NAT/VPN/代理语义边界沿用 research 报告。Kwik 连接迁移默认禁用；若 JVM 设 `tech.kwik.server.connection-migration.enabled=true`，上游 peer 捕获 helper 会 fail closed，因而不会产生可投影 context。端口是客户端 UDP 源端口，可能随 NAT 变化，不应拿来当 IP Ban 键（IP Ban 使用 IP）。
 6. **反射 guard 的可访问性**：依赖 JDK 21 下 `Connection.address` 可被 `setAccessible(true)`（NeoForge 运行时未实测；本机 test classpath 的 unnamed module 成功）。若运行时模块封装/字段名/类型不符：只记一次 warn、字段不写；`getRemoteAddress` 的 HEAD 覆盖在 context ACTIVE 期间仍可返回 peer（若该注入成功）；再失败则完全退回原版 loopback 行为，不阻断连接。
-7. **默认值变化**：`server.project_remote_address` 默认 true；启用 `server.packet_aware` 且真实走 `/2`/`/3` 的现有部署升级后会改变 logical 地址语义（这是本任务目标）。如不想改变，显式设 false。该开关不改变 `/1` 或 TCP。
+7. **默认 opt-in（复审 Medium-2 后调整）**：`server.project_remote_address` 默认 **false**，不改变既有部署。启用 `packet_aware` 且走 `/2`/`/3` 的服务器如需真实远端语义，显式设 `server.project_remote_address=true` 并先在目标环境验证。**风险**：投影后 Youer connection-throttle 仅豁免 127.0.0.1，真实 IP/共享 NAT 的快速重连可能开始被 vanilla 节流拒绝；IP ban/whitelist/hasJoinedServer 也改读到投影值——这些未实机验证，因此默认关闭。该开关不改变 `/1` 或 TCP。
 
 ## 4. 自动测试
 
@@ -78,7 +78,7 @@ Kwik ServerConnection.getInitialRemoteAddress()  [Phase 5D peer 已实现：Quic
 | `ordinaryLoopbackConnectionWithoutMatchingHandoffIsNeverModified` | 注册了 endpoint A 的 pending handoff 时，另一个 loopback endpoint B 的普通连接不会取走它（pending 仍为 1）、无 context、`project()` false、原地址不变。 |
 | `plainConnectionWithoutContextAndClientboundConnectionAreNeverProjected` | 无 context 的普通连接与即使 attr 被塞了 server context 的 CLIENTBOUND 连接都不投影/不返回 peer。 |
 | `activeContextLookupWinsOverLaterAddressWritesAndStopsAfterClose` | 先投影，再模拟代理改写 `address` 为伪造值：`observedRemoteAddress()`（Mixin HEAD 使用的 seam）仍返回 peer；context close 后返回 null（getter 回落原版）。 |
-| `projectionConfigIsAnEnabledServerOptOut` | `QuicConfig.SERVER_PROJECT_REMOTE_ADDRESS` path = `server.project_remote_address`，默认 `Boolean.TRUE`。 |
+| `projectionConfigIsAnEnabledServerOptOut` | `QuicConfig.SERVER_PROJECT_REMOTE_ADDRESS` path = `server.project_remote_address`，默认 `Boolean.FALSE`（opt-in；复审 Medium-2 后调整）。 |
 
 ### 4.1 实际执行结果
 
@@ -104,7 +104,7 @@ Full：
 
 - `src/main/java/top/lsfstudio/quic/connection/LsfAddressProjection.java`（新增，纯判定 + serverbound lookup + 反射 guard 写入）
 - `src/main/java/top/lsfstudio/quic/mixin/ConnectionIntegrationMixin.java`（既有 TAIL 后投影；新增 `require=0` 的 `getRemoteAddress` HEAD 覆盖；配置读取 guard）
-- `src/main/java/top/lsfstudio/quic/QuicConfig.java`（新增 `server.project_remote_address`，默认 true）
+- `src/main/java/top/lsfstudio/quic/QuicConfig.java`（新增 `server.project_remote_address`，默认 false（opt-in））
 - `src/test/java/top/lsfstudio/quic/connection/LsfAddressProjectionTest.java`（新增，7 个测试）
 - `docs/testing-phase5d-projection.md`（本文件）
 
@@ -117,3 +117,8 @@ Full：
 - `/1` raw peer 捕获与 handoff 仍是独立缺口（需要 owner-aware primary handler）；`/1` 当前不投影。
 - 若上游把 `Connection.address` 改为不可反射访问或更名，本实现只降级（不会崩），但需按新版本补适配与回归。
 
+## 10. 真实 dedicated server 启动 smoke（2026-12-22）
+
+- 在包含 `LsfAddressProjection` / `ConnectionIntegrationMixin` 新 hook 的代码上运行 `gradlew runServer`（25570 offline）；日志证据 `docs/evidence/phase5d-projection-server-smoke.log`：`LSF QUIC Transport loaded`、`Done (1.057s)`、`LSF QUIC listening`，启动期间无 Mixin 注入/加载异常。
+- 默认值经复审后改为 **false (opt-in)**：这次 smoke 的 `run/config` 未显式开启 projection，所以只验证“新 Mixin 类在真实 dedicated server 可加载、启动不崩溃”，**没有**验证 transformed `getRemoteAddress`/字段写实际生效、客户端进服地址、IP Ban/whitelist/throttle/online-mode。
+- SIGINT 停止后 25570 free；25565 始终只由 PID 23540 监听。
