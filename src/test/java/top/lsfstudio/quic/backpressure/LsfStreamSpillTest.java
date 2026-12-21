@@ -124,6 +124,38 @@ class LsfStreamSpillTest {
     }
 
     @Test
+    void closeReportsDeleteFailureAndRetrySucceedsAfterExternalHandleRelease(@TempDir Path tempDir) throws Exception {
+        LsfStreamSpill spill = LsfStreamSpill.open(LsfSpillPolicy.enabled(tempDir, 1024, 2048), 64);
+        try {
+            assertEquals(LsfStreamSpill.AppendResult.APPENDED, spill.tryAppend(StreamType.BULK, new byte[8], 1L));
+            Path laneFile;
+            try (var entries = Files.list(spill.sessionDirectory())) {
+                laneFile = entries.findFirst().orElseThrow();
+            }
+            try (var blocker = java.nio.channels.FileChannel.open(laneFile, java.nio.file.StandardOpenOption.READ)) {
+                spill.close();
+                if (Files.exists(laneFile)) {
+                    // Windows holds the file until the external handle is closed; the delete must be
+                    // reported instead of silently claimed complete, and close() must not throw.
+                    assertTrue(spill.cleanupFailures() > 0);
+                    assertFalse(spill.cleanupComplete());
+                } else {
+                    // Filesystems that allow deleting an open file: complete on the first attempt.
+                    assertTrue(spill.cleanupComplete());
+                }
+            }
+            if (!spill.cleanupComplete()) {
+                spill.close();
+                assertTrue(spill.cleanupComplete(), "retry after releasing the handle must finish cleanup");
+                assertFalse(Files.exists(laneFile));
+                assertFalse(Files.exists(spill.sessionDirectory()));
+            }
+        } finally {
+            spill.close();
+        }
+    }
+
+    @Test
     void drainedLaneTruncatesFileSoChurnDoesNotGrowUnbounded(@TempDir Path tempDir) throws Exception {
         try (LsfStreamSpill spill = LsfStreamSpill.open(LsfSpillPolicy.enabled(tempDir, 1024, 2048), 64)) {
             byte[] wire = new byte[64];

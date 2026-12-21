@@ -66,6 +66,8 @@ public final class LsfStreamSpill implements AutoCloseable {
     private long deliveredBytes;
     private long compactions;
     private long truncations;
+    private long cleanupFailures;
+    private boolean cleanupComplete;
     private boolean closed;
 
     private LsfStreamSpill(LsfSpillPolicy policy, int maxFrameSize, Path sessionDirectory) {
@@ -391,15 +393,23 @@ public final class LsfStreamSpill implements AutoCloseable {
         return lane;
     }
 
+    /** Number of delete attempts that failed (for example a transient Windows open-handle lock). */
+    public synchronized long cleanupFailures() {
+        return cleanupFailures;
+    }
+
+    /** True once all lane paths and the session directory are gone. */
+    public synchronized boolean cleanupComplete() {
+        return cleanupComplete;
+    }
+
     /**
      * Closes all open lane files and best-effort deletes the temporary files and session
-     * directory. Idempotent; never throws.
+     * directory. Idempotent and may be called again to retry a failed delete (useful on
+     * Windows when another handle temporarily prevents deletion). Never throws.
      */
     @Override
     public synchronized void close() {
-        if (closed) {
-            return;
-        }
         closed = true;
         for (Lane lane : lanes.values()) {
             if (lane.file != null) {
@@ -410,18 +420,24 @@ public final class LsfStreamSpill implements AutoCloseable {
                 lane.file = null;
             }
         }
+        if (cleanupComplete) {
+            return;
+        }
         for (Lane lane : lanes.values()) {
             if (lane.path != null) {
                 try {
                     Files.deleteIfExists(lane.path);
-                } catch (IOException ignored) {
+                    lane.path = null;
+                } catch (IOException failure) {
+                    cleanupFailures++;
                 }
-                lane.path = null;
             }
         }
         try {
             Files.deleteIfExists(sessionDirectory);
-        } catch (IOException ignored) {
+        } catch (IOException failure) {
+            cleanupFailures++;
         }
+        cleanupComplete = !Files.exists(sessionDirectory);
     }
 }

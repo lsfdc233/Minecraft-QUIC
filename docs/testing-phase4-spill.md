@@ -3,7 +3,7 @@
 - 日期：2026-12-21（证据时间戳 `2026-12-21T14:02:36Z`–`14:02:42Z`，UTC）。
 - 分支 / 基线：`feature/phase4a-spill-acceptance`，基于 `main` `5133611`（含 spill P1、High 修复、spill-enabled smoke）；本轮改动未提交。
 - 结论：**三组自动验收全部通过（RESULT=PASS）**；本轮首次由自动 harness 实际触发 spill：`appendedFrames>0`、`deliveredFrames>0`、最终 `pendingBytes=0`，并验证 FIFO 无丢/重、BULK 阻塞下 REALTIME 进展、溢出文件不超过配额、结束清理。
-- 全量测试：**194 个 JUnit 测试 / 36 个测试类 / 0 failures / 0 skipped**（`gradlew.bat test`，48 s Gradle）；本验收测试类 3 个 @Test 共 **6.095 s**（单 session 0.463 s、多 session 0.435 s、长时/churn 5.194 s），低于 2 min 预算。
+- 全量测试：**195 个 JUnit 测试 / 36 个测试类 / 0 failures / 0 skipped**（`gradlew.bat test`，48 s Gradle）；本验收测试类 3 个 @Test 共 **6.095 s**（单 session 0.463 s、多 session 0.435 s、长时/churn 5.194 s），低于 2 min 预算。
 - 范围声明：这是**自动 harness 验收**（真实 `MultiStreamRelay` + 真实 loopback TCP socket 对 + 真实 Frame v2 wire bytes + permit 控制的 BULK 输出），**不是** Youer/Minecraft 实机验收，也不是真实 UDP/Kwik QUIC 传输验收；默认配置仍未改（`multi_stream_spill.enabled=false`）。
 
 ## 1. 与之前 smoke 的区别
@@ -69,7 +69,7 @@
 | BULK 阻塞下 REALTIME 进展 | 单 session `bulkReceived=0` 时 20 帧 REALTIME 全到；8 session 全部同条件；长时每轮 `pendingBytes>0` 时 REALTIME 到达 |
 | 文件 ≤ quota | mid-run actual `Files.size` 扫描 + observer 峰值：单 session 3,020,232 ≤ 4 MiB；多 session 每 session 680,790 ≤ 2 MiB 且总 5,446,320 ≤ 8×4 MiB；长时 1,047,676 ≤ 1 MiB；单测另覆盖两 lane 的 total 配额 |
 | cleanup | 每组结束 `scanSpillFiles` 的 `sessionDirs=0, files=0`；长时 `totalFileBytes=0` |
-| 回归 | 既有 spill/relay 测试 + 全量 `gradlew.bat test`：194 / 36 类 / 0 fail |
+| 回归 | 既有 spill/relay 测试 + 全量 `gradlew.bat test`：195 / 36 类 / 0 fail |
 
 ## 6. 复现
 
@@ -96,6 +96,6 @@
 - QuicConfig.multiStreamSpillPolicy()：enabled 时若 directory 为 null/blank 抛 IllegalArgumentException；per_stream_bytes > total_bytes 抛带两值的 IllegalArgumentException；避免非法配置晚/隐式失败。
 - LsfSpillPolicy constructed enabled 时也拒绝 blank directory，作为独立纯核心防线。
 - LsfStreamSpill.tryAppend 的 lane 首次建文件：先将临时文件创建在局部变量，RandomAccessFile 初始化抛 IOException/RuntimeException 时立即 deleteIfExists(created) 并重抛，避免等待 close 残留。
-- 新增 blank-directory 校验断言；全量 194 tests 仍通过。
+- 新增 blank-directory 校验断言；当时全量 194 tests 通过。
+- cleanupFailures/cleanupComplete 与可重试 close：Windows 外部 handle 阻塞删除时 close() 不抛、cleanupFailures>0、cleanupComplete()==false；释放 handle 后再次 close() 删除文件/目录并 cleanupComplete()==true。新增对应用例（1 test → 195）。
 - 尚未处理：锁内磁盘 IO 优化、server-wide spill 配额、Windows 删除失败/权限异常测试（close 目前 best-effort，无 cleanupFailures 指标）。
-
