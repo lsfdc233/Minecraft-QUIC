@@ -113,16 +113,27 @@ connection_buffer_bytes = 4194304  # multi_stream=true 时 effective ≥8 MiB
 - `bind_address` 是 UDP 绑定地址；`backend_address` 是本机桥接目标，须能连到 Minecraft listener（默认 `127.0.0.1`）。
 - 证书路径相对 `config/` 解析，也可填绝对路径。私钥文件请自行限制访问权限，不要发给客户端；客户端只需要 SHA-256 指纹。
 
+### 诊断命令（Phase 5C，2026-12-22）
+
+真实 NeoForge `RegisterCommandsEvent` 已注册（server console/RCON 实测通过）：
+
+- `/lsfquic status` — 服务状态、监听地址、活动/创建/关闭连接数、fallback/reconnect 计数（权限级别 ≥2）
+- `/lsfquic players` — 每玩家映射视图；**目前未实现玩家↔连接映射**，只输出 `0 mapped` 与说明，不代表在线人数（≥2）
+- `/lsfquic connections` — 活动连接/模式/队列/spill/dependency 摘要（≥3）
+- `/lsfquic diagnostics` — 详细聚合指标、SERVER backend 说明、最近失败标签（≥3）
+
+命令在 server 线程同步取内存 snapshot；`snapshot` 可能等 relay lock，而 relay 锁内目前仍有同步 spill IO，慢盘下可能间接阻塞（见 [docs/testing-phase5c-command.md](docs/testing-phase5c-command.md)）。权限 0–3 通过真实 Brigadier 测试覆盖，实机验证到 console permission=4；尚未做客户端 HUD/聊天栏多行显示；`/lsfquic players` 的真实多人映射未做。
+
 ## 已知边界与风险
 
 - **Phase 1/2C 仍是单流**：一条 QUIC 双向流承载原版 TCP 字节流或 Frame v2 包。丢包/大区块流量下仍可能流内队头阻塞，**不宣称比 TCP 快**。Phase 2D 的实验五流模式已可运行，但没有 WDRR/依赖屏障/状态合并，跨流无全局顺序风险仍在。
-- **服务端看到的玩家 IP 是回环地址**（`127.0.0.1`）。`prevent-proxy-connections=true` 会因验证 IP 与连接 IP 不同而踢人；依赖真实 IP 的封禁/地区/审计插件也会受影响。首版未做 IP 伪造或 PROXY protocol。已用 offline-mode 与 online-mode 正版账号在隔离 Youer 服务端验证了完整进服与离开；**`prevent-proxy-connections` 必须保持 false**。
+- **Minecraft/Youer 连接地址仍是回环**（实际为 `127.0.0.1:<随机源端口>`）；还未接入 Youer 地址投影 Mixin。LSF 服务端已在 `/2 packet-aware` 与 `/3 multi-stream` 上下文只读暴露 Kwik 初始 UDP 源 `remoteAddress()`（server-observed initial UDP endpoint，不是账号身份；`/1 raw` 尚未捕获），但尚未写回 `Connection.address`。因此依赖真实玩家 IP 的 IP Ban/白名单/`prevent-proxy-connections` 仍受影响；**`prevent-proxy-connections` 仍须保持 false**。详见 [docs/research/phase5d-youer-remote-ip.md](docs/research/phase5d-youer-remote-ip.md) 与 [docs/testing-phase5d-peer.md](docs/testing-phase5d-peer.md)。
 - **依赖 QUIC 时两端都必须装模组**；只有一端安装只会走 TCP。pin 配置是必须的显式信任步骤，没有 TOFU 或不安全开关。
 - **只覆盖普通多人游戏、QuickPlay 和服务器 transfer 路径**。Realms 的 `RealmsConnect` 绕过 `ConnectScreen.startConnecting`，不会走 QUIC（继续 TCP）；服务器列表延迟 ping 与单机内存连接不受影响。
 - **只支持 dedicated server 且端口非 0**。整合服/局域网默认关闭。
 - **TCP-only 代理不能转发 QUIC**：Velocity/BungeeCord/FRP 等若只转发 TCP，UDP 流量到不了你的端点；需要 UDP 转发或直连 UDP 入口。Youer 的 Velocity 登录查询等功能未经本轮运行验证。
 - 本轮已在**隔离真实 Youer b85b26e0**（127.0.0.1:25570，offline dev + online 正版 PCL）验证；**未在线上 25565 的实际生产 Youer 实例/带插件环境**做完整游戏测试；Youer 的源码基线已核对（见下）。
-- 首次自动生成的证书是自签证书，固定有效期 3650 天；没有轮换 UI。要轮换：替换服务端证书/私钥，并把新指纹更新到客户端。当前同一 `host:port` 只使用第一条匹配的 pin。
+- 首次自动生成的证书是自签证书，固定有效期 3650 天；没有自动续期/轮换 UI。支持**带期限的双 Pin 过渡**：`trusted_server_pins` 的普通行 `host:port=HEX` 是 current；旧 Pin 行写 `host:port=HEX;previous_until=<带 Z/offset 的 ISO-8601>`（必填、到期即 `PREVIOUS_PIN_EXPIRED` SECURITY 拒绝、不 TCP fallback）。每个端点恰好一个 current + 至多一个 previous；只有 previous / current malformed 会 fail-closed 不回退 TCP；未认证连接不能学习新 Pin。运维流程：先带外发布新=current、旧=previous until T → T 前替换服务端证书并重启 → 旧客户端需带外更新；详见 [docs/testing-phase4e-pin.md](docs/testing-phase4e-pin.md)。
 - 这是一个新模组，不能安装到原版/仅 Fabric 服来获得 QUIC；也不应期望提高服务端 tick 性能（它优化的是传输，不是服务端主线程）。
 
 ## 源码基线：哪套 Youer 才是对的
