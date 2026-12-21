@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -63,6 +64,18 @@ public final class MultiStreamRelay {
     private static final Duration DEFAULT_WRITER_STALL_TIMEOUT = Duration.ofSeconds(30);
     /** Real-wiring dependency wait is intentionally larger than the 250 ms pure-core default. */
     private static final long RELAY_DEPENDENCY_TIMEOUT_NANOS = Duration.ofSeconds(5).toNanos();
+
+    /**
+     * Package-private point-in-time spill counters for Phase 4A acceptance harnesses. Production
+     * callers never pass an observer; values mirror LsfStreamSpill.Stats plus the enabled flag.
+     */
+    record SpillMetrics(boolean enabled, long appendedFrames, long appendedBytes,
+                        long deliveredFrames, long deliveredBytes, long pendingBytes, long pendingFrames,
+                        long totalFileBytes, long maxFileBytes, long compactions, long truncations) {
+        static SpillMetrics disabled() {
+            return new SpillMetrics(false, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+        }
+    }
 
     private MultiStreamRelay() {
     }
@@ -121,6 +134,24 @@ public final class MultiStreamRelay {
                         String threadName,
                         Duration writerStallTimeout,
                         LsfSpillPolicy spillPolicy) {
+        return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
+                writerStallTimeout, spillPolicy, null);
+    }
+
+    /**
+     * Package-private acceptance/diagnostic overload. When {@code spillObserver} is non-null it is
+     * called synchronously (must be cheap/non-blocking) with a snapshot after spill changes and
+     * once before the pump returns. Production callers pass null, leaving the default path unchanged.
+     */
+    static boolean pump(Socket local,
+                        Map<StreamType, FrameInputStream> remoteReaders,
+                        Map<StreamType, OutputStream> remoteOutputs,
+                        ProtocolLimits limits,
+                        Runnable remoteAbort,
+                        String threadName,
+                        Duration writerStallTimeout,
+                        LsfSpillPolicy spillPolicy,
+                        Consumer<SpillMetrics> spillObserver) {
         Objects.requireNonNull(local, "local");
         Objects.requireNonNull(remoteReaders, "remoteReaders");
         Objects.requireNonNull(remoteOutputs, "remoteOutputs");
@@ -170,6 +201,9 @@ public final class MultiStreamRelay {
             }
         }
         final LsfStreamSpill spill = openedSpill;
+        if (spillObserver != null) {
+            spillObserver.accept(snapshotSpillMetrics(spill));
+        }
         int threadCount = 1 + 1 + 1 + 1 + StreamType.values().length + StreamType.values().length
                 + (spill != null ? 1 : 0); // upload + scheduler + 2 watchdogs + 5 writers + 5 downloads + optional spill refill
         CountDownLatch finished = new CountDownLatch(threadCount);
@@ -274,6 +308,9 @@ public final class MultiStreamRelay {
                         }
                         if (admitted) {
                             lock.notifyAll(); // wake scheduler / spill refill
+                            if (spillObserver != null) {
+                                spillObserver.accept(snapshotSpillMetrics(spill));
+                            }
                         }
                     }
                     if (!admitted) {
@@ -467,6 +504,9 @@ public final class MultiStreamRelay {
                             }
                             if (didWork) {
                                 lock.notifyAll(); // scheduler sees a new queue head; upload quota waiters wake
+                                if (spillObserver != null) {
+                                    spillObserver.accept(snapshotSpillMetrics(spill));
+                                }
                             } else {
                                 lock.wait(20L); // also woken early when writers/scheduler drain memory
                             }
@@ -724,6 +764,9 @@ public final class MultiStreamRelay {
                 LOGGER.info("LSF QUIC multi-stream relay {} spill summary: appendedFrames={}, deliveredFrames={}, pendingBytes={}",
                         threadName, spill.appendedFrames(), spill.deliveredFrames(), spill.totalPendingBytes());
             }
+            if (spillObserver != null) {
+                spillObserver.accept(snapshotSpillMetrics(spill));
+            }
             if (localEof.get() && !failed.get()) {
                 try {
                     local.shutdownOutput();
@@ -762,6 +805,16 @@ public final class MultiStreamRelay {
             }
         }
         return spill != null && spill.hasPendingAny();
+    }
+
+    private static SpillMetrics snapshotSpillMetrics(LsfStreamSpill spill) {
+        if (spill == null) {
+            return SpillMetrics.disabled();
+        }
+        LsfStreamSpill.Stats stats = spill.stats();
+        return new SpillMetrics(true, stats.appendedFrames(), stats.appendedBytes(),
+                stats.deliveredFrames(), stats.deliveredBytes(), stats.pendingBytes(), stats.pendingFrames(),
+                stats.totalFileBytes(), stats.maxFileBytes(), stats.compactions(), stats.truncations());
     }
 
     /**

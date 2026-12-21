@@ -37,6 +37,12 @@ public final class LsfStreamSpill implements AutoCloseable {
         }
     }
 
+    /** Immutable point-in-time spill counters for acceptance/diagnostic observers. */
+    public record Stats(long appendedFrames, long appendedBytes, long deliveredFrames, long deliveredBytes,
+                        long pendingBytes, long pendingFrames, long totalFileBytes, long maxFileBytes,
+                        long compactions, long truncations) {
+    }
+
     private static final int LENGTH_BYTES = Integer.BYTES;
     private static final int TIMESTAMP_BYTES = Long.BYTES;
 
@@ -58,6 +64,8 @@ public final class LsfStreamSpill implements AutoCloseable {
     private long appendedBytes;
     private long deliveredFrames;
     private long deliveredBytes;
+    private long compactions;
+    private long truncations;
     private boolean closed;
 
     private LsfStreamSpill(LsfSpillPolicy policy, int maxFrameSize, Path sessionDirectory) {
@@ -134,6 +142,52 @@ public final class LsfStreamSpill implements AutoCloseable {
         return deliveredBytes;
     }
 
+    /** Actual logical spill-file bytes (sum of lane write offsets; equals Files.size) across lanes. */
+    public synchronized long totalFileBytes() {
+        return totalFileBytesLocked();
+    }
+
+    /** Largest current lane file size, bounded by the per-stream quota. */
+    public synchronized long maxFileBytes() {
+        long max = 0L;
+        for (Lane lane : lanes.values()) {
+            if (lane.file != null && lane.writeOffset > max) {
+                max = lane.writeOffset;
+            }
+        }
+        return max;
+    }
+
+    public synchronized Stats stats() {
+        long frames = 0L;
+        for (Lane lane : lanes.values()) {
+            frames += lane.pendingFrames;
+        }
+        return new Stats(appendedFrames, appendedBytes, deliveredFrames, deliveredBytes,
+                totalPendingBytes, frames, totalFileBytesLocked(), maxCurrentFileBytesLocked(),
+                compactions, truncations);
+    }
+
+    private long totalFileBytesLocked() {
+        long total = 0L;
+        for (Lane lane : lanes.values()) {
+            if (lane.file != null) {
+                total += lane.writeOffset;
+            }
+        }
+        return total;
+    }
+
+    private long maxCurrentFileBytesLocked() {
+        long max = 0L;
+        for (Lane lane : lanes.values()) {
+            if (lane.file != null && lane.writeOffset > max) {
+                max = lane.writeOffset;
+            }
+        }
+        return max;
+    }
+
     /**
      * Appends one pre-encoded frame to the stream's spill file if both quotas allow it.
      * Returns a quota result without touching the file when the record would exceed a quota.
@@ -154,6 +208,27 @@ public final class LsfStreamSpill implements AutoCloseable {
         }
         if (totalPendingBytes + recordSize > policy.totalBytes()) {
             return AppendResult.TOTAL_QUOTA;
+        }
+        // File bytes include the consumed prefix. Compact before an append would make a lane
+        // file (or the sum of all lane files) exceed the same quotas. Without this, a sustained
+        // spill/refill workload that never fully drains a lane would grow disk without bound
+        // (the pending-byte quota alone is not enough).
+        if (lane.file != null && lane.readOffset > 0L
+                && lane.writeOffset + recordSize > policy.perStreamBytes()) {
+            compactLane(lane);
+        }
+        if (totalFileBytesLocked() + recordSize > policy.totalBytes()) {
+            for (Lane other : lanes.values()) {
+                if (other.file != null && other.readOffset > 0L) {
+                    compactLane(other);
+                }
+            }
+        }
+        if (lane.file != null && lane.writeOffset + recordSize > policy.perStreamBytes()) {
+            throw new IOException("spill file would exceed per-stream quota for " + type);
+        }
+        if (totalFileBytesLocked() + recordSize > policy.totalBytes()) {
+            throw new IOException("spill files would exceed total quota");
         }
         if (lane.file == null) {
             lane.path = Files.createTempFile(sessionDirectory,
@@ -241,8 +316,46 @@ public final class LsfStreamSpill implements AutoCloseable {
             lane.file.setLength(0L);
             lane.readOffset = 0L;
             lane.writeOffset = 0L;
+            truncations++;
         }
         return new Record(wireBytes, enqueueNanos);
+    }
+
+    /**
+     * Moves the unread tail [readOffset, writeOffset) to the start of the lane file and truncates
+     * the consumed prefix. All file bytes include the consumed prefix, so doing this only when a
+     * lane drains would not bound sustained churn. Caller holds the spill monitor.
+     */
+    private void compactLane(Lane lane) throws IOException {
+        if (lane.file == null || lane.readOffset == 0L) {
+            return;
+        }
+        long remaining = lane.writeOffset - lane.readOffset;
+        if (remaining == 0L) {
+            lane.file.setLength(0L);
+            lane.readOffset = 0L;
+            lane.writeOffset = 0L;
+            compactions++;
+            return;
+        }
+        byte[] buffer = new byte[(int) Math.min(64L * 1024L, remaining)];
+        long src = lane.readOffset;
+        long dst = 0L;
+        long left = remaining;
+        while (left > 0L) {
+            int chunk = (int) Math.min(buffer.length, left);
+            lane.file.seek(src);
+            lane.file.readFully(buffer, 0, chunk);
+            lane.file.seek(dst);
+            lane.file.write(buffer, 0, chunk);
+            src += chunk;
+            dst += chunk;
+            left -= chunk;
+        }
+        lane.file.setLength(remaining);
+        lane.readOffset = 0L;
+        lane.writeOffset = remaining;
+        compactions++;
     }
 
     private void validateHeader(StreamType type, Lane lane, int wireLength) throws IOException {

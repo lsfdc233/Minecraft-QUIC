@@ -1,0 +1,17 @@
+# Phase 4A spill acceptance — single-session load
+timestamp=2026-12-21T14:05:46.453095800Z
+jvm=21.0.11 os=Windows 11
+limits=ProtocolLimits[maxFrameSize=2097176, maxPacketSize=2097151, maxPendingFrames=4096, maxConnectionQueuedBytes=16777216, maxStreamQueuedBytes=4194304, maxDependencyWaitMs=250]
+spillPolicy=LsfSpillPolicy[enabled=true, directory=C:\Users\lsfdc\AppData\Local\Temp\junit14958201153186456731, perStreamBytes=4194304, totalBytes=8388608]
+mode=automated harness; real MultiStreamRelay + real loopback TCP stream sockets + real Frame v2 wire bytes
+scenario=1 real loopback session; BULK writer permit-blocked; 1500 BULK x 4096B + 20 REALTIME x 128B
+phase=start spillObserverEnabled=true
+phase=spill-ready afterSendMs=74.9169 afterStartMs=95.7016 scan=sessionDirs=1 files=1 totalBytes=2364198 maxFileBytes=2364198 perDirBytes={lsf-quic-spool-4351561496394607713=2364198}
+phase=spill-ready metrics: enabled=true appendedFrames=609 appendedBytes=2512734 deliveredFrames=0 deliveredBytes=0 pendingBytes=2512734 pendingFrames=609 totalFileBytes=2512734 maxFileBytes=2512734 compactions=0 truncations=0 peakPendingBytes=2512734 peakPendingFrames=609 peakTotalFileBytes=2512734 peakMaxFileBytes=2512734
+phase=realtime-while-blocked received=20 afterSpillReadyMs=15.254 latency=count=20 minMs=8.12 avgMs=9.50 p50Ms=9.50 p99Ms=10.85 maxMs=10.85 bulkReceived=0
+phase=realtime-while-blocked metrics: enabled=true appendedFrames=732 appendedBytes=3020232 deliveredFrames=0 deliveredBytes=0 pendingBytes=3020232 pendingFrames=732 totalFileBytes=3020232 maxFileBytes=3020232 compactions=0 truncations=0 peakPendingBytes=3020232 peakPendingFrames=732 peakTotalFileBytes=3020232 peakMaxFileBytes=3020232
+phase=after-drain bulkReceived=1500 realtimeReceived=20 drainMs=264.1441
+phase=after-drain metrics: enabled=true appendedFrames=732 appendedBytes=3020232 deliveredFrames=732 deliveredBytes=3020232 pendingBytes=0 pendingFrames=0 totalFileBytes=0 maxFileBytes=0 compactions=0 truncations=1 peakPendingBytes=3020232 peakPendingFrames=732 peakTotalFileBytes=3020232 peakMaxFileBytes=3020232
+phase=cleanup sessionDirs=0 files=0 totalBytes=0 maxFileBytes=0 perDirBytes={}
+RESULT=PASS
+SUMMARY appendedFrames=732 appendedBytes=3020232 deliveredFrames=732 deliveredBytes=3020232 pendingBytes=0 truncations=1 peakPendingBytes=3020232 peakMaxFileBytes=3020232 peakTotalFileBytes=3020232 spillPhaseMs=20.5392 drainMs=264.1441 totalMs=380.3849 realtimeLatency=count=20 minMs=8.12 avgMs=9.50 p50Ms=9.50 p99Ms=10.85 maxMs=10.85

@@ -146,4 +146,81 @@ class LsfStreamSpillTest {
             }
         }
     }
+
+    @Test
+    void partialDrainChurnCompactsFilesToStayWithinPerStreamAndTotalQuota(@TempDir Path tempDir) throws Exception {
+        long recordSize = LsfStreamSpill.recordSize(64);
+        long perStreamQuota = recordSize * 8;
+        long totalQuota = recordSize * 10;
+        try (LsfStreamSpill spill = LsfStreamSpill.open(
+                LsfSpillPolicy.enabled(tempDir, perStreamQuota, totalQuota), 64)) {
+            int bulkProduced = 0;
+            int realtimeProduced = 100;
+            for (int i = 0; i < 7; i++) {
+                assertEquals(LsfStreamSpill.AppendResult.APPENDED,
+                        spill.tryAppend(StreamType.BULK, markerWire(bulkProduced++), i));
+            }
+            for (int i = 0; i < 3; i++) {
+                assertEquals(LsfStreamSpill.AppendResult.APPENDED,
+                        spill.tryAppend(StreamType.REALTIME, markerWire(realtimeProduced++), i));
+            }
+            assertEquals(totalQuota, spill.totalPendingBytes());
+            assertTrue(spill.totalFileBytes() <= totalQuota);
+            int bulkConsumed = 0;
+            int realtimeConsumed = 100;
+            for (int round = 0; round < 1500; round++) {
+                LsfStreamSpill.Record bulk = spill.poll(StreamType.BULK);
+                assertArrayEquals(markerWire(bulkConsumed++), bulk.wireBytes(),
+                        "BULK FIFO mismatch after partial drain at round " + round);
+                assertEquals(LsfStreamSpill.AppendResult.APPENDED,
+                        spill.tryAppend(StreamType.BULK, markerWire(bulkProduced++), bulkProduced));
+                LsfStreamSpill.Record realtime = spill.poll(StreamType.REALTIME);
+                assertArrayEquals(markerWire(realtimeConsumed++), realtime.wireBytes(),
+                        "REALTIME FIFO mismatch after partial drain at round " + round);
+                assertEquals(LsfStreamSpill.AppendResult.APPENDED,
+                        spill.tryAppend(StreamType.REALTIME, markerWire(realtimeProduced++), realtimeProduced));
+                assertTrue(spill.pendingBytes(StreamType.BULK) <= perStreamQuota);
+                assertTrue(spill.pendingBytes(StreamType.REALTIME) <= perStreamQuota);
+                assertTrue(spill.totalPendingBytes() <= totalQuota);
+                assertTrue(spill.totalFileBytes() <= totalQuota,
+                        "total spill file bytes exceeded quota at round " + round);
+                assertTrue(spill.maxFileBytes() <= perStreamQuota,
+                        "lane spill file exceeded quota at round " + round);
+                if (round % 100 == 0) {
+                    long actualFiles = 0L;
+                    long actualTotal = 0L;
+                    long actualMax = 0L;
+                    try (var files = Files.list(spill.sessionDirectory())) {
+                        for (Path path : files.toList()) {
+                            if (path.getFileName().toString().endsWith(".spill")) {
+                                long size = Files.size(path);
+                                actualFiles++;
+                                actualTotal += size;
+                                actualMax = Math.max(actualMax, size);
+                            }
+                        }
+                    }
+                    assertEquals(2L, actualFiles, "both churning spill lanes should have files");
+                    assertTrue(actualMax <= perStreamQuota,
+                            "on-disk lane size exceeded quota at round " + round + ": " + actualMax);
+                    assertTrue(actualTotal <= totalQuota,
+                            "on-disk total spill size exceeded quota at round " + round + ": " + actualTotal);
+                }
+            }
+            // Both lanes kept pending records throughout: this is the case the drain-only
+            // truncate path did not cover (consumed prefixes must be compacted too).
+            assertTrue(spill.pendingBytes(StreamType.BULK) > 0L);
+            assertTrue(spill.pendingBytes(StreamType.REALTIME) > 0L);
+            assertTrue(spill.stats().compactions() > 0L, "partial-drain churn must compact at least one lane file");
+            assertTrue(spill.appendedBytes() > totalQuota,
+                    "cumulative churn bytes must exceed quota; this is what proves file recycling");
+        }
+    }
+
+    private static byte[] markerWire(int marker) {
+        byte[] wire = new byte[64];
+        wire[0] = (byte) marker;
+        wire[1] = (byte) (marker >>> 8);
+        return wire;
+    }
 }
