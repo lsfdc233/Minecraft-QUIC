@@ -123,13 +123,18 @@ public final class QuicServerService {
     }
 
     /**
-     * Returns the peer address Kwik observed on the UDP datagram that created this server
-     * connection. Only {@link ServerConnection} exposes the server-side initial remote address;
-     * a plain {@link QuicConnection} or a missing/unresolved endpoint fails closed. The value is
-     * never read from Minecraft payload fields.
+     * Returns the initial UDP source endpoint that Kwik observed on the datagram which created this
+     * server connection. Only {@link ServerConnection} exposes it; a plain {@link QuicConnection}
+     * or a missing/unresolved endpoint fails closed. The value is never read from Minecraft payload
+     * fields.
      *
-     * <p>Kwik's initial remote address is only the current path peer while connection migration is
-     * disabled (the default and the only supported LSF mode). If the Kwik migration property is
+     * <p>This is an observed transport endpoint, not an authenticated account identity or an
+     * unforgeable identity. Kwik accepts early data by default ({@code acceptEarlyData=true}) and
+     * can start the application protocol for 0-RTT before the handshake is fully confirmed; do not
+     * use this value as proof of identity.</p>
+     *
+     * <p>Kwik's initial remote address is only the current path endpoint while connection migration
+     * is disabled (the default and the only supported LSF mode). If the Kwik migration property is
      * enabled, fail closed instead of projecting an address that can become stale after a path
      * change.</p>
      */
@@ -351,7 +356,8 @@ public final class QuicServerService {
      * Phase 1 raw tunnel. Its callback receives only a QuicStream and Kwik 0.12.5 exposes no
      * owner/connection getter on that interface, so this path cannot obtain a trustworthy remote
      * endpoint. Do not approximate it from the loopback TCP socket or client payload; only the
-     * packet-aware /2 and /3 server contexts carry a verified peer ({@link #initialRemoteAddress}).
+     * packet-aware /2 and /3 server contexts carry the observed initial UDP endpoint
+     * ({@link #initialRemoteAddress}).
      */
     private static void handleStream(QuicStream stream) {
         if (stopping || streamExecutor == null) {
@@ -426,7 +432,7 @@ public final class QuicServerService {
         InetSocketAddress sourceEndpoint = null;
         LsfConnectionContext context = null;
         try {
-            // Capture the Kwik-observed peer before the context becomes visible to the
+            // Capture the Kwik-observed initial UDP endpoint before the context becomes visible to the
             // loopback handoff. Missing endpoint support fails closed through the catch below.
             InetSocketAddress remoteAddress = initialRemoteAddress(connection);
             context = LsfConnectionContext.negotiating(
@@ -593,7 +599,7 @@ public final class QuicServerService {
         LsfConnectionContext context = null;
         try {
             // One QUIC connection owns one backend and one context; all five logical streams
-            // therefore share the single peer Kwik observed for group.connection().
+            // therefore share the single observed initial UDP endpoint from group.connection().
             InetSocketAddress remoteAddress = initialRemoteAddress(group.connection());
             context = LsfConnectionContext.negotiatingMultiStream(
                     backendAddress.getHostAddress(), backendPort, ProtocolLimits.PACKET_TRANSPORT,

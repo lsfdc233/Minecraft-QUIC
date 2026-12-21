@@ -33,7 +33,7 @@ public final class LsfConnectionContext implements AutoCloseable {
     private final TransportMode mode;
     private final String targetHost;
     private final int targetPort;
-    /** Server-observed initial QUIC peer; null for client/manual contexts and the legacy raw tunnel. */
+    /** Observed initial UDP source endpoint from Kwik; null for client/manual contexts and the legacy raw tunnel. */
     @Nullable
     private final InetSocketAddress remoteAddress;
     private final ProtocolLimits limits;
@@ -92,9 +92,12 @@ public final class LsfConnectionContext implements AutoCloseable {
     }
 
     /**
-     * Server-only variant: binds the initial UDP peer that Kwik observed to this one connection's
-     * context. The caller must obtain the value from {@code ServerConnection#getInitialRemoteAddress()}
-     * for the accepted QUIC connection, never from Minecraft packet fields.
+     * Server-only variant: binds the initial UDP source endpoint that Kwik observed to this one
+     * connection's context. The caller must obtain the value from
+     * {@code ServerConnection#getInitialRemoteAddress()} for the accepted QUIC connection, never
+     * from Minecraft packet fields. This observed transport endpoint is not an authenticated
+     * account identity (Kwik accepts early data / 0-RTT by default, so the application protocol can
+     * start before the handshake is fully confirmed).
      */
     public static LsfConnectionContext negotiating(
             TransportMode mode,
@@ -121,8 +124,9 @@ public final class LsfConnectionContext implements AutoCloseable {
     }
 
     /**
-     * Server-only Phase 2D variant carrying the Kwik-observed initial peer for this QUIC connection.
-     * All five logical stream contexts share this one value through the group's connection.
+     * Server-only Phase 2D variant carrying the Kwik-observed initial UDP source endpoint for this
+     * QUIC connection. All five logical stream contexts share this one value through the group's
+     * connection. This is an observed transport endpoint, not an authenticated account identity.
      */
     public static LsfConnectionContext negotiatingMultiStream(
             String targetHost,
@@ -138,9 +142,14 @@ public final class LsfConnectionContext implements AutoCloseable {
     }
 
     /**
-     * Read-only, server-observed initial QUIC peer bound to this context. Null for client
-     * contexts and legacy raw-tunnel/unknown transports. This value is fixed at construction
+     * Read-only initial UDP source endpoint observed by the server for this connection. Null for
+     * client contexts and legacy raw-tunnel/unknown transports. This value is fixed at construction
      * and is never populated from a Minecraft client field.
+     *
+     * <p>It is not proof of account identity and must not be described as an authenticated or
+     * unforgeable identity: Kwik accepts early data (0-RTT) by default and may start the
+     * application protocol before the TLS handshake is fully confirmed. Treat it only as the
+     * server-observed initial UDP endpoint; no consumer in this change uses it for authorization.</p>
      */
     @Nullable
     public InetSocketAddress remoteAddress() {

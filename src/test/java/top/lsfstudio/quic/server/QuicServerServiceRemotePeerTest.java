@@ -42,10 +42,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Phase 5D LSF-side peer capture: only Kwik's ServerConnection initial remote endpoint is the
- * trusted source. These tests cover the read-only context field, fail-closed handling, a real
- * loopback Kwik handshake for both packet-aware ALPNs, and the boundary that an ordinary
- * loopback TCP endpoint cannot claim another connection's peer.
+ * Phase 5D LSF-side endpoint capture: the only source is the initial UDP endpoint Kwik observed
+ * for its ServerConnection. This is an observed transport endpoint, not an authenticated account
+ * identity (Kwik accepts early data / 0-RTT by default). These tests cover the read-only context
+ * field, fail-closed handling, real loopback Kwik handshakes for both packet-aware ALPNs, and the
+ * boundary that an ordinary loopback TCP endpoint cannot claim another connection's endpoint.
  */
 class QuicServerServiceRemotePeerTest {
     private static final String MIGRATION_PROPERTY = "tech.kwik.server.connection-migration.enabled";

@@ -18,7 +18,7 @@
 | Phase 3 final | `c8fe885`+merge：WDRR 核心权重/字节窗口精确、relay 200 handoff、依赖因果 S0/S1/S2、5s vs 30s timeout 失配已修（依赖超时=max(5s, writerStall+5s)，默认35s）、handler coalescing staged16/replaced15/emitted1、spill 下 backpressure 隔离 | writer 全阻塞时按 mailbox 每流 4 而非权重，不得宣称阻塞下公平；真实游戏 coalescing 收益未证；S3/S4/epoch 未扩展；WDRR 线速/RTT/congestion 未测 |
 | Phase 5 diagnostics | `1e3d429`+`cbe7f2a`+merge：内存 metrics/snapshot/formatter/权限纯逻辑，client/server/relay/scheduler 接线；复审后关闭竞态修正、SERVER target=本地 backend/reconnect n/a、stopped 时间、失败标签稳定；真实 relay 测试计数/隔离/spill 与文件逐字节一致 | HUD/玩家映射未实机；无性能 benchmark/soak；全局静态计数 resetForTests |
 | Phase 5C command | `92adf60` + merge 9230dc5：真实 NeoForge `RegisterCommandsEvent` 注册 `/lsfquic status|players|connections|diagnostics`；纯 runtime 路由；真实 Brigadier 权限 0–4 测试9个；拒绝前不取样、players 诚实空映射；复审 Medium-1 文档已补充 snapshot 可能在 relay lock 后被同步 spill IO 拖住 | 未实机聊天栏/console/真实权限提供者；players 无真实玩家→连接映射；报告任务36/复审39 |
-| Phase 5D peer | `1dae497` Youer remote IP 研究报告（450行，file:line+patch 草案）；`aa77441` LSF 侧捕获 verified QUIC remote peer（Kwik `getInitialRemoteAddress`）并只读暴露于 /2 /3 的服务器上下文；普通TCP不继承、防客户端伪造、migration启用时fail-closed；新增7 tests | /1 raw tunnel 仍未捕获 peer；未做 Youer Mixin/地址投影；未实机/未真迁移；Youer核心未改 |
+| Phase 5D peer | `1dae497` Youer remote IP 研究报告（450行，file:line+patch 草案）；`aa77441` LSF 侧捕获 server-observed initial QUIC UDP remote endpoint（Kwik `getInitialRemoteAddress`）并只读暴露于 /2 /3 的服务器上下文；普通TCP不继承、不读客户端输入、migration启用时fail-closed；task-38 初版7 tests，task-41 补生产 /2 /3 handler 接线测试2个（累计9） | /1 raw tunnel 仍未捕获 peer；未做 Youer Mixin/地址投影；未实机/未真迁移；Youer核心未改；remoteAddress 仅 observed initial UDP endpoint，非 authenticated/unforgeable identity（Kwik acceptEarlyData=true 0-RTT 边界） |
 
 ## 复审
 
@@ -26,8 +26,8 @@
 - task-30：Phase5 复审无 High/Blocker；Medium-1 snapshot 关闭竞态、Medium-2 server target/ordinal 语义等已由 task-32/35 修复（cbe7f2a→bddeefe）。
 - task-33：Phase4F/4D 测试复审无 High；4F Medium-1..4 已由 task-34 修复（34c3cf0）；4D Low（夹具无 CLOSED guard、线程阈值等）为残余测试边界。
 - task-39：Phase5C 复审无 High/Blocker；Medium-1（server 线程可能在 snapshot 等 relay lock 时被同步 spill IO 挡住）已更新文档；Low-1 broadcast 断言已强化（shouldInformAdmins=true）；实际事件总线/实机未验。
-- task-37/38：Phase5D 研究报告确认 Youer 看到的是 loopback backend 地址、可信来源只能是 Kwik getInitialRemoteAddress；/2 /3 已捕获，/1、Youer 投影和实机不在范围。
+- task-37/38/41：Phase5D 研究报告确认 Youer 看到的是 loopback backend 地址、服务端观察来源只能是 Kwik getInitialRemoteAddress；/2 /3 已捕获，/1、Youer 投影和实机不在范围。task-41 追加生产 handler 反射接线测试并澄清该值只是 observed initial UDP endpoint，不是身份认证/不可伪造保证。
 
 ## 结论与残余
 
-Phase 4A–5C 的可自动验证主路径、安全 pin 轮换、lifecycle/fault harness、Phase 3 确定性验收、Phase5A诊断与真实命令注册、Phase5D LSF-side verified peer捕获已实现/合并/推送，最终 clean build 全绿。**不能据此宣称** Youer/Minecraft 实机、真实公网 tc netem/NAT/MTU、真实长时间弱网/性能、HUD/真实命令实机、Youer 完整真实 IP 修复（/1与Youer投影未做）、Phase 6 生产化或 Release 1.0 完成；这些保留为后续实机/人工验收项。
+Phase 4A–5C 的可自动验证主路径、安全 pin 轮换、lifecycle/fault harness、Phase 3 确定性验收、Phase5A诊断与真实命令注册、Phase5D LSF-side observed initial UDP endpoint捕获已实现/合并/推送，最终 clean build 全绿。**不能据此宣称** Youer/Minecraft 实机、真实公网 tc netem/NAT/MTU、真实长时间弱网/性能、HUD/真实命令实机、Youer 完整真实 IP 修复（/1与Youer投影未做）、Phase 6 生产化或 Release 1.0 完成；这些保留为后续实机/人工验收项。

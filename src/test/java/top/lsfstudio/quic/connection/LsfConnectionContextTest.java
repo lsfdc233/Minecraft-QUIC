@@ -117,7 +117,7 @@ class LsfConnectionContextTest {
     }
 
     @Test
-    void verifiedServerPeerIsReadOnlyAndOnlyAvailableThroughItsServerHandoff() {
+    void observedInitialServerEndpointIsReadOnlyAndOnlyAvailableThroughItsServerHandoff() {
         InetSocketAddress observed = new InetSocketAddress("203.0.113.9", 54321);
         LsfConnectionContext client = context(TransportMode.QUIC_PACKET_V2, null);
         assertNull(client.remoteAddress(), "client/legacy factory contexts have no server-observed peer");

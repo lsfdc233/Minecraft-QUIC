@@ -76,7 +76,7 @@ class LsfMultiStreamAdapterTest {
     }
 
     @Test
-    void serverMultiStreamFactoryExposesItsVerifiedInitialPeerReadOnly() {
+    void serverMultiStreamFactoryExposesItsObservedInitialEndpointReadOnly() {
         InetSocketAddress observed = new InetSocketAddress("203.0.113.9", 54321);
         LsfStreamManager manager = readyClientManager();
         LsfConnectionContext context = LsfConnectionContext.negotiatingMultiStream(
