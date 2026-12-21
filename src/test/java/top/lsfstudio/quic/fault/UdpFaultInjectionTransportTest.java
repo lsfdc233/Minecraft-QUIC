@@ -3,6 +3,8 @@ package top.lsfstudio.quic.fault;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import tech.kwik.core.ConnectionListener;
+import tech.kwik.core.ConnectionTerminatedEvent;
 import tech.kwik.core.QuicConnection;
 import tech.kwik.core.QuicStream;
 import top.lsfstudio.quic.connection.QuicConnectionNegotiator;
@@ -30,6 +32,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -83,7 +86,7 @@ class UdpFaultInjectionTransportTest {
     void delayedUdpCompletesPacketV2NegotiationAndFrameEcho() throws Exception {
         try (PacketServer server = startPacketServer(Duration.ofSeconds(5), Duration.ofSeconds(20));
              UdpFaultProxy proxy = new UdpFaultProxy(server.port())) {
-            proxy.setDelayMillis(30);
+            proxy.setDelayMillis(40);
             long started = System.nanoTime();
             QuicConnectionNegotiator.Negotiated negotiated = negotiatePacket(proxy.port(),
                     Duration.ofSeconds(6), Duration.ofSeconds(20), identity.pin());
@@ -97,9 +100,13 @@ class UdpFaultInjectionTransportTest {
                 assertEquals(TransportMode.QUIC_PACKET_V2, negotiated.context().mode());
                 assertTrue(negotiated.session().isOpen());
                 long elapsedMillis = (System.nanoTime() - started) / 1_000_000L;
-                assertTrue(elapsedMillis >= 150,
-                        "a 30 ms one-way delay across handshake + echo must be observable, elapsed=" + elapsedMillis);
+                // Loose lower bound: the delayed-datagram counter below is the primary evidence.
+                // A 40 ms one-way delay makes even a minimal handshake + echo take well over 100 ms.
+                assertTrue(elapsedMillis >= 100,
+                        "a 40 ms one-way delay across handshake + echo must be observable, elapsed=" + elapsedMillis);
                 UdpFaultProxy.Stats stats = proxy.stats();
+                System.out.println("[4f-fault] delayed run: elapsed=" + elapsedMillis
+                        + " ms; delayedDatagrams=" + stats.delayedDatagrams());
                 assertTrue(stats.delayedDatagrams() >= 6,
                         "handshake and echo datagrams must have taken the delayed path, delayed=" + stats.delayedDatagrams());
                 assertEquals(0, stats.totalDropped());
@@ -110,22 +117,37 @@ class UdpFaultInjectionTransportTest {
     }
 
     @Test
-    @Timeout(75)
+    @Timeout(90)
     void sparseDeterministicPacketLossIsRetransmittedByQuic() throws Exception {
         try (PacketServer server = startPacketServer(Duration.ofSeconds(5), Duration.ofSeconds(20));
              UdpFaultProxy proxy = new UdpFaultProxy(server.port())) {
-            proxy.setDropEveryNth(11);
             QuicConnectionNegotiator.Negotiated negotiated = negotiatePacket(proxy.port(),
                     Duration.ofSeconds(8), Duration.ofSeconds(20), identity.pin());
             try (negotiated) {
                 FrameInputStream input = new FrameInputStream(negotiated.session().stream().getInputStream(), LIMITS);
-                byte[] payload = new byte[8192];
+                // Establish over a clear path first, then enable loss for a payload large enough
+                // to guarantee several deterministic drops in both directions. (Starting loss on
+                // the handshake with only ~15 datagrams could drop one packet and prove little.)
+                byte[] warmup = "warmup-before-loss".getBytes(StandardCharsets.UTF_8);
+                assertArrayEquals(warmup, roundTrip(negotiated, input, 1L, warmup).payload());
+
+                proxy.setDropEveryNth(5); // drop every 5th datagram, counted separately per direction
+                byte[] payload = new byte[32 * 1024];
                 new Random(0x1055).nextBytes(payload);
-                Frame echoed = roundTrip(negotiated, input, 1L, payload);
+                Frame echoed = roundTrip(negotiated, input, 2L, payload);
                 assertArrayEquals(payload, echoed.payload(), "QUIC must retransmit the lost stream bytes, not truncate/duplicate them");
                 assertTrue(negotiated.session().isOpen(), "a lossy but working path must not tear down the session");
+
+                // Wait for the proxy to finish accounting the deterministic drops (the echo can
+                // complete while the last dropped datagram's counter is still being updated).
                 UdpFaultProxy.Stats stats = proxy.stats();
-                assertTrue(stats.lossDrops() > 0, "the proxy must actually have dropped datagrams");
+                long statsDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (stats.lossDrops() < 3 && System.nanoTime() < statsDeadline) {
+                    Thread.sleep(20);
+                    stats = proxy.stats();
+                }
+                assertTrue(stats.lossDrops() >= 3,
+                        "the run must observe several real drops, not a single borderline packet: " + stats);
                 assertTrue(stats.clientDatagramsForwarded() > 0 && stats.serverDatagramsForwarded() > 0);
                 assertEquals(0, stats.sendFailures());
                 System.out.println("[4f-fault] loss run: dropped=" + stats.lossDrops()
@@ -180,10 +202,13 @@ class UdpFaultInjectionTransportTest {
     @Test
     @Timeout(60)
     void blackholedEstablishedSessionClosesOnIdleTimeoutAndNewConnectionWorksAfterRecovery() throws Exception {
-        try (PacketServer server = startPacketServer(Duration.ofSeconds(5), Duration.ofMillis(2500));
+        Duration idle = Duration.ofMillis(2500);
+        try (PacketServer server = startPacketServer(Duration.ofSeconds(5), idle);
              UdpFaultProxy proxy = new UdpFaultProxy(server.port())) {
             QuicConnectionNegotiator.Negotiated first = negotiatePacket(proxy.port(),
-                    Duration.ofSeconds(5), Duration.ofMillis(2500), identity.pin());
+                    Duration.ofSeconds(5), idle, identity.pin());
+            TerminationWatch watch = new TerminationWatch();
+            first.session().connection().setConnectionListener(watch);
             ExecutorService reader = Executors.newSingleThreadExecutor(daemon("4f-blackhole-reader"));
             try (first) {
                 FrameInputStream input = new FrameInputStream(first.session().stream().getInputStream(), LIMITS);
@@ -192,19 +217,34 @@ class UdpFaultInjectionTransportTest {
                 assertTrue(first.session().isOpen());
 
                 proxy.block();
+                long outageStarted = System.nanoTime();
                 Future<Frame> pending = reader.submit(() ->
                         roundTrip(first, input, 2L, "must-not-arrive-during-blackhole".getBytes(StandardCharsets.UTF_8)));
                 assertThrows(TimeoutException.class, () -> pending.get(500, TimeUnit.MILLISECONDS),
                         "no stream frame may complete while all UDP datagrams are dropped");
                 pending.cancel(true);
-                assertTrue(proxy.stats().blockedDrops() > 0);
+                assertTrue(proxy.stats().blockedDrops() > 0,
+                        "the blocked proxy must actually have dropped client datagrams during the outage");
 
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
                 while (first.session().isOpen() && System.nanoTime() < deadline) {
                     Thread.sleep(25);
                 }
+                long closeElapsedMillis = Duration.ofNanos(System.nanoTime() - outageStarted).toMillis();
                 assertFalse(first.session().isOpen(),
                         "an established QUIC session must close on its idle timeout after a persistent UDP blackhole");
+                assertTrue(watch.latch.await(5, TimeUnit.SECONDS),
+                        "the client connection listener must observe the blackhole termination");
+                assertEquals(1, watch.count.get(), "the termination event must be delivered exactly once");
+                assertTrue(watch.event.closeReason() == ConnectionTerminatedEvent.CloseReason.IdleTimeout
+                                || watch.event.closeReason() == ConnectionTerminatedEvent.CloseReason.ConnectionLost,
+                        "blackhole termination must be IdleTimeout or ConnectionLost, got " + watch.event.closeReason());
+                assertTrue(closeElapsedMillis >= idle.toMillis(),
+                        "the session must not close before the negotiated idle timeout lower bound; elapsed="
+                                + closeElapsedMillis + " ms, idle=" + idle.toMillis() + " ms");
+                System.out.println("[4f-fault] established blackhole closed in " + closeElapsedMillis
+                        + " ms; reason=" + watch.event.closeReason()
+                        + "; blockedDrops=" + proxy.stats().blockedDrops());
                 assertTrue(server.alive(), "losing one client to a UDP blackhole must not kill the server");
             } finally {
                 reader.shutdownNow();
@@ -457,6 +497,20 @@ class UdpFaultInjectionTransportTest {
             stream.getOutputStream().close();
         } catch (IOException | RuntimeException peerClosedOrReset) {
             // Ignored on the server side; the client side asserts the echo.
+        }
+    }
+
+    /** Captures the Kwik client-side connection-terminated event (reason + exactly-once count). */
+    private static final class TerminationWatch implements ConnectionListener {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicInteger count = new AtomicInteger();
+        volatile ConnectionTerminatedEvent event;
+
+        @Override
+        public void disconnected(ConnectionTerminatedEvent event) {
+            this.event = event;
+            count.incrementAndGet();
+            latch.countDown();
         }
     }
 

@@ -28,14 +28,20 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p><b>What this is not:</b> it is not a WAN/NAT/MTU/mobile-network emulator, not Linux
  * {@code tc netem}, and not a TCP proxy. It only introduces loss, delay, blocking and
- * byte-rate limits into loopback UDP datagrams. It does not reorder, duplicate, fragment,
- * corrupt or shape packets with queues, and it does not model NAT rebinding or MTU
- * discovery. Results from it must be described as "loopback UDP through an in-process
- * fault proxy", never as real public-network or NAT/MTU tests.</p>
+ * byte-rate limits into loopback UDP datagrams. It does not duplicate, fragment, corrupt
+ * or shape packets with queues, and it does not model NAT rebinding or MTU discovery.
+ * Results from it must be described as "loopback UDP through an in-process fault proxy",
+ * never as real public-network or NAT/MTU tests.</p>
+ *
+ * <p><b>Ordering:</b> with no delay and no jitter, datagrams in each direction are sent in
+ * the order they were received. The proxy has no explicit reorder feature, but jitter adds
+ * a per-datagram random delay and changing the delay while earlier datagrams are still
+ * waiting can let a later datagram overtake an earlier one. Do not rely on ordering in
+ * jittered or dynamically-delayed runs.</p>
  *
  * <p><b>Usage:</b> construct with the UDP port of a server bound to 127.0.0.1, then point
  * a client at {@link #port()} instead of the server port. Client-to-server datagrams go
- * through {@link #clientFacing()} to the server; server replies go back to the most
+ * through the client-facing socket to the server; server replies go back to the most
  * recent client source address. One client endpoint (one QUIC client socket) per proxy
  * instance; use separate proxies for concurrent clients.</p>
  *

@@ -1,62 +1,55 @@
 # Phase 4F automated evidence — loopback UDP fault proxy + ALPN compatibility matrix
-date=2026-12-21 (Asia/Hong_Kong)
-branch=feature/p4f-compat-team baseline=f1c8f99 (main)
+# (includes 2026-12-22 task-34 review follow-up: stronger blackhole / loss / closeReason assertions)
+date=2026-12-21 initial; 2026-12-22 task-34 follow-up (Asia/Hong_Kong)
+branch=feature/p4f-compat-team
+history=initial 9984683 based on main f1c8f99; task-34 follow-up commit is on top of main 4cd1845 (see latest git log entry)
 environment=Windows 11, JDK 21.0.11, Gradle 9.8.1, Kwik 0.12.5, agent15 4.0
 scope=127.0.0.1 loopback UDP through in-process UdpFaultProxy; real Kwik QUIC + real pin; no Minecraft/NeoForge process; port 25565 untouched
 note=this is NOT tc netem, not a WAN/NAT/MTU/network-switch test
 
-## full suite
-command=$env:JAVA_HOME='D:\lsfdc\IDE\jdk-21'; .\gradlew.bat test --console=plain
-result=BUILD SUCCESSFUL in 2m 19s
-aggregate_from_TEST_xml=40 suites, 222 tests, 0 failures, 0 errors, 0 skipped, suite time 82.0 s (baseline before this branch: 37 suites / 203 tests)
-new_suites_in_full_run=CompatibilityMatrixTest 6 tests 10.2 s; UdpFaultInjectionTransportTest 7 tests 11.599 s; UdpFaultProxyTest 6 tests 3.28 s
+## full suite after task-34 follow-up (offline, local-maven mirror)
+command=$env:JAVA_HOME='D:\lsfdc\IDE\jdk-21'; .\gradlew.bat test --offline --console=plain
+result=BUILD SUCCESSFUL in 1m 48s
+aggregate_from_TEST_xml=50 suites, 276 tests, 0 failures, 0 errors, 0 skipped, suite time 80.3 s
+initial_4F_round=40 suites, 222 tests (before 4D/4E/5A were in this branch; main 4cd1845 brought the extra 54 tests)
+4F_suite_times_in_full_run=CompatibilityMatrixTest 6 tests 5.229 s; UdpFaultInjectionTransportTest 7 tests 10.266 s; UdpFaultProxyTest 6 tests 3.228 s; 4D UdpFaultInjectionIntegrationTest 5 tests 8.453 s
 
-## repeatability (two extra cleanTest runs of the 19 new tests)
-command=.\gradlew.bat cleanTest test --tests 'top.lsfstudio.quic.fault.*' --tests 'top.lsfstudio.quic.compat.CompatibilityMatrixTest' --console=plain
-repeat 2=exit 0, suites=3, tests=19, failures=0, errors=0, time=26.8 s
-repeat 3=exit 0, suites=3, tests=19, failures=0, errors=0, time=26.8 s
+## targeted run after fixes
+command=.\gradlew.bat test --offline --tests 'top.lsfstudio.quic.fault.*' --tests 'top.lsfstudio.quic.compat.CompatibilityMatrixTest' --tests 'top.lsfstudio.quic.transport.UdpFaultInjectionIntegrationTest' --console=plain
+result=BUILD SUCCESSFUL in 1m 29s; 4 suites, 24 tests (4F 19 + 4D 5), 0 failures, 0 errors; suite time ~32.5 s
 
-## repeat 3 suite detail (from build/test-results/test/TEST-*.xml)
-top.lsfstudio.quic.compat.CompatibilityMatrixTest tests=6 time=11.278
-  latestClientAndServerUseFiveStreamV3Path 2.463s
-  packetV2ServerLetsModernClientFallFromV3ToV2AndPacketFramesStillEcho 0.939s
-  wrongPinIsRejectedAtEveryAlpnLayerWithoutFallbackAndWithoutHandlerInvocation 2.185s
-  modernServerStillAcceptsLegacyV1ClientWithRawTunnel 0.399s
-  oldServerOnlyOffersV1AndModernClientDowngradesToV1AfterTwoFallbackAllowedFailures 1.301s
-  modernServerStillAcceptsPacketAwareV2Client 0.398s
-top.lsfstudio.quic.fault.UdpFaultInjectionTransportTest tests=7 time=12.185
-  shortBlackholeBelowIdleTimeoutResumesTheExistingConnectionAfterRecovery 1.416s
-  delayedFiveStreamPhase2DHandshakeAndBulkFrameStillWorkThroughTheProxy 1.314s
-  delayedUdpCompletesPacketV2NegotiationAndFrameEcho 1.078s
-  wrongPinThroughFaultProxyIsAlwaysASecurityFailureAndNeverFallbackAllowed 2.42s
-  blackholedEstablishedSessionClosesOnIdleTimeoutAndNewConnectionWorksAfterRecovery 3.378s
-  sparseDeterministicPacketLossIsRetransmittedByQuic 0.714s
-  blackholedHandshakeTimesOutAsFallbackAllowedAndRecoveryAllowsConnection 1.335s
-top.lsfstudio.quic.fault.UdpFaultProxyTest tests=6 time=3.383
-  dropEveryNthIsDeterministicPerDirection 0.637s
-  blockDropsAllDatagramsUntilRecover 0.545s
-  passThroughForwardsBothWaysAndCountsDatagrams 0.052s
-  bandwidthLimitDropsExcessBurstThenAllowsTrafficAfterRefill 0.391s
-  delayAndJitterApplyInBothDirectionsWithoutBreakingEcho 0.196s
-  intermittentBlockingAlternatesOnAClockAndRecoveryRestoresPassThrough 1.531s
+## repeatability (two extra cleanTest runs of the same 24 targeted tests, offline)
+command=.\gradlew.bat cleanTest test --offline --tests 'top.lsfstudio.quic.fault.*' --tests 'top.lsfstudio.quic.compat.CompatibilityMatrixTest' --tests 'top.lsfstudio.quic.transport.UdpFaultInjectionIntegrationTest' --console=plain
+repeat 2=exit 0, suites=4, tests=24, failures=0, errors=0, time=29.0 s
+repeat 3=exit 0, suites=4, tests=24, failures=0, errors=0, time=29.0 s
 
-## diagnostic prints — full run
-[4f-fault] loss run: dropped=2 c2s=16/17 s2c=13/14
-[4f-fault] blackholed multi-stream handshake: QuicUnavailableException kind=QUIC_TIMEOUT message=QUIC handshake to 127.0.0.1:60942 is unavailable: Connection timed out after 500 ms
-[4f-fault] blackholed packet-v2 handshake: QuicUnavailableException kind=QUIC_TIMEOUT message=QUIC handshake to 127.0.0.1:60942 is unavailable: Connection timed out after 500 ms
-[4f-matrix] multi-stream (lsf-quic/3) on a v1+v2 server -> QuicUnavailableException kind=QUIC_TIMEOUT fallbackAllowed=true message=QUIC handshake to 127.0.0.1:60881 is unavailable: Connection timed out after 500 ms
-[4f-matrix] multi-stream (lsf-quic/3) on a v1-only server -> QuicUnavailableException kind=QUIC_TIMEOUT fallbackAllowed=true message=QUIC handshake to 127.0.0.1:60891 is unavailable: Connection timed out after 500 ms
-[4f-matrix] packet-aware (lsf-quic/2) on a v1-only server -> QuicUnavailableException kind=NO_QUIC_LISTENER fallbackAllowed=true message=QUIC handshake to 127.0.0.1:60891 is unavailable: Handshake error: Server closed connection: TLS error 120:
+## diagnostics — full run after task-34 follow-up
+[4f-fault] delayed run: elapsed=213 ms; delayedDatagrams=15
+[4f-fault] established blackhole closed in 3009 ms; reason=ConnectionLost; blockedDrops=22
+[4f-fault] loss run: dropped=22 c2s=55/66 s2c=51/62
+[4f-fault] blackholed multi-stream handshake: QuicUnavailableException kind=QUIC_TIMEOUT message=QUIC handshake to 127.0.0.1:49665 is unavailable: Connection timed out after 500 ms
+[4f-fault] blackholed packet-v2 handshake: QuicUnavailableException kind=QUIC_TIMEOUT message=QUIC handshake to 127.0.0.1:49665 is unavailable: Connection timed out after 500 ms
+[4f-matrix] multi-stream (lsf-quic/3) on a v1+v2 server -> QuicUnavailableException kind=NO_QUIC_LISTENER fallbackAllowed=true message=QUIC handshake to 127.0.0.1:55017 is unavailable: Handshake error: Server closed connection: TLS error 120:
+[4f-matrix] multi-stream (lsf-quic/3) on a v1-only server -> QuicUnavailableException kind=QUIC_TIMEOUT fallbackAllowed=true message=QUIC handshake to 127.0.0.1:49584 is unavailable: Connection timed out after 500 ms
+[4f-matrix] packet-aware (lsf-quic/2) on a v1-only server -> QuicUnavailableException kind=QUIC_TIMEOUT fallbackAllowed=true message=QUIC handshake to 127.0.0.1:49584 is unavailable: Connection timed out after 500 ms
+[p4d-udp] blackout closed client session in 2019 ms; reason=ConnectionLost; heartbeats=20; droppedToServer=22
+[p4d-udp] switched path: old blackholed session closed in 2018 ms; reason=ConnectionLost; heartbeats=20; droppedToServer=22
 
-## diagnostic prints — repeat 3
-[4f-fault] loss run: dropped=2 c2s=13/14 s2c=13/14
-[4f-fault] blackholed multi-stream handshake: QuicUnavailableException kind=QUIC_TIMEOUT message=QUIC handshake to 127.0.0.1:60024 is unavailable: Connection timed out after 500 ms
-[4f-fault] blackholed packet-v2 handshake: QuicUnavailableException kind=QUIC_TIMEOUT message=QUIC handshake to 127.0.0.1:60024 is unavailable: Connection timed out after 500 ms
-[4f-matrix] multi-stream (lsf-quic/3) on a v1+v2 server -> QuicUnavailableException kind=QUIC_TIMEOUT fallbackAllowed=true message=QUIC handshake to 127.0.0.1:59970 is unavailable: Connection timed out after 500 ms
-[4f-matrix] multi-stream (lsf-quic/3) on a v1-only server -> QuicUnavailableException kind=QUIC_TIMEOUT fallbackAllowed=true message=QUIC handshake to 127.0.0.1:59985 is unavailable: Connection timed out after 500 ms
-[4f-matrix] packet-aware (lsf-quic/2) on a v1-only server -> QuicUnavailableException kind=QUIC_TIMEOUT fallbackAllowed=true message=QUIC handshake to 127.0.0.1:59985 is unavailable: Connection timed out after 500 ms
+## diagnostics — repeat 2 (repeat 3 was identical)
+[4f-fault] delayed run: elapsed=201 ms; delayedDatagrams=15
+[4f-fault] established blackhole closed in 3007 ms; reason=ConnectionLost; blockedDrops=10
+[4f-fault] loss run: dropped=21 c2s=54/65 s2c=49/59
+[p4d-udp] switched path: old blackholed session closed in 2017 ms; reason=ConnectionLost; heartbeats=20; droppedToServer=22
+[p4d-udp] blackout closed client session in 2047 ms; reason=ConnectionLost; heartbeats=20; droppedToServer=22
+
+## how the assertions were strengthened (task-34)
+- 4F established-blackhole test now registers a Kwik ConnectionListener: exactly 1 termination event, closeReason IdleTimeout or ConnectionLost, elapsed >= 2500 ms idle floor; blockedDrops > 0 retained.
+- 4F loss test: clear-path warm-up, then setDropEveryNth(5) (20% per direction) + 32768 B frame; waits/asserts lossDrops >= 3 (observed 21-22).
+- 4F delayed test: 40 ms one-way delay; timing sanity floor relaxed to >= 100 ms (observed 201-213 ms); delayedDatagrams counter is the primary evidence (15).
+- 4D completeBlackout and switchingToNewUdpPath: heartbeat byte written every 100 ms through the blackhole (pulseUntilClosed, heartbeats=20), assert droppedToServer > 0, elapsed >= idle floor, listener count == 1 and closeReason IdleTimeout/ConnectionLost (the switch test previously lacked a closeReason assertion).
+- UdpFaultProxy Javadoc and docs/testing-phase4f-compat.md no longer claim 'never reorders': with no delay/jitter order is preserved; jitter or runtime delay changes may reorder datagrams. No explicit reorder feature.
 
 notes:
 - agent15 prints its pre-existing 'SECURITY WARNING: INSECURE configuration! Server hostname verification is disabled' warning on every pinned connection; QuicClientTransport disables only DNS/CN matching, the SHA-256 pin and validity checks remain enforced.
-- Phase4ASpillAcceptanceTest rewrites docs/evidence/spill-*.log during a full test run; those unrelated generated changes were restored (git checkout) and are not part of this branch's commit.
-- fresh worktree build used a gitignored copy of .research/local-maven because maven.neoforged.net was unreachable; not part of the commit.
+- Phase4ASpillAcceptanceTest rewrites docs/evidence/spill-*.log during a full test run; those unrelated generated changes were restored (git checkout) after the run and are not part of this branch's commit.
+- fresh worktree build used a gitignored copy of .research/local-maven and --offline because maven.neoforged.net was unreachable; not part of the commit.
