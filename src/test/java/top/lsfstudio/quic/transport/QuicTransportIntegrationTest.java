@@ -245,6 +245,28 @@ class QuicTransportIntegrationTest {
 
     @Test
     @Timeout(30)
+    void serverForcedCloseWhileSessionActiveClosesClientSessionWithoutHang() throws Exception {
+        ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, echoHandler());
+        QuicClientSession session = QuicClientTransport.connect("127.0.0.1", server.port(), identity.pin());
+        try {
+            assertTrue(session.isOpen());
+            byte[] before = "before forced server close".getBytes();
+            assertArrayEquals(before, exchange(session, before));
+            server.close(); // close transport and executor while the client session is still active
+            assertTrue(server.transport().isClosed());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (session.isOpen() && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertFalse(session.isOpen(), "forced server close must eventually close the active client session");
+        } finally {
+            session.close();
+            server.close();
+        }
+    }
+
+    @Test
+    @Timeout(30)
     void unsupportedUnidirectionalStreamIsRefusedByTheTransportLimit() throws Exception {
         // Server advertises zero unidirectional stream credits and also has a direction check in
         // acceptPeerInitiatedStream. createStream(false) must therefore never reach the handler.
