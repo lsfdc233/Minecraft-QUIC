@@ -14,6 +14,11 @@ import top.lsfstudio.quic.bridge.StreamRelay;
 import top.lsfstudio.quic.connection.LsfConnectionContext;
 import top.lsfstudio.quic.connection.LsfConnectionContextRegistry;
 import top.lsfstudio.quic.connection.TransportMode;
+import top.lsfstudio.quic.diagnostics.LsfConnectionMetrics;
+import top.lsfstudio.quic.diagnostics.LsfDiagnosticsManager;
+import top.lsfstudio.quic.diagnostics.LsfQuicStatsSource;
+import top.lsfstudio.quic.diagnostics.LsfRole;
+import top.lsfstudio.quic.diagnostics.LsfServiceStatus;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamType;
@@ -188,7 +193,13 @@ public final class QuicServerService {
                         .handshakeTimeout(Duration.ofMillis(QuicConfig.SERVER_HANDSHAKE_TIMEOUT_MS.get()))
                         .idleTimeout(Duration.ofMillis(QuicConfig.SERVER_IDLE_TIMEOUT_MS.get()));
                 if (packetAware) {
-                    endpointBuilder.additionalProtocol(QuicProtocol.ALPN_PACKET_V2, QuicServerService::handlePacketAwareStream);
+                    endpointBuilder.additionalProtocol(QuicProtocol.ALPN_PACKET_V2,
+                            new QuicServerTransport.ConnectionStreamHandler() {
+                                @Override
+                                public void accept(QuicConnection connection, QuicStream stream) {
+                                    handlePacketAwareStream(connection, stream);
+                                }
+                            });
                 }
                 if (multiStream) {
                     endpointBuilder.additionalProtocol(QuicProtocol.ALPN_MULTI_STREAM_V2,
@@ -209,6 +220,9 @@ public final class QuicServerService {
                 QuicServerTransport candidate = endpointBuilder.start();
                 transport = candidate;
                 installShutdownHook();
+                LsfDiagnosticsManager.setServiceStatus(new LsfServiceStatus(
+                        true, candidate.port(), bindAddress.getHostAddress(), packetAware, multiStream,
+                        System.currentTimeMillis()));
                 LOGGER.info("LSF QUIC listening on udp://{} (alpn={}, packet_aware={}, multi_stream={}); TCP listener untouched, clients without the mod keep using TCP",
                         candidate.localAddress(), candidate.alpn(), packetAware, multiStream);
             } catch (Throwable t) {
@@ -266,6 +280,7 @@ public final class QuicServerService {
     }
 
     private static void cleanupResources() {
+        LsfDiagnosticsManager.setServiceStatus(LsfServiceStatus.stopped());
         QuicServerTransport current = transport;
         transport = null;
         if (current != null) {
@@ -356,7 +371,7 @@ public final class QuicServerService {
      * socket whose source port identifies the per-connection context. The normal
      * Minecraft login still runs; only its wire bytes are wrapped in LSF frames.
      */
-    private static void handlePacketAwareStream(QuicStream stream) {
+    private static void handlePacketAwareStream(QuicConnection connection, QuicStream stream) {
         if (stopping || streamExecutor == null) {
             abortStream(stream);
             return;
@@ -378,6 +393,8 @@ public final class QuicServerService {
                     backendPort,
                     ProtocolLimits.PACKET_TRANSPORT,
                     () -> abortStream(stream));
+            LsfConnectionMetrics diagnostics = LsfDiagnosticsManager.attachContext(context, LsfRole.SERVER);
+            diagnostics.attachQuicStats(LsfQuicStatsSource.of(connection));
             context.markActive();
             backend = new Socket();
             backend.setTcpNoDelay(true);
@@ -404,10 +421,12 @@ public final class QuicServerService {
                     "lsf-quic-packet-server-" + id
             );
             if (failed) {
+                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "packet-relay", "RELAY_ERROR");
                 LOGGER.debug("LSF QUIC packet-aware stream {} ended after a relay error", id);
             }
         } catch (Throwable t) {
             if (!stopping) {
+                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "packet-bridge", t.getClass().getSimpleName());
                 LOGGER.warn("LSF QUIC packet-aware stream {} could not be bridged to the local Minecraft listener: {}", id, t.toString());
             }
             abortStream(stream);
@@ -456,6 +475,8 @@ public final class QuicServerService {
                             candidate.close(RELAY_ERROR, "multi-stream executor rejected session");
                         }
                     } else {
+                        LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "multi-group",
+                                error.getClass().getSimpleName());
                         cleanupMultiGroup(c, candidate);
                     }
                 });
@@ -531,6 +552,8 @@ public final class QuicServerService {
             context = LsfConnectionContext.negotiatingMultiStream(
                     backendAddress.getHostAddress(), backendPort, ProtocolLimits.PACKET_TRANSPORT,
                     group.router(), group::close);
+            LsfConnectionMetrics diagnostics = LsfDiagnosticsManager.attachContext(context, LsfRole.SERVER);
+            diagnostics.attachQuicStats(LsfQuicStatsSource.of(group.connection()));
             context.markActive();
             backend = new Socket();
             backend.setTcpNoDelay(true);
@@ -556,11 +579,16 @@ public final class QuicServerService {
                     ProtocolLimits.PACKET_TRANSPORT,
                     () -> group.close(RELAY_ERROR, "server multi-stream relay failed"),
                     "lsf-quic-multi-server-" + id,
-                    QuicConfig.multiStreamSpillPolicy()
+                    QuicConfig.multiStreamSpillPolicy(),
+                    diagnostics
             );
+            if (failed) {
+                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "multi-relay", "RELAY_ERROR");
+            }
             LOGGER.info("LSF QUIC multi-stream group {} ended ({}); frames: {}", id, failed ? "relay error" : "closed", group.manager().summary());
         } catch (Throwable t) {
             if (!stopping) {
+                LsfDiagnosticsManager.recordFailure(LsfRole.SERVER, "multi-bridge", t.getClass().getSimpleName());
                 LOGGER.warn("LSF QUIC multi-stream group {} could not be bridged to the local Minecraft listener: {}",
                         id, t.toString());
             }

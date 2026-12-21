@@ -4,6 +4,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import tech.kwik.core.QuicStream;
+import top.lsfstudio.quic.diagnostics.LsfConnectionSnapshot;
+import top.lsfstudio.quic.diagnostics.LsfDiagnosticsManager;
+import top.lsfstudio.quic.diagnostics.LsfRole;
+import top.lsfstudio.quic.diagnostics.LsfTransportMetrics;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.transport.CertificatePin;
@@ -140,6 +144,50 @@ class QuicConnectionNegotiatorTest {
                     QuicConnectionNegotiator.negotiatePacketV2("play.example.test", 25565, "localhost", server.port(),
                             identity.pin(), Duration.ofMillis(400), Duration.ofSeconds(10), ProtocolLimits.DEFAULT));
             assertTrue(failure.fallbackAllowed(), "ALPN mismatch is ordinary unavailability; caller may fall back");
+        }
+    }
+
+    @Test
+    @Timeout(40)
+    void negotiatorAttachesClientDiagnosticsWithQuicStatsAndCleansUpOnClose() throws Exception {
+        LsfDiagnosticsManager.resetForTests();
+        try (ServerHandle server = startServer(stream -> { }, stream -> { })) {
+            QuicConnectionNegotiator.Negotiated first = QuicConnectionNegotiator.negotiatePacketV2(
+                    "diag.example.test", 25565, "localhost", server.port(), identity.pin(),
+                    Duration.ofSeconds(3), Duration.ofSeconds(10), ProtocolLimits.DEFAULT);
+            LsfConnectionContext firstContext = first.context();
+            try {
+                LsfTransportMetrics snapshot = LsfDiagnosticsManager.snapshot();
+                assertEquals(1, snapshot.activeConnections());
+                LsfConnectionSnapshot connection = snapshot.connections().get(0);
+                assertEquals(firstContext.id(), connection.id());
+                assertEquals(LsfRole.CLIENT, connection.role());
+                assertEquals(TransportMode.QUIC_PACKET_V2, connection.mode());
+                assertEquals("ACTIVE", connection.state());
+                assertEquals(1, connection.reconnectOrdinal());
+                assertTrue(connection.quic().available(), "Kwik statistics must be sampled for a client session");
+                assertTrue(connection.quic().packetsSent() >= 0L);
+                assertEquals(0L, snapshot.reconnectCount());
+            } finally {
+                first.close();
+            }
+            assertEquals(0, LsfDiagnosticsManager.snapshot().activeConnections());
+            assertEquals(1L, LsfDiagnosticsManager.snapshot().totalConnectionsClosed());
+
+            QuicConnectionNegotiator.Negotiated second = QuicConnectionNegotiator.negotiatePacketV2(
+                    "diag.example.test", 25565, "localhost", server.port(), identity.pin(),
+                    Duration.ofSeconds(3), Duration.ofSeconds(10), ProtocolLimits.DEFAULT);
+            try {
+                LsfTransportMetrics snapshot = LsfDiagnosticsManager.snapshot();
+                assertEquals(1, snapshot.activeConnections());
+                assertEquals(2, snapshot.connections().get(0).reconnectOrdinal());
+                assertEquals(1L, snapshot.reconnectCount());
+            } finally {
+                second.close();
+            }
+            assertEquals(0, LsfDiagnosticsManager.snapshot().activeConnections());
+        } finally {
+            LsfDiagnosticsManager.resetForTests();
         }
     }
 
