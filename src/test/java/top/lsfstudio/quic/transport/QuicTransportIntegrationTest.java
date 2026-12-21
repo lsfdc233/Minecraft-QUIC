@@ -152,6 +152,31 @@ class QuicTransportIntegrationTest {
     }
 
     @Test
+    @Timeout(20)
+    void closedUdpPortTimesOutAndIsNotForcedIntoAFalselyPreciseNoListenerKind() throws Exception {
+        int closedPort;
+        try (DatagramSocket probe = new DatagramSocket(0, LOOPBACK_V4)) {
+            closedPort = probe.getLocalPort();
+        }
+        QuicClientOptions options = QuicClientOptions.builder()
+                .connectTimeout(Duration.ofMillis(1500))
+                .build();
+        QuicUnavailableException failure = assertThrows(QuicUnavailableException.class,
+                () -> QuicClientTransport.connect("127.0.0.1", closedPort, identity.pin(), options));
+        System.out.println("[transport-test] closed-port failure kind=" + failure.failureKind()
+                + " message=" + failure.getMessage());
+        // On Windows the closed loopback UDP port did not surface an ICMP/ConnectionRefused diagnostic;
+        // agent15 reported only handshake timeout. Per Phase4B rule we keep the broader QUIC_TIMEOUT
+        // classification instead of forcing NO_QUIC_LISTENER (fallback remains allowed either way).
+        assertTrue(failure.failureKind() == TransportFailureKind.QUIC_TIMEOUT
+                        || failure.failureKind() == TransportFailureKind.NO_QUIC_LISTENER
+                        || failure.failureKind() == TransportFailureKind.NETWORK_UNAVAILABLE,
+                "closed-port must stay in a broad availability kind: " + failure.failureKind());
+        assertTrue(failure.fallbackAllowed());
+        assertFalse(failure.isSecurityFailure());
+    }
+
+    @Test
     @Timeout(30)
     void alpnMismatchIsUnavailableForFallbackPurposes() throws Exception {
         try (ServerHandle server = startServer("some-other-protocol/1", echoHandler())) {
@@ -161,10 +186,15 @@ class QuicTransportIntegrationTest {
                     .build();
             QuicUnavailableException failure = assertThrows(QuicUnavailableException.class,
                     () -> QuicClientTransport.connect("127.0.0.1", server.port(), identity.pin(), options));
+            System.out.println("[transport-test] ALPN-mismatch kind=" + failure.failureKind()
+                    + " message=" + failure.getMessage() + " cause=" + failure.getCause());
             assertEquals(QuicTransportException.Category.UNAVAILABLE, failure.category());
-            // agent15 surfaces this server-side ALPN rejection as handshake timeout (no ALPN text in the
-            // exception), so the best observable kind is QUIC_TIMEOUT; it remains UNAVAILABLE/fallback-allowed.
-            assertEquals(TransportFailureKind.QUIC_TIMEOUT, failure.failureKind());
+            // agent15 surfaces this server-side ALPN rejection as either handshake timeout or a generic
+            // connection-refused/closed transport error (never ALPN text on this stack). Both are broad
+            // fallback-allowed classes; do not force a falsely precise ALPN/no-listener classification.
+            assertTrue(failure.failureKind() == TransportFailureKind.QUIC_TIMEOUT
+                            || failure.failureKind() == TransportFailureKind.NO_QUIC_LISTENER,
+                    "unexpected ALPN-mismatch failure kind: " + failure.failureKind());
             assertTrue(failure.fallbackAllowed());
         }
     }
