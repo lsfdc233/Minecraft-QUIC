@@ -179,6 +179,12 @@ class UdpFaultInjectionIntegrationTest {
 
                 proxy.blackhole();
                 long outageStart = System.nanoTime();
+                // Heartbeats make the blackhole observable: without any attempted traffic the session
+                // could time out simply because it was idle, proving nothing about the injected fault.
+                int heartbeats = pulseUntilClosed(oldSession, Duration.ofSeconds(20));
+                assertTrue(heartbeats > 0, "the client must attempt heartbeat traffic during the blackout");
+                assertTrue(await(Duration.ofSeconds(5), () -> proxy.droppedToServer() > 0),
+                        "the blackhole must actually drop heartbeat datagrams, not merely idle: " + proxy);
                 assertTrue(await(Duration.ofSeconds(20), () -> !oldSession.isOpen()),
                         "idle timeout must end the QUIC connection after a UDP blackout (proxy=" + proxy + ")");
                 long closeMillis = Duration.ofNanos(System.nanoTime() - outageStart).toMillis();
@@ -187,8 +193,12 @@ class UdpFaultInjectionIntegrationTest {
                 assertTrue(oldWatch.event.closeReason() == ConnectionTerminatedEvent.CloseReason.IdleTimeout
                                 || oldWatch.event.closeReason() == ConnectionTerminatedEvent.CloseReason.ConnectionLost,
                         "blackout termination should be an idle/lost classification, got " + oldWatch.event.closeReason());
+                assertTrue(closeMillis >= idle.toMillis(),
+                        "termination must not happen before the configured idle timeout elapsed; closeMillis="
+                                + closeMillis + ", idle=" + idle.toMillis());
                 System.out.println("[p4d-udp] blackout closed client session in " + closeMillis + " ms; reason="
-                        + oldWatch.event.closeReason());
+                        + oldWatch.event.closeReason() + "; heartbeats=" + heartbeats
+                        + "; droppedToServer=" + proxy.droppedToServer());
 
                 // After the connection is gone, the old stream must fail fast (no indefinite hang).
                 IOException readFailure = awaitStreamReadFailure(io, oldSession);
@@ -246,9 +256,26 @@ class UdpFaultInjectionIntegrationTest {
                         roundTrip(io, oldSession, "old-path-baseline".getBytes(StandardCharsets.UTF_8), 10_000));
                 long oldPathRepliesBeforeBlackhole = oldPath.forwardedToClient();
                 oldPath.blackhole();
+                long outageStart = System.nanoTime();
+                int heartbeats = pulseUntilClosed(oldSession, Duration.ofSeconds(20));
+                assertTrue(heartbeats > 0, "the abandoned client must attempt heartbeat traffic during the blackout");
+                assertTrue(await(Duration.ofSeconds(5), () -> oldPath.droppedToServer() > 0),
+                        "the old path blackhole must actually drop heartbeat datagrams, not merely idle: " + oldPath);
                 assertTrue(await(Duration.ofSeconds(20), () -> !oldSession.isOpen()),
                         "after the old network path disappears the old connection must time out");
-                assertTrue(oldWatch.latch.await(5, TimeUnit.SECONDS));
+                long closeMillis = Duration.ofNanos(System.nanoTime() - outageStart).toMillis();
+                assertTrue(oldWatch.latch.await(5, TimeUnit.SECONDS),
+                        "the client connection listener must observe the old connection terminating");
+                assertEquals(1, oldWatch.count.get(), "old session termination must be delivered exactly once");
+                assertTrue(oldWatch.event.closeReason() == ConnectionTerminatedEvent.CloseReason.IdleTimeout
+                                || oldWatch.event.closeReason() == ConnectionTerminatedEvent.CloseReason.ConnectionLost,
+                        "blackout termination should be an idle/lost classification, got " + oldWatch.event.closeReason());
+                assertTrue(closeMillis >= idle.toMillis(),
+                        "termination must not happen before the configured idle timeout elapsed; closeMillis="
+                                + closeMillis + ", idle=" + idle.toMillis());
+                System.out.println("[p4d-udp] switched path: old blackholed session closed in " + closeMillis
+                        + " ms; reason=" + oldWatch.event.closeReason() + "; heartbeats=" + heartbeats
+                        + "; droppedToServer=" + oldPath.droppedToServer());
                 assertTrue(await(Duration.ofSeconds(20), () -> server.closeCallbacks.get() >= 1),
                         "server must release the connection of the abandoned path");
 
@@ -387,6 +414,29 @@ class UdpFaultInjectionIntegrationTest {
             Thread.sleep(25);
         }
         return condition.getAsBoolean();
+    }
+
+    /**
+     * Sends a small ack-eliciting heartbeat on the session stream every 100 ms until the
+     * session is no longer open or the limit elapses. This makes the blackhole tests prove
+     * the session was actively trying to transmit through the blackhole instead of merely
+     * reaching an idle timeout with no traffic at all. Returns the number of write attempts.
+     */
+    private static int pulseUntilClosed(QuicClientSession session, Duration limit) throws InterruptedException {
+        OutputStream out = session.stream().getOutputStream();
+        long deadline = System.nanoTime() + limit.toNanos();
+        int pulses = 0;
+        while (session.isOpen() && System.nanoTime() < deadline) {
+            try {
+                out.write(0x2A);
+                out.flush();
+                pulses++;
+            } catch (IOException alreadyClosed) {
+                break;
+            }
+            Thread.sleep(100);
+        }
+        return pulses;
     }
 
     /** Half-duplex stream: concurrent writer + exact-length reader. The output is NOT closed. */
