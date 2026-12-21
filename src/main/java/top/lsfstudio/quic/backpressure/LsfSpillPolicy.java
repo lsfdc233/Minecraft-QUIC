@@ -17,6 +17,9 @@ public record LsfSpillPolicy(boolean enabled, Path directory, long perStreamByte
     public LsfSpillPolicy {
         if (enabled) {
             Objects.requireNonNull(directory, "directory");
+            if (directory.toString().isBlank()) {
+                throw new IllegalArgumentException("spill directory must not be blank");
+            }
             if (perStreamBytes <= 0) {
                 throw new IllegalArgumentException("perStreamBytes must be positive: " + perStreamBytes);
             }

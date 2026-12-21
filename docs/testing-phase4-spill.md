@@ -90,3 +90,12 @@
 - 未做 CPU、磁盘 I/O 延迟、GC、RSS 的量化采样；长时组是 300 轮 / 约 5.1 s 的确定性 churn，不是小时级 soak。
 - `multi_stream_spill.enabled` 仍默认 `false`，本轮不改变默认开启决策；server-wide 全局 spill 配额仍未实现（仅有 per-session per-stream/total）；锁内磁盘 I/O（复审 Medium）未优化；真实磁盘满/权限失败/Windows 删除失败未在本次自动 harness 中专项覆盖（既有 IO 失败测试保留）。
 - 多 session 并发是 8 个独立 relay session（同 JVM 线程池），不等同于真实 8 个 Minecraft 客户端；并发资源叠加的结论限于 spill 文件/字节配额与 relay 层 FIFO/延迟。
+
+## 4A.4 Medium/Low：已做的配置与清理加固（2026-12-21 晚）
+
+- QuicConfig.multiStreamSpillPolicy()：enabled 时若 directory 为 null/blank 抛 IllegalArgumentException；per_stream_bytes > total_bytes 抛带两值的 IllegalArgumentException；避免非法配置晚/隐式失败。
+- LsfSpillPolicy constructed enabled 时也拒绝 blank directory，作为独立纯核心防线。
+- LsfStreamSpill.tryAppend 的 lane 首次建文件：先将临时文件创建在局部变量，RandomAccessFile 初始化抛 IOException/RuntimeException 时立即 deleteIfExists(created) 并重抛，避免等待 close 残留。
+- 新增 blank-directory 校验断言；全量 194 tests 仍通过。
+- 尚未处理：锁内磁盘 IO 优化、server-wide spill 配额、Windows 删除失败/权限异常测试（close 目前 best-effort，无 cleanupFailures 指标）。
+

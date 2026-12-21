@@ -154,9 +154,17 @@ public final class QuicConfig {
         if (!MULTI_STREAM_SPILL_ENABLED.get()) {
             return LsfSpillPolicy.disabled();
         }
-        return LsfSpillPolicy.enabled(resolveConfigPath(MULTI_STREAM_SPILL_DIRECTORY.get()),
-                MULTI_STREAM_SPILL_PER_STREAM_BYTES.get().longValue(),
-                MULTI_STREAM_SPILL_TOTAL_BYTES.get().longValue());
+        String configuredDirectory = MULTI_STREAM_SPILL_DIRECTORY.get();
+        if (configuredDirectory == null || configuredDirectory.isBlank()) {
+            throw new IllegalArgumentException("multi_stream_spill.directory must not be blank when spill is enabled");
+        }
+        long perStreamBytes = MULTI_STREAM_SPILL_PER_STREAM_BYTES.get().longValue();
+        long totalBytes = MULTI_STREAM_SPILL_TOTAL_BYTES.get().longValue();
+        if (perStreamBytes > totalBytes) {
+            throw new IllegalArgumentException("multi_stream_spill.per_stream_bytes (" + perStreamBytes
+                    + ") must be <= total_bytes (" + totalBytes + ")");
+        }
+        return LsfSpillPolicy.enabled(resolveConfigPath(configuredDirectory), perStreamBytes, totalBytes);
     }
 
     public static Path resolveConfigPath(String configured) {

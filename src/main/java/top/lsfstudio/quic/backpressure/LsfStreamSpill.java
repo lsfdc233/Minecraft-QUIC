@@ -231,9 +231,18 @@ public final class LsfStreamSpill implements AutoCloseable {
             throw new IOException("spill files would exceed total quota");
         }
         if (lane.file == null) {
-            lane.path = Files.createTempFile(sessionDirectory,
+            Path created = Files.createTempFile(sessionDirectory,
                     "stream-" + type.name().toLowerCase(Locale.ROOT) + "-", ".spill");
-            lane.file = new RandomAccessFile(lane.path.toFile(), "rw");
+            try {
+                lane.file = new RandomAccessFile(created.toFile(), "rw");
+                lane.path = created;
+            } catch (IOException | RuntimeException openFailure) {
+                try {
+                    Files.deleteIfExists(created);
+                } catch (IOException ignored) {
+                }
+                throw openFailure;
+            }
         }
         lane.file.seek(lane.writeOffset);
         lane.file.writeInt(wireBytes.length);

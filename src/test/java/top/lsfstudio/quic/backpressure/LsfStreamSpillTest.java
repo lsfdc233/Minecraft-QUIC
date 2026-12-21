@@ -111,6 +111,7 @@ class LsfStreamSpillTest {
         assertFalse(LsfSpillPolicy.disabled().enabled());
         assertThrows(IllegalArgumentException.class, () -> LsfSpillPolicy.enabled(tempDir, 10, 5));
         assertThrows(IllegalArgumentException.class, () -> LsfSpillPolicy.enabled(tempDir, 0, 5));
+        assertThrows(IllegalArgumentException.class, () -> LsfSpillPolicy.enabled(Path.of("   "), 1024, 2048));
         assertThrows(IllegalArgumentException.class,
                 () -> LsfStreamSpill.open(LsfSpillPolicy.disabled(), 8));
         try (LsfStreamSpill spill = LsfStreamSpill.open(LsfSpillPolicy.enabled(tempDir, 1024, 2048), 8)) {
