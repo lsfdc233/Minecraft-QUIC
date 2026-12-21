@@ -93,12 +93,26 @@ public final class LsfDiagnosticsFormatter {
     }
 
     public static String formatPlayers(List<LsfPlayerStatus> players) {
+        return formatPlayers(players, null);
+    }
+
+    /**
+     * Player view with an explicit provenance/unavailability note. When {@code mappingNote} is
+     * non-null, the heading count is labelled "mapped" (not "online") and the note is emitted as a
+     * final {@code note:} line. This prevents the intentionally unmapped server default from
+     * presenting zero rows as a real online-player count.
+     */
+    public static String formatPlayers(List<LsfPlayerStatus> players, String mappingNote) {
         Objects.requireNonNull(players, "players");
         StringBuilder out = new StringBuilder();
-        out.append("LSF QUIC players (").append(players.size()).append(" online)\n");
+        out.append("LSF QUIC players (").append(players.size())
+                .append(mappingNote == null ? " online" : " mapped").append(")\n");
         for (LsfPlayerStatus player : players) {
             out.append(player.name()).append(": mode=").append(player.transportMode())
                     .append(" quicState=").append(player.quicState()).append('\n');
+        }
+        if (mappingNote != null) {
+            out.append("note: ").append(mappingNote).append('\n');
         }
         return out.toString();
     }

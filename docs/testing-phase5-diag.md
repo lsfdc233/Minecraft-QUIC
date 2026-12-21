@@ -1,5 +1,7 @@
 # Phase 5A/5C 最小诊断实现 — 内存指标快照、格式化与命令权限逻辑
 
+> 后续更新（Phase 5C 命令接线）：`/lsfquic status|players|connections|diagnostics` 的真实 NeoForge 注册已在 `feature/p5c-command-team` 实现，见 [testing-phase5c-command.md](testing-phase5c-command.md)。下文 §4/§6/§7 中“未注册命令 / 未做 NeoForge 命令运行”的表述仅代表该轮历史状态。
+
 - 日期：2026-12-22（UTC 2026-12-21 晚）。
 - 分支 / 基线：`feature/p5-diag-team`，worktree `.worktrees/p5-diag`；曾 rebase 到 `main` `be72934`（含 Phase4E pin 轮换 `e7a3a72` 与 Phase4F `9984683`），随后 merge `main` `0426577`（含 Phase4E fail-closed `4cd1845` 与 Phase3 final merge `05c9a56`），期间 main 又前进到 `8c5767a`（Phase4F 复审修复）并已再次 merge（见 §10）；未 push。
 - 结论：Phase 5A 的最小内存诊断已实现并接入现有路径；Phase 5C 只完成了**可单测的权限 / 子命令分发 / 文本格式化**逻辑，**没有注册 NeoForge 命令**。Phase 5B 的 HUD/诊断界面、Phase 5D 的 Youer 真实 IP 修复、Phase 5E 的 Youer 核心集成均**未做**，本文件不宣称这些能力。

@@ -74,8 +74,16 @@ dependencies {
     // EmbeddedChannel unit tests for the LSF frame adapters need the same Netty line as Minecraft.
     testImplementation 'io.netty:netty-transport:4.1.97.Final'
     testImplementation 'io.netty:netty-codec:4.1.97.Final'
-    // MultiStreamRelay logs failure causes through SLF4J; unit tests run without the Minecraft classpath.
+    // MultiStreamRelay logs failure causes through SLF4J; pure unit tests do not need the Minecraft classpath.
     testImplementation 'org.slf4j:slf4j-api:2.0.9'
+}
+
+// Phase 5C: the command adapter test fires the real RegisterCommandsEvent listener and executes the
+// registered Brigadier tree with a source-only CommandSourceStack. Give the test source set access to
+// the same ModDevGradle Minecraft/NeoForge classpath as main; no client/server launch is involved.
+configurations {
+    testImplementation.extendsFrom modDevCompileDependencies
+    testRuntimeOnly.extendsFrom modDevRuntimeDependencies
 }
 
 tasks.withType(JavaCompile).configureEach {

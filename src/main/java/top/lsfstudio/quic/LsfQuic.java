@@ -7,6 +7,7 @@ import net.neoforged.fml.config.ModConfig;
 import net.neoforged.neoforge.common.NeoForge;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import top.lsfstudio.quic.command.LsfQuicCommand;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.server.QuicServerService;
 
@@ -27,6 +28,7 @@ public final class LsfQuic {
 
     public LsfQuic(IEventBus modEventBus, ModContainer modContainer) {
         modContainer.registerConfig(ModConfig.Type.COMMON, QuicConfig.SPEC);
+        NeoForge.EVENT_BUS.addListener(LsfQuicCommand::onRegisterCommands);
         NeoForge.EVENT_BUS.addListener(QuicServerService::onServerStarting);
         NeoForge.EVENT_BUS.addListener(QuicServerService::onServerStopping);
         NeoForge.EVENT_BUS.addListener(QuicServerService::onServerStopped);
