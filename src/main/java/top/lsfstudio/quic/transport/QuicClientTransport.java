@@ -258,13 +258,21 @@ public final class QuicClientTransport {
         }
     }
 
-    /** Convenience overload that parses the pin text with {@link CertificatePin#parse(String)}. */
+    /**
+     * Legacy convenience overload that parses a single current pin with {@link CertificatePin#parse(String)}.
+     * It does not understand the Phase 4E {@code ;previous_until=...} rotation suffix; use
+     * {@link #connect(String, int, PinRotationPolicy, QuicClientOptions)} or the client config path
+     * (which resolves {@link TrustedPinEntry} entries) for rotation.
+     */
     public static QuicClientSession connect(String host, int port, String pinSpec)
             throws QuicTransportException {
         return connect(host, port, pinSpec, QuicClientOptions.defaults());
     }
 
-    /** Convenience overload that parses the pin text with {@link CertificatePin#parse(String)}. */
+    /**
+     * Legacy convenience overload that parses a single current pin with {@link CertificatePin#parse(String)};
+     * it does not accept {@code ;previous_until=...}. Use the {@link PinRotationPolicy} overload for rotation.
+     */
     public static QuicClientSession connect(String host, int port, String pinSpec, QuicClientOptions options)
             throws QuicTransportException {
         Objects.requireNonNull(pinSpec, "pinSpec");

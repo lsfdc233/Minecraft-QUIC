@@ -61,6 +61,45 @@ public final class QuicClientBridge {
     private record PendingTarget(String host, int port) {
     }
 
+    /** Pre-dial action derived purely from the local pin config and client.fallback_tcp. */
+    enum PinAction {
+        /** A usable current pin policy exists: dial QUIC with the full rotation policy. */
+        DIAL_PINNED_QUIC,
+        /** No pin entry targets this endpoint and fallback_tcp=true: legacy plain TCP path. */
+        USE_PLAIN_TCP_UNCONFIGURED,
+        /** No pin entry targets this endpoint and fallback_tcp=false: legacy refusal. */
+        REFUSE_UNCONFIGURED_NO_FALLBACK,
+        /** This endpoint has pin config but no usable current pin: refuse, never plain TCP. */
+        REFUSE_MISCONFIGURED
+    }
+
+    /** Pure bridge pin decision plus the policy/warnings needed for logging. */
+    record PinSelection(PinAction action, PinRotationPolicy policy, List<String> warnings, String problem) {
+        PinSelection {
+            java.util.Objects.requireNonNull(action, "action");
+            warnings = List.copyOf(java.util.Objects.requireNonNull(warnings, "warnings"));
+        }
+    }
+
+    /**
+     * Pure, NeoForge-independent bridge decision (package-private for tests). A fully
+     * unconfigured endpoint keeps the legacy plain-TCP path only when fallback_tcp=true.
+     * An endpoint that has pin configuration intent but no usable current pin is
+     * {@link PinAction#REFUSE_MISCONFIGURED} irrespective of fallback_tcp: it must never
+     * silently downgrade to plaintext TCP.
+     */
+    static PinSelection selectPin(List<? extends String> entries, String host, int port, boolean fallbackTcp) {
+        ServerPinResolver.Resolution resolved = ServerPinResolver.resolveForEndpoint(entries, host, port);
+        PinAction action = switch (resolved.status()) {
+            case CONFIGURED -> PinAction.DIAL_PINNED_QUIC;
+            case UNCONFIGURED -> fallbackTcp
+                    ? PinAction.USE_PLAIN_TCP_UNCONFIGURED
+                    : PinAction.REFUSE_UNCONFIGURED_NO_FALLBACK;
+            case MISCONFIGURED -> PinAction.REFUSE_MISCONFIGURED;
+        };
+        return new PinSelection(action, resolved.policy(), resolved.warnings(), resolved.problem());
+    }
+
     private QuicClientBridge() {
     }
 
@@ -91,15 +130,39 @@ public final class QuicClientBridge {
                 return resolved;
             }
             boolean fallbackTcp = QuicConfig.CLIENT_FALLBACK_TCP.get();
-            PinRotationPolicy pin = findPinPolicy(target.host(), target.port());
-            if (pin == null) {
-                if (fallbackTcp) {
-                    LsfDiagnosticsManager.recordFallback(LsfFallbackReason.NO_PIN);
-                    LOGGER.info("LSF QUIC: no certificate pin configured for {}:{}; using normal TCP", target.host(), target.port());
-                    return resolved;
-                }
+            PinSelection selection;
+            try {
+                selection = findPinPolicy(target.host(), target.port(), fallbackTcp);
+            } catch (RuntimeException e) {
+                // Once local pin configuration is being evaluated, an unexpected resolver failure
+                // must fail closed instead of reaching the generic catch below that may use TCP.
+                LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "pin-config", e.getClass().getSimpleName());
+                LOGGER.error("LSF QUIC: could not evaluate certificate pin configuration for {}:{}; refusing to connect and refusing plaintext TCP fallback: {}",
+                        target.host(), target.port(), e.toString());
+                throw new IllegalStateException("LSF QUIC: could not evaluate certificate pin configuration for "
+                        + target.host() + ":" + target.port() + " (refusing TCP fallback)", e);
+            }
+            for (String warning : selection.warnings()) {
+                LOGGER.warn("LSF QUIC: {}", warning);
+            }
+            if (selection.action() == PinAction.REFUSE_MISCONFIGURED) {
+                // Phase 5 diagnostics: the misconfiguration is a client failure, never a TCP fallback.
+                LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "pin-config", "MISCONFIGURED");
+                LOGGER.error("LSF QUIC: certificate pin configuration for {}:{} is invalid ({}); refusing to connect and refusing plaintext TCP fallback",
+                        target.host(), target.port(), selection.problem());
+                throw new IllegalStateException("LSF QUIC: certificate pin configuration for " + target.host() + ":" + target.port()
+                        + " has no usable current pin; fix client.trusted_server_pins (refusing TCP fallback)");
+            }
+            if (selection.action() == PinAction.USE_PLAIN_TCP_UNCONFIGURED) {
+                // Phase 5 diagnostics: only a genuinely unconfigured endpoint records NO_PIN fallback.
+                LsfDiagnosticsManager.recordFallback(LsfFallbackReason.NO_PIN);
+                LOGGER.info("LSF QUIC: no certificate pin configured for {}:{}; using normal TCP", target.host(), target.port());
+                return resolved;
+            }
+            if (selection.action() == PinAction.REFUSE_UNCONFIGURED_NO_FALLBACK) {
                 throw new IllegalStateException("LSF QUIC: no certificate pin for " + target.host() + ":" + target.port() + " and client.fallback_tcp=false");
             }
+            PinRotationPolicy pin = selection.policy();
             if (resolved.getAddress() == null) {
                 if (fallbackTcp) {
                     LsfDiagnosticsManager.recordFallback(LsfFallbackReason.UNRESOLVED_ENDPOINT);
@@ -167,7 +230,7 @@ public final class QuicClientBridge {
     ) {
         QuicConnectionNegotiator.Negotiated negotiated;
         try {
-            negotiated = QuicConnectionNegotiator.negotiatePacketV2(
+            negotiated = negotiatePacketAware(
                     target.host(),
                     target.port(),
                     dialTarget.getAddress().getHostAddress(),
@@ -240,7 +303,7 @@ public final class QuicClientBridge {
     ) {
         QuicConnectionNegotiator.NegotiatedMulti negotiated;
         try {
-            negotiated = QuicConnectionNegotiator.negotiateMultiStreamV2(
+            negotiated = negotiateMultiStream(
                     target.host(),
                     target.port(),
                     dialTarget.getAddress().getHostAddress(),
@@ -412,19 +475,43 @@ public final class QuicClientBridge {
             negotiated.close();
         }
     }
-    private static PinRotationPolicy findPinPolicy(String host, int port) {
+    private static PinSelection findPinPolicy(String host, int port, boolean fallbackTcp) {
         List<? extends String> entries;
         try {
             entries = QuicConfig.CLIENT_TRUSTED_SERVER_PINS.get();
         } catch (Throwable t) {
             LOGGER.warn("LSF QUIC: could not read client.trusted_server_pins: {}", t.toString());
-            return null;
+            entries = null;
         }
-        ServerPinResolver.Resolution resolved = ServerPinResolver.resolveForEndpoint(entries, host, port);
-        for (String warning : resolved.warnings()) {
-            LOGGER.warn("LSF QUIC: {}", warning);
-        }
-        return resolved.policy();
+        return selectPin(entries, host, port, fallbackTcp);
+    }
+
+    /**
+     * Bridge seam for the raw tunnel path (package-private for Pin routing tests).
+     * Always dials with the complete rotation policy so the previous pin and its expiry
+     * survive endpoint unbinding; never uses the legacy single-fingerprint overload.
+     */
+    static QuicClientSession connectQuicTunnel(String dialHost, int dialPort, PinRotationPolicy logicalPolicy,
+                                               QuicClientOptions options) throws QuicTransportException {
+        return QuicClientTransport.connect(dialHost, dialPort, logicalPolicy.withoutEndpointBinding(), options);
+    }
+
+    /** Bridge seam for the packet-aware preflight path (package-private for Pin routing tests). */
+    static QuicConnectionNegotiator.Negotiated negotiatePacketAware(
+            String logicalHost, int logicalPort, String dialHost, int dialPort,
+            PinRotationPolicy logicalPolicy, Duration connectTimeout, Duration idleTimeout, ProtocolLimits limits)
+            throws QuicTransportException {
+        return QuicConnectionNegotiator.negotiatePacketV2(logicalHost, logicalPort, dialHost, dialPort,
+                logicalPolicy, connectTimeout, idleTimeout, limits);
+    }
+
+    /** Bridge seam for the multi-stream preflight path (package-private for Pin routing tests). */
+    static QuicConnectionNegotiator.NegotiatedMulti negotiateMultiStream(
+            String logicalHost, int logicalPort, String dialHost, int dialPort,
+            PinRotationPolicy logicalPolicy, Duration connectTimeout, Duration idleTimeout, ProtocolLimits limits)
+            throws QuicTransportException {
+        return QuicConnectionNegotiator.negotiateMultiStreamV2(logicalHost, logicalPort, dialHost, dialPort,
+                logicalPolicy, connectTimeout, idleTimeout, limits);
     }
 
     private static void serve(
@@ -479,8 +566,7 @@ public final class QuicClientBridge {
             // The pin was selected for the logical user-entered address above. Once selected,
             // the same fingerprint authenticates the already-resolved physical destination.
             // Phase 4E: the optional previous pin and its expiry are preserved unchanged.
-            PinRotationPolicy dialPolicy = logicalPolicy.withoutEndpointBinding();
-            session = QuicClientTransport.connect(dialHost, dialPort, dialPolicy, options);
+            session = connectQuicTunnel(dialHost, dialPort, logicalPolicy, options);
         } catch (QuicTransportException e) {
             LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "tunnel-connect", e.failureKind().name());
             // No Minecraft byte has been copied from the local socket yet; only here is TCP
