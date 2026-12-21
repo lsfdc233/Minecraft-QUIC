@@ -1,8 +1,8 @@
 # Phase 4–5 集成最终记录（团队验收，2026-12-22）
 
-- 代码基线：main `6318e26`（合并 Phase5C/5D 后；随后仅补本文档与 README 计数）。
-- 最终 clean build：`gradlew.bat clean build --no-build-cache --no-daemon --console=plain` → **BUILD SUCCESSFUL**；**311 tests / 59 suites / 0 failures / 0 errors / 0 skipped**。
-- JAR：**9,841,621 bytes**；SHA-256 `09A3E7F3EA66C06D46B4A655990A3A491280F8683EFE04EFAFA62E729F6FA8F1`。
+- 代码基线：main `fe172b8`（合并 Phase5C/5D 后；随后仅补本文档与 README 计数）。
+- 最终 clean build：`gradlew.bat clean build --no-build-cache --no-daemon --console=plain` → **BUILD SUCCESSFUL**；**313 tests / 60 suites / 0 failures / 0 errors / 0 skipped**。
+- JAR：**9,841,621 bytes**；SHA-256 `1FD17F18A5DF890C76C2D3E8CE14F20D9788EB8F5B6B49937060F7753CB4B92E`。
 - 25565 服务本轮没有启动/重启/发送流量；所有验证都是 JUnit / loopback 进程内测试。
 
 ## 团队成果（task-22 至 task-39）
