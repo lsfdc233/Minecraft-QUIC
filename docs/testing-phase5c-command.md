@@ -82,7 +82,7 @@ LsfQuic 构造器
 
 - **无全局缓存**：每次允许的 `status`/`connections`/`diagnostics` 都调用现有 `LsfDiagnosticsManager.snapshot()` 取当前内存快照；没有新增后台线程、定时器、缓存或持久化，也没有新增 `LsfDiagnosticsManager` 访问器（现有 `public static snapshot()` 已足够）。
 - **延迟采样**：`dispatchLazy` 先 `LsfDiagnosticsSubcommand.parse` → `LsfDiagnosticsAccess.isAllowed`；拒绝/未知时不触碰任何 supplier。允许后只调用当前视图需要的 supplier：`players` 不构建 snapshot，其余三个不读取玩家 supplier。
-- **主线程/阻塞**：命令由服务端命令调度线程同步执行（vanilla 命令模型），不发起网络请求、不读写磁盘、不等待 future、不 sleep、不启动线程。`snapshot()` 仅遍历 `ACTIVE` 注册表（O(活动连接数)）、读取原子计数器与采样器并排序；可能短暂获取 relay 采样锁 / `RECENT_FAILURES` monitor，与 relay 线程存在短临界区竞争，属于既有 Phase 5A 快照设计。因此这里只声明“查询本身不做 IO/不等待异步”，**不**宣称无锁、硬实时或极高频轮询安全；连接数很大或高频轮询时仍应评估对 server tick 的影响（本轮没有 benchmark/soak，见 §8）。
+- **主线程/阻塞**：命令由服务端命令调度线程同步执行（vanilla 命令模型），命令本身不发起网络请求、不读写磁盘、不等待 future、不 sleep、不启动线程。`snapshot()` 仅遍历 `ACTIVE` 注册表（O(活动连接数)）、读取原子计数器与采样器并排序；它可能短暂获取 relay 采样锁 / `RECENT_FAILURES` monitor。**重要边界（复审 Medium-1）**：relay 的 upload/refill 在持有同一把 relay lock 时同步做 spill 文件读写（`LsfStreamSpill.tryAppend/poll`），慢盘或 Windows 文件抖动时，server 命令线程可能在 snapshot 等锁时被间接阻塞超过“短临界区”。因此不宣称主线程无阻塞、无锁、硬实时或适合高频轮询；没有 benchmark/soak，见 §8。
 
 ## 5. `players` 数据边界（诚实空视图）
 
@@ -139,7 +139,7 @@ Remove-Item -Recurse -Force logs # 可选：测试加载 Minecraft 日志实现�
 2. **未验证真实权限提供者**：只用 `CommandSourceStack.hasPermission(int)` 注入的 vanilla 级别 0–4 测试；未在 OP 列表、dedicated console、单机作弊开关、权限插件（如 LuckPerms）下实机验证。`effectivePermissionLevel` 只探测 0..4 级，反映 vanilla/NeoForge 级别阈值；对权限系统返回的非标准/超过 4 级行为不宣称。
 3. **未验证实际聊天 UI 的多行排版**：测试断言的是 `Component.getString()` 的完整多行文本；客户端聊天栏是否按行换行显示未实机查看（服务端控制台/日志文本为原始多行字符串）。
 4. **`players` 无真实映射**：如上，只有故意空的视图与说明；多玩家显示准确性、断线清理、每玩家 transport 归因都未实现/未验收。
-5. **性能无 benchmark**：`snapshot()` 的 O(连接数) 遍历与短暂锁竞争未做延迟测量/压力测试；不建议把 `/lsfquic` 作为高频轮询接口。命令在 server 线程同步执行，没有异步调度/超时保护（设计如此且无 IO）；极大连接数下仍可能占用主线程时间。
+5. **性能无 benchmark / 可能被 spill IO 间接阻塞**：`snapshot()` 的 O(连接数) 遍历与锁竞争未做延迟测量/压力测试；不建议把 `/lsfquic` 作为高频轮询接口。命令在 server 线程同步执行，没有异步调度/超时保护；snapshot 获取的 relay lock 可能正被持锁的同步 spill 文件 IO 占用（复审 Medium-1），慢盘下 server 线程可能被间接阻塞。极大连接数或慢盘下仍可能占用主线程时间。
 6. **错误边界**：未知子命令交给 Brigadier 标准语法错误；若需要自定义 usage 错误文本或更严格隐藏子命令存在性（tab 补全会显示四个 literal 名称），需要另行决策；当前四个子命令名本身不视为敏感信息。
 7. **既有 Phase 5 数据边界仍适用**：只覆盖注册到 `LsfDiagnosticsManager` 的 packet-aware 2C/2D 连接；Phase 1 raw tunnel 与普通 TCP 不在表中；`SERVER backend=` 是本地 Minecraft 后端而不是远端客户端地址；`congestion` 仍是 `n/a`。这些来自既有 Phase 5A 快照语义，本轮未改变，详见 `docs/testing-phase5-diag.md`。
 8. **变更范围**：未改 `README.md`、`docs/testing-phase4.md`、既有测试源码或生产协议/配置默认值；`docs/testing-phase5-diag.md` 仅顶部增加指向本文件的后续说明。

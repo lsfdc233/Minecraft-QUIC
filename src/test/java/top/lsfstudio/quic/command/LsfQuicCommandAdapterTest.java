@@ -213,7 +213,9 @@ class LsfQuicCommandAdapterTest {
 
         @Override
         public boolean shouldInformAdmins() {
-            return false;
+            // Must be true so an accidental sendSuccess(..., true) would try to broadcast to admins
+            // (and fail in this server-less test) instead of silently looking like one source message.
+            return true;
         }
     }
 }
