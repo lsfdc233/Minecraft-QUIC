@@ -136,7 +136,7 @@ public final class QuicClientBridge {
             } catch (RuntimeException e) {
                 // Once local pin configuration is being evaluated, an unexpected resolver failure
                 // must fail closed instead of reaching the generic catch below that may use TCP.
-                LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "pin-config", e.getClass().getSimpleName());
+                LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "pin-config", LsfDiagnosticsManager.failureLabel(e));
                 LOGGER.error("LSF QUIC: could not evaluate certificate pin configuration for {}:{}; refusing to connect and refusing plaintext TCP fallback: {}",
                         target.host(), target.port(), e.toString());
                 throw new IllegalStateException("LSF QUIC: could not evaluate certificate pin configuration for "
