@@ -57,4 +57,34 @@ class FrameDecoderHostileInputTest {
         Frame decoded = FrameCodec.decode(valid);
         assertEquals(StreamType.BULK, decoded.streamType());
     }
+
+    @Test
+    void everySingleByteMutationOfAValidFrameIsRejectedOrDecodesSafely() throws Exception {
+        byte[] valid = FrameCodec.encode(new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.BULK,
+                StreamType.BULK.defaultPriority(), 2L, 0L, 0x27, new byte[]{1, 2, 3, 4}));
+        int accepted = 0;
+        int rejected = 0;
+        for (int position = 0; position < valid.length; position++) {
+            for (int value = 0; value < 256; value++) {
+                if ((valid[position] & 0xFF) == value) {
+                    continue;
+                }
+                byte[] mutated = valid.clone();
+                mutated[position] = (byte) value;
+                try {
+                    Frame decoded = FrameCodec.decode(mutated);
+                    assertTrue(decoded.sequence() >= Frame.SEQUENCE_START);
+                    accepted++;
+                } catch (FrameFormatException expected) {
+                    rejected++;
+                } catch (RuntimeException unexpected) {
+                    throw new AssertionError("mutated byte at offset " + position + " value " + value
+                            + " leaked unchecked exception", unexpected);
+                }
+            }
+        }
+        assertTrue(accepted > 0 && rejected > 0,
+                "mutation matrix should exercise both accepted and rejected mutations: accepted=" + accepted
+                        + " rejected=" + rejected);
+    }
 }
