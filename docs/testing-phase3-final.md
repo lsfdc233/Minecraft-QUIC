@@ -1,10 +1,10 @@
 # Phase 3 最终补验 — 确定性集成/验收测试
 
 > 日期：2026-12-22（Asia/Hong_Kong）  
-> 基线：`main` `f1c8f99`（203 tests / 37 suites）  
+> 基线：`main` `f1c8f99`（203 tests / 37 suites）；功能提交 `c8fe885`；随后按 lead 指示合并当时最新 `main` `ef85b3b`（Phase 4D/4E/4F/5 等）  
 > 分支：`feature/p3-final-team`，独立 worktree `.worktrees/p3-final`（未 push）  
 > 本轮新增：**6 个测试类 / 16 个测试**（另 1 个包内测试 harness）  
-> 全量结果：**219 tests / 43 suites / 0 failures / 0 errors / 0 skipped**（`gradlew clean test --offline --no-build-cache --rerun-tasks` 实际执行全部任务，见 §7）  
+> 全量结果：在 `f1c8f99` 上 clean 全跑 **219 tests / 43 suites**；合并 `ef85b3b` 后全量 **287 tests / 55 suites**；均 0 failures / 0 errors / 0 skipped（见 §7）  
 > **结论边界：补验通过 ≠ Phase 3 全量验收。** 严格线速 WDRR、真实 Kwik/网络拥塞与延迟、真实游戏内 coalescing 收益、S3/S4 语义依赖、端到端无 HOL 均未证明，逐项见 §6。
 
 本文件只记录本轮补验新增的确定性测试、实测数字、明确边界与未完成项。历史 Phase 3 / 3.7 证据仍见 [testing-phase3.md](testing-phase3.md)；本文件不修改 README 或 `docs/testing-phase4.md`。
@@ -15,7 +15,7 @@
 
 | 文件 | 改动 | 说明 |
 |---|---|---|
-| `src/main/java/top/lsfstudio/quic/bridge/MultiStreamRelay.java` | 新增 `SchedulerHandoff` / `WriterCompletion` / `RelayProgressObserver`；新增一个**追加 observer 参数的 package-private `pump` 重载**（所有现有 public / package-private 重载以 `null` 转调） | `RelayProgressObserver` 的 `onSchedulerReady` / `onUploadEof` / `onSchedulerHandoff` / `onWriterCompleted` 均在 relay 锁之外调用；生产调用方传 `null`。`DEFAULT_WRITER_STALL_TIMEOUT`、`RELAY_DEPENDENCY_TIMEOUT_NANOS` 仅放宽为 package-private 供测试读取常量。 |
+| `src/main/java/top/lsfstudio/quic/bridge/MultiStreamRelay.java` | 新增 `SchedulerHandoff` / `WriterCompletion` / `RelayProgressObserver`；新增 10 参 progress-observer convenience 与 11 参 master 两个 package-private `pump` 重载（合并 `ef85b3b` 后 master 同时接收 `Consumer<SpillMetrics> spillObserver`、`RelayProgressObserver progressObserver`、`LsfConnectionMetrics diagnostics`；原有 public/package-private 重载以 `null` 转调） | `RelayProgressObserver` 的 `onSchedulerReady` / `onUploadEof` / `onSchedulerHandoff` / `onWriterCompleted` 均在 relay 锁之外调用；生产调用方传 `null`。`DEFAULT_WRITER_STALL_TIMEOUT`、`RELAY_DEPENDENCY_TIMEOUT_NANOS` 仅放宽为 package-private 供测试读取常量。**Phase 5 `relayDiagnostics` 的 `recordScheduled` / `recordOutboundWritten` / `recordInboundDelivered` 调用全部保留**（见 §7.3）。 |
 | `src/main/java/top/lsfstudio/quic/bridge/MultiStreamRelay.java` | 调度线程循环从“整段 `synchronized(lock)` 内连续交接”改为“每次交接后释放并重新获取锁，可选 observer 在锁外调用” | 选择/`scheduler.next`/deficit 扣费/`queues.pollEntry`/mailbox 入队/flow-block/notify 逻辑逐行保留。**这是锁粒度变化**：使测试能门控调度线程而不阻塞 writer，生产路径也会经过新的循环结构；全量 219 tests 回归通过，但**未做性能/竞争压力计量**，不宣称性能等价已测。 |
 | `src/main/java/top/lsfstudio/quic/connection/LsfFrameOutboundHandler.java` | 新增 3 个 handler 内计数（`stagedOffers` / `replacedOffers` / `emittedFrames`）及 package-private `CoalescingCounters coalescingCounters()` | 只在 `stage()` 接受/替换时及 `flushPending()` 实际 `ctx.write` 时计数；不改变 staging/flush/promise/容量行为。 |
 
@@ -227,6 +227,13 @@ $env:Path="$env:JAVA_HOME\bin;$env:Path"
 - 干净构建复验：`gradlew.bat clean test --offline --no-build-cache --rerun-tasks --console=plain` → `BUILD SUCCESSFUL in 1m 52s`，`6 actionable tasks: 6 executed`（`createMinecraftArtifacts` 重新构建、`compileJava`/`compileTestJava`/`test` 实际执行而非 FROM-CACHE），同一 XML 汇总 **43 suites / 219 tests / 0 failures / 0 errors / 0 skipped**。
   - 说明：先前的普通 `clean test --offline` 命中过 build cache（`test FROM-CACHE`），因此不作为独立复跑证据，也未用于本文件的结论。
 - 注：Phase4A spill 验收测试每次运行会改写 tracked 的 `docs/evidence/spill-*.log`；本轮提交前已恢复这些文件到 HEAD，不纳入本分支变更。
+
+### 7.3 合并当前 main `ef85b3b` 后的回归
+
+- 工作期间 main 前进到 `ef85b3b`（merge Phase5 diagnostics metrics、Phase4D/4E/4F 等）。`git merge main` 的冲突仅在 `MultiStreamRelay.java` 的 `pump` 重载签名：两分支原先都新增了 10 参重载（一方末参 `RelayProgressObserver`、一方末参 `LsfConnectionMetrics`）。
+- 冲突解决：合并为 **11 参 master** `pump(..., Consumer<SpillMetrics> spillObserver, RelayProgressObserver progressObserver, LsfConnectionMetrics diagnostics)`；保留 10 参 progress-observer convenience 供 Phase3 测试调用；Phase5 public diagnostics 重载改为 `(..., null, null, diagnostics)` 转调 master；原有 6/7/8/9 参重载仍以 null 转调、默认路径不变。自动合并保留 Phase5 的 `relayDiagnostics.recordScheduled` / `recordOutboundWritten` / `recordInboundDelivered` 与我们的 `onSchedulerReady` / `onUploadEof` / `onSchedulerHandoff` / `onWriterCompleted`、`mailboxFramesAfterCompletion`、handoff 索引/锁外观察者调用；人工复核两边均在。
+- 合并后离线全量：`gradlew.bat test --offline --console=plain` → `BUILD SUCCESSFUL in 1m 39s`；XML 汇总 **55 suites / 287 tests / 0 failures / 0 errors / 0 skipped**；16 个新 Phase3 测试全部通过（`Phase3BackpressureAcceptanceTest` 1、`Phase3DependencyRelayAcceptanceTest` 2、`Phase3WdrrRelayAcceptanceTest` 3、`Phase3CoalescingAcceptanceTest` 4、`Phase3DependencyBoundaryAcceptanceTest` 2、`Phase3WdrrCoreAcceptanceTest` 4）。
+- 合并后的分支包含 main 的全部提交；合并 commit 见 `git log --oneline --merges -1`（本文件与合并同提交）。未 push、未改主工作区。
 
 ## 8. 复现要点
 

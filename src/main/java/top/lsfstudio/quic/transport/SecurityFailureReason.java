@@ -12,6 +12,8 @@ public enum SecurityFailureReason {
     NO_SERVER_CERTIFICATE,
     /** The SHA-256 fingerprint of the leaf certificate did not match the pinned value. */
     PIN_MISMATCH,
+    /** The certificate matched the previous pin, but its bounded rotation window has ended. */
+    PREVIOUS_PIN_EXPIRED,
     /** The pinned leaf certificate is not valid yet. */
     CERTIFICATE_NOT_YET_VALID,
     /** The pinned leaf certificate has expired. */

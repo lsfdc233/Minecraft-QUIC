@@ -7,17 +7,22 @@ import top.lsfstudio.quic.bridge.MultiStreamRelay;
 import top.lsfstudio.quic.bridge.StreamRelay;
 import top.lsfstudio.quic.connection.LsfConnectionContextRegistry;
 import top.lsfstudio.quic.connection.QuicConnectionNegotiator;
+import top.lsfstudio.quic.diagnostics.LsfConnectionMetrics;
+import top.lsfstudio.quic.diagnostics.LsfDiagnosticsManager;
+import top.lsfstudio.quic.diagnostics.LsfFallbackReason;
+import top.lsfstudio.quic.diagnostics.LsfRole;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.protocol.v2.StreamType;
 import top.lsfstudio.quic.stream.FrameInputStream;
-import top.lsfstudio.quic.transport.CertificatePin;
+import top.lsfstudio.quic.transport.PinRotationPolicy;
 import top.lsfstudio.quic.transport.QuicClientOptions;
 import top.lsfstudio.quic.transport.QuicClientSession;
 import top.lsfstudio.quic.transport.QuicClientTransport;
 import top.lsfstudio.quic.transport.QuicMultiStreamSession;
 import top.lsfstudio.quic.transport.QuicSecurityException;
 import top.lsfstudio.quic.transport.QuicTransportException;
+import top.lsfstudio.quic.transport.ServerPinResolver;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -86,9 +91,10 @@ public final class QuicClientBridge {
                 return resolved;
             }
             boolean fallbackTcp = QuicConfig.CLIENT_FALLBACK_TCP.get();
-            CertificatePin pin = findPin(target.host(), target.port());
+            PinRotationPolicy pin = findPinPolicy(target.host(), target.port());
             if (pin == null) {
                 if (fallbackTcp) {
+                    LsfDiagnosticsManager.recordFallback(LsfFallbackReason.NO_PIN);
                     LOGGER.info("LSF QUIC: no certificate pin configured for {}:{}; using normal TCP", target.host(), target.port());
                     return resolved;
                 }
@@ -96,6 +102,7 @@ public final class QuicClientBridge {
             }
             if (resolved.getAddress() == null) {
                 if (fallbackTcp) {
+                    LsfDiagnosticsManager.recordFallback(LsfFallbackReason.UNRESOLVED_ENDPOINT);
                     LOGGER.warn("LSF QUIC: unresolved endpoint {}; using normal TCP", resolved);
                     return resolved;
                 }
@@ -138,6 +145,7 @@ public final class QuicClientBridge {
                 fallback = true;
             }
             if (fallback) {
+                LsfDiagnosticsManager.recordFallback(LsfFallbackReason.BRIDGE_SETUP_FAILED);
                 LOGGER.warn("LSF QUIC: could not prepare loopback bridge for {}:{}; leaving normal TCP path in place", target.host(), target.port(), t);
                 return resolved;
             }
@@ -155,7 +163,7 @@ public final class QuicClientBridge {
     private static InetSocketAddress tryPacketAwarePreflight(
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin logicalPin
+            PinRotationPolicy logicalPolicy
     ) {
         QuicConnectionNegotiator.Negotiated negotiated;
         try {
@@ -164,16 +172,18 @@ public final class QuicClientBridge {
                     target.port(),
                     dialTarget.getAddress().getHostAddress(),
                     dialTarget.getPort(),
-                    logicalPin,
+                    logicalPolicy,
                     Duration.ofMillis(QuicConfig.CLIENT_CONNECT_TIMEOUT_MS.get()),
                     Duration.ofMillis(QuicConfig.CLIENT_IDLE_TIMEOUT_MS.get()),
                     ProtocolLimits.PACKET_TRANSPORT
             );
         } catch (QuicSecurityException e) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "packet-preflight", "SECURITY_" + e.failureKind().name());
             LOGGER.error("LSF QUIC packet-aware security failure for {}:{}; refusing any fallback: {}",
                     target.host(), target.port(), e.getMessage());
             throw new IllegalStateException("LSF QUIC packet-aware security failure for " + target.host() + ":" + target.port(), e);
         } catch (QuicTransportException e) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "packet-preflight", e.failureKind().name());
             if (!e.fallbackAllowed()) {
                 throw new IllegalStateException("LSF QUIC packet-aware negotiation failed for " + target.host() + ":" + target.port(), e);
             }
@@ -226,7 +236,7 @@ public final class QuicClientBridge {
     private static InetSocketAddress tryMultiStreamPreflight(
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin logicalPin
+            PinRotationPolicy logicalPolicy
     ) {
         QuicConnectionNegotiator.NegotiatedMulti negotiated;
         try {
@@ -235,16 +245,18 @@ public final class QuicClientBridge {
                     target.port(),
                     dialTarget.getAddress().getHostAddress(),
                     dialTarget.getPort(),
-                    logicalPin,
+                    logicalPolicy,
                     Duration.ofMillis(QuicConfig.CLIENT_CONNECT_TIMEOUT_MS.get()),
                     Duration.ofMillis(QuicConfig.CLIENT_IDLE_TIMEOUT_MS.get()),
                     ProtocolLimits.PACKET_TRANSPORT
             );
         } catch (QuicSecurityException e) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "multi-preflight", "SECURITY_" + e.failureKind().name());
             LOGGER.error("LSF QUIC multi-stream security failure for {}:{}; refusing any fallback: {}",
                     target.host(), target.port(), e.getMessage());
             throw new IllegalStateException("LSF QUIC multi-stream security failure for " + target.host() + ":" + target.port(), e);
         } catch (QuicTransportException e) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "multi-preflight", e.failureKind().name());
             if (!e.fallbackAllowed()) {
                 throw new IllegalStateException("LSF QUIC multi-stream negotiation failed for " + target.host() + ":" + target.port(), e);
             }
@@ -319,6 +331,7 @@ public final class QuicClientBridge {
                     readers.put(type, active.input(type));
                     outputs.put(type, active.stream(type).getOutputStream());
                 }
+                LsfConnectionMetrics diagnostics = LsfDiagnosticsManager.metricsFor(negotiated.context().id());
                 boolean failed = MultiStreamRelay.pump(
                         managed,
                         readers,
@@ -326,12 +339,17 @@ public final class QuicClientBridge {
                         active.limits(),
                         () -> active.close(RELAY_ERROR, "client multi-stream relay failed"),
                         "lsf-quic-multi-client-" + id,
-                        QuicConfig.multiStreamSpillPolicy()
+                        QuicConfig.multiStreamSpillPolicy(),
+                        diagnostics
                 );
+                if (failed) {
+                    LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "multi-relay", "RELAY_ERROR");
+                }
                 LOGGER.info("LSF QUIC multi-stream session {} for {}:{} ended ({}); frames: {}", id, target.host(), target.port(),
                         failed ? "relay error" : "closed", active.manager().summary());
             }
         } catch (Throwable t) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "multi-bridge", t.getClass().getSimpleName());
             LOGGER.warn("LSF QUIC multi-stream loopback tunnel {} for {}:{} failed: {}", id, target.host(), target.port(), t.toString());
         } finally {
             LsfConnectionContextRegistry.takeClientLoopback(loopbackEndpoint);
@@ -378,10 +396,14 @@ public final class QuicClientBridge {
                         () -> negotiated.context().close(),
                         "lsf-quic-packet-client-" + id
                 );
+                if (failed) {
+                    LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "packet-relay", "RELAY_ERROR");
+                }
                 LOGGER.info("LSF QUIC packet-aware session {} for {}:{} ended ({})", id, target.host(), target.port(),
                         failed ? "relay error" : "closed");
             }
         } catch (Throwable t) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "packet-bridge", t.getClass().getSimpleName());
             LOGGER.warn("LSF QUIC packet-aware loopback tunnel {} for {}:{} failed: {}", id, target.host(), target.port(), t.toString());
         } finally {
             // No-op if channelActive already took it. Otherwise remove a stale hand-off
@@ -390,7 +412,7 @@ public final class QuicClientBridge {
             negotiated.close();
         }
     }
-    private static CertificatePin findPin(String host, int port) {
+    private static PinRotationPolicy findPinPolicy(String host, int port) {
         List<? extends String> entries;
         try {
             entries = QuicConfig.CLIENT_TRUSTED_SERVER_PINS.get();
@@ -398,40 +420,18 @@ public final class QuicClientBridge {
             LOGGER.warn("LSF QUIC: could not read client.trusted_server_pins: {}", t.toString());
             return null;
         }
-        CertificatePin first = null;
-        for (Object raw : entries) {
-            String spec = String.valueOf(raw).trim();
-            if (spec.isEmpty()) {
-                continue;
-            }
-            CertificatePin pin;
-            try {
-                pin = CertificatePin.parse(spec);
-            } catch (IllegalArgumentException e) {
-                LOGGER.warn("LSF QUIC: ignoring invalid client pin entry '{}': {}", spec, e.getMessage());
-                continue;
-            }
-            if (!pin.isEndpointBound()) {
-                LOGGER.warn("LSF QUIC: ignoring endpoint-independent pin; bind it as <host>:<port>=<sha256>");
-                continue;
-            }
-            if (!pin.appliesTo(host, port)) {
-                continue;
-            }
-            if (first != null) {
-                LOGGER.warn("LSF QUIC: multiple pins configured for {}:{}; using the first one", host, port);
-                break;
-            }
-            first = pin;
+        ServerPinResolver.Resolution resolved = ServerPinResolver.resolveForEndpoint(entries, host, port);
+        for (String warning : resolved.warnings()) {
+            LOGGER.warn("LSF QUIC: {}", warning);
         }
-        return first;
+        return resolved.policy();
     }
 
     private static void serve(
             ServerSocket listener,
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin pin,
+            PinRotationPolicy pin,
             boolean fallbackTcp,
             long id
     ) {
@@ -462,7 +462,7 @@ public final class QuicClientBridge {
             Socket local,
             PendingTarget target,
             InetSocketAddress dialTarget,
-            CertificatePin logicalPin,
+            PinRotationPolicy logicalPolicy,
             boolean fallbackTcp,
             long id
     ) {
@@ -478,9 +478,11 @@ public final class QuicClientBridge {
                     .build();
             // The pin was selected for the logical user-entered address above. Once selected,
             // the same fingerprint authenticates the already-resolved physical destination.
-            CertificatePin dialPin = CertificatePin.ofHex(logicalPin.hex());
-            session = QuicClientTransport.connect(dialHost, dialPort, dialPin, options);
+            // Phase 4E: the optional previous pin and its expiry are preserved unchanged.
+            PinRotationPolicy dialPolicy = logicalPolicy.withoutEndpointBinding();
+            session = QuicClientTransport.connect(dialHost, dialPort, dialPolicy, options);
         } catch (QuicTransportException e) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "tunnel-connect", e.failureKind().name());
             // No Minecraft byte has been copied from the local socket yet; only here is TCP
             // fallback permitted. A certificate/security failure never falls back.
             if (!e.fallbackAllowed()) {
@@ -490,12 +492,15 @@ public final class QuicClientBridge {
             LOGGER.info("LSF QUIC unavailable for {} ({}); {}", targetLabel, e.getMessage(),
                     fallbackTcp ? "falling back to TCP" : "fallback_tcp=false, closing connection");
             if (fallbackTcp) {
+                LsfDiagnosticsManager.recordFallback(LsfFallbackReason.PREFLIGHT_UNAVAILABLE);
                 tcpFallback(local, target, dialTarget, id);
             }
             return;
         } catch (Throwable t) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "tunnel-connect", t.getClass().getSimpleName());
             LOGGER.error("LSF QUIC unexpected failure before a session was established for {}; {}", targetLabel, t.toString(), t);
             if (fallbackTcp) {
+                LsfDiagnosticsManager.recordFallback(LsfFallbackReason.UNEXPECTED_PRE_SESSION_FAILURE);
                 LOGGER.warn("LSF QUIC: using TCP fallback after unexpected pre-session failure for {}", targetLabel);
                 tcpFallback(local, target, dialTarget, id);
             }
@@ -525,6 +530,9 @@ public final class QuicClientBridge {
                     },
                     "lsf-quic-client-" + id
             );
+            if (failed) {
+                LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "tunnel-relay", "RELAY_ERROR");
+            }
             LOGGER.info("LSF QUIC session {} for {} ended ({})", id, targetLabel, failed ? "relay error" : "closed");
         } catch (Throwable t) {
             LOGGER.warn("LSF QUIC session {} for {} ended unexpectedly; no TCP fallback after session establishment: {}",
@@ -561,6 +569,7 @@ public final class QuicClientBridge {
                 LOGGER.debug("LSF TCP fallback {} for {} ended with a relay error", id, targetLabel);
             }
         } catch (IOException e) {
+            LsfDiagnosticsManager.recordFailure(LsfRole.CLIENT, "tcp-fallback", e.getClass().getSimpleName());
             LOGGER.warn("LSF TCP fallback to {} failed: {}", targetLabel, e.toString());
         }
     }

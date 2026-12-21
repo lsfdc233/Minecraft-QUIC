@@ -75,6 +75,11 @@ public final class LsfStreamScheduler implements LsfScheduler {
         }
     }
 
+    /** Current signed byte deficit for diagnostics (may be negative after an oversized frame). */
+    public synchronized long deficit(StreamType type) {
+        return deficits.deficit(Objects.requireNonNull(type, "type"));
+    }
+
     @Override
     public synchronized void reset() {
         deficits.resetAll();

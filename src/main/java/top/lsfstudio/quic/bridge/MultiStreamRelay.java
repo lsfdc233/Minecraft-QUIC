@@ -8,6 +8,10 @@ import top.lsfstudio.quic.backpressure.LsfQueuedFrame;
 import top.lsfstudio.quic.backpressure.LsfQueueManager;
 import top.lsfstudio.quic.backpressure.LsfSpillPolicy;
 import top.lsfstudio.quic.backpressure.LsfStreamSpill;
+import top.lsfstudio.quic.diagnostics.LsfConnectionMetrics;
+import top.lsfstudio.quic.diagnostics.LsfRelayMetrics;
+import top.lsfstudio.quic.diagnostics.LsfRelayMetricsSource;
+import top.lsfstudio.quic.diagnostics.LsfStreamMetrics;
 import top.lsfstudio.quic.ordering.LsfDependencyTracker;
 import top.lsfstudio.quic.ordering.LsfFrameRef;
 import top.lsfstudio.quic.ordering.LsfPacketOrderingManager;
@@ -35,6 +39,7 @@ import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
  * Phase 2D/3 frame-aware pump between ONE loopback Minecraft TCP socket and the five logical
@@ -144,6 +149,19 @@ public final class MultiStreamRelay {
                 DEFAULT_WRITER_STALL_TIMEOUT, spillPolicy);
     }
 
+    /** Phase 5A: production overload that attaches in-memory diagnostics for exactly this connection. */
+    public static boolean pump(Socket local,
+                               Map<StreamType, FrameInputStream> remoteReaders,
+                               Map<StreamType, OutputStream> remoteOutputs,
+                               ProtocolLimits limits,
+                               Runnable remoteAbort,
+                               String threadName,
+                               LsfSpillPolicy spillPolicy,
+                               LsfConnectionMetrics diagnostics) {
+        return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
+                DEFAULT_WRITER_STALL_TIMEOUT, spillPolicy, null, null, diagnostics);
+    }
+
     /** Package-private overload allowing deterministic short writer-stall timeout tests. */
     static boolean pump(Socket local,
                         Map<StreamType, FrameInputStream> remoteReaders,
@@ -188,7 +206,7 @@ public final class MultiStreamRelay {
     }
 
     /**
-     * Package-private acceptance/diagnostic overload adding a scheduler/writer progress observer.
+     * Package-private Phase 3 acceptance overload adding a scheduler/writer progress observer.
      * {@code progressObserver} may be null; production callers use the public overloads above.
      */
     static boolean pump(Socket local,
@@ -201,6 +219,26 @@ public final class MultiStreamRelay {
                         LsfSpillPolicy spillPolicy,
                         Consumer<SpillMetrics> spillObserver,
                         RelayProgressObserver progressObserver) {
+        return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
+                writerStallTimeout, spillPolicy, spillObserver, progressObserver, null);
+    }
+
+    /**
+     * Phase 5A master: the existing acceptance observers plus an optional per-connection diagnostics
+     * sink. Both observers and {@code diagnostics} may be null; production callers use the public
+     * overloads above, leaving the default path unchanged.
+     */
+    static boolean pump(Socket local,
+                        Map<StreamType, FrameInputStream> remoteReaders,
+                        Map<StreamType, OutputStream> remoteOutputs,
+                        ProtocolLimits limits,
+                        Runnable remoteAbort,
+                        String threadName,
+                        Duration writerStallTimeout,
+                        LsfSpillPolicy spillPolicy,
+                        Consumer<SpillMetrics> spillObserver,
+                        RelayProgressObserver progressObserver,
+                        LsfConnectionMetrics diagnostics) {
         Objects.requireNonNull(local, "local");
         Objects.requireNonNull(remoteReaders, "remoteReaders");
         Objects.requireNonNull(remoteOutputs, "remoteOutputs");
@@ -289,6 +327,15 @@ public final class MultiStreamRelay {
             mailboxes.put(type, new ArrayDeque<>());
             mailboxBytes.put(type, 0L);
             writeStartedNanos.put(type, 0L);
+        }
+
+        // Phase 5A: optional on-demand sampler over this relay's in-memory state. It is attached
+        // to the per-connection metrics handle and disappears when the connection context closes.
+        final RelayDiagnostics relayDiagnostics = diagnostics == null ? null
+                : new RelayDiagnostics(lock, queues, flow, scheduler, inboundOrdering, inboundDependencyFrames,
+                        mailboxes, mailboxBytes, spill);
+        if (diagnostics != null) {
+            diagnostics.attachRelay(relayDiagnostics);
         }
 
         Runnable fail = () -> {
@@ -444,6 +491,9 @@ public final class MultiStreamRelay {
                             if (entry == null) {
                                 continue;
                             }
+                            if (relayDiagnostics != null) {
+                                relayDiagnostics.recordScheduled(selected);
+                            }
                             mailboxes.get(selected).addLast(entry);
                             mailboxBytes.put(selected, mailboxBytes.get(selected) + entry.wireSize());
                             if (mailboxIsFull(mailboxes.get(selected), mailboxBytes.get(selected))) {
@@ -509,6 +559,9 @@ public final class MultiStreamRelay {
                                 target.flush();
                                 synchronized (lock) {
                                     lastOutboundProgressNanos.set(System.nanoTime());
+                                    if (relayDiagnostics != null) {
+                                        relayDiagnostics.recordOutboundWritten(type, entry.wireSize());
+                                    }
                                     writeStartedNanos.put(type, 0L);
                                     mailboxes.get(type).pollFirst();
                                     long remaining = mailboxBytes.get(type) - entry.wireSize();
@@ -690,6 +743,9 @@ public final class MultiStreamRelay {
                                         try {
                                             localOut.write(wire);
                                             localOut.flush();
+                                            if (relayDiagnostics != null) {
+                                                relayDiagnostics.recordInboundDelivered(ready.streamType(), wire.length);
+                                            }
                                         } catch (IOException localWriteFailure) {
                                             // The local Minecraft peer may close its receive side right after
                                             // initiating a normal Disconnect. Only a local output-write failure
@@ -865,6 +921,129 @@ public final class MultiStreamRelay {
         } finally {
             if (spill != null) {
                 spill.close();
+            }
+        }
+    }
+
+    /**
+     * Phase 5A on-demand sampler over one relay's in-memory state. Gauges are read under the relay
+     * lock so queue/mailbox/dependency/spill values are mutually consistent; the lock is never held
+     * across blocking QUIC IO. Counters are atomic because writers and download threads update them
+     * outside that lock. sample() performs no IO, logging or allocation beyond the snapshot itself.
+     */
+    static final class RelayDiagnostics implements LsfRelayMetricsSource {
+        private final Object lock;
+        private final LsfQueueManager queues;
+        private final LsfFlowController flow;
+        private final LsfStreamScheduler scheduler;
+        private final LsfPacketOrderingManager<Frame> inboundOrdering;
+        private final AtomicLong dependencyFrames;
+        private final EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes;
+        private final EnumMap<StreamType, Long> mailboxBytes;
+        private final LsfStreamSpill spill;
+        private final AtomicLongArray outboundFrames = new AtomicLongArray(StreamType.values().length);
+        private final AtomicLongArray outboundBytes = new AtomicLongArray(StreamType.values().length);
+        private final AtomicLongArray inboundFrames = new AtomicLongArray(StreamType.values().length);
+        private final AtomicLongArray inboundBytes = new AtomicLongArray(StreamType.values().length);
+        private final AtomicLongArray scheduledFrames = new AtomicLongArray(StreamType.values().length);
+
+        RelayDiagnostics(Object lock, LsfQueueManager queues, LsfFlowController flow, LsfStreamScheduler scheduler,
+                         LsfPacketOrderingManager<Frame> inboundOrdering, AtomicLong dependencyFrames,
+                         EnumMap<StreamType, ArrayDeque<LsfQueuedFrame>> mailboxes,
+                         EnumMap<StreamType, Long> mailboxBytes, LsfStreamSpill spill) {
+            this.lock = lock;
+            this.queues = queues;
+            this.flow = flow;
+            this.scheduler = scheduler;
+            this.inboundOrdering = inboundOrdering;
+            this.dependencyFrames = dependencyFrames;
+            this.mailboxes = mailboxes;
+            this.mailboxBytes = mailboxBytes;
+            this.spill = spill;
+        }
+
+        void recordScheduled(StreamType type) {
+            scheduledFrames.incrementAndGet(type.ordinal());
+        }
+
+        void recordOutboundWritten(StreamType type, int wireBytes) {
+            outboundFrames.incrementAndGet(type.ordinal());
+            outboundBytes.addAndGet(type.ordinal(), wireBytes);
+        }
+
+        void recordInboundDelivered(StreamType type, int wireBytes) {
+            inboundFrames.incrementAndGet(type.ordinal());
+            inboundBytes.addAndGet(type.ordinal(), wireBytes);
+        }
+
+        @Override
+        public LsfRelayMetrics sample() {
+            synchronized (lock) {
+                long now = System.nanoTime();
+                LsfStreamSpill.Stats spillStats = spill == null ? null : spill.stats();
+                LsfStreamMetrics[] streams = new LsfStreamMetrics[StreamType.values().length];
+                long totalOutboundFrames = 0L;
+                long totalOutboundBytes = 0L;
+                long totalInboundFrames = 0L;
+                long totalInboundBytes = 0L;
+                long totalQueuedBytes = 0L;
+                long totalQueuedFrames = 0L;
+                long oldestQueueAgeNanos = 0L;
+                long totalMailboxFrames = 0L;
+                long totalMailboxBytes = 0L;
+                long totalScheduledFrames = 0L;
+                long totalDependencyPending = 0L;
+                for (StreamType type : StreamType.values()) {
+                    int index = type.ordinal();
+                    long queuedBytes = queues.queuedBytes(type);
+                    long queuedFrames = queues.queuedFrames(type);
+                    long oldestAgeNanos = queues.oldestAgeNanos(type, now);
+                    long mailboxFrameCount = mailboxes.get(type).size();
+                    long mailboxByteCount = mailboxBytes.get(type);
+                    boolean blocked = flow.isStreamBlocked(type);
+                    long deficit = scheduler.deficit(type);
+                    long spillPendingBytes = spill == null ? 0L : spill.pendingBytes(type);
+                    long spillPendingFrames = spill == null ? 0L : spill.pendingFrames(type);
+                    long dependencyPending = inboundOrdering.pendingForStream(type);
+                    long outFrames = outboundFrames.get(index);
+                    long outBytes = outboundBytes.get(index);
+                    long inFrames = inboundFrames.get(index);
+                    long inBytes = inboundBytes.get(index);
+                    long scheduled = scheduledFrames.get(index);
+                    streams[index] = new LsfStreamMetrics(type, queuedBytes, queuedFrames, oldestAgeNanos,
+                            mailboxFrameCount, mailboxByteCount, blocked, deficit, scheduled,
+                            spillPendingBytes, spillPendingFrames, dependencyPending,
+                            outFrames, outBytes, inFrames, inBytes);
+                    totalOutboundFrames += outFrames;
+                    totalOutboundBytes += outBytes;
+                    totalInboundFrames += inFrames;
+                    totalInboundBytes += inBytes;
+                    totalQueuedBytes += queuedBytes;
+                    totalQueuedFrames += queuedFrames;
+                    oldestQueueAgeNanos = Math.max(oldestQueueAgeNanos, oldestAgeNanos);
+                    totalMailboxFrames += mailboxFrameCount;
+                    totalMailboxBytes += mailboxByteCount;
+                    totalScheduledFrames += scheduled;
+                    totalDependencyPending += dependencyPending;
+                }
+                return new LsfRelayMetrics(
+                        spill != null,
+                        totalOutboundFrames, totalOutboundBytes, totalInboundFrames, totalInboundBytes,
+                        totalQueuedBytes, totalQueuedFrames, oldestQueueAgeNanos,
+                        totalMailboxFrames, totalMailboxBytes, totalScheduledFrames,
+                        spillStats == null ? 0L : spillStats.pendingBytes(),
+                        spillStats == null ? 0L : spillStats.pendingFrames(),
+                        spillStats == null ? 0L : spillStats.totalFileBytes(),
+                        spillStats == null ? 0L : spillStats.maxFileBytes(),
+                        spillStats == null ? 0L : spillStats.appendedFrames(),
+                        spillStats == null ? 0L : spillStats.appendedBytes(),
+                        spillStats == null ? 0L : spillStats.deliveredFrames(),
+                        spillStats == null ? 0L : spillStats.deliveredBytes(),
+                        spillStats == null ? 0L : spillStats.compactions(),
+                        spillStats == null ? 0L : spillStats.truncations(),
+                        totalDependencyPending,
+                        dependencyFrames.get(),
+                        List.of(streams));
             }
         }
     }

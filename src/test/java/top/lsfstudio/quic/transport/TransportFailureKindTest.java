@@ -20,6 +20,14 @@ class TransportFailureKindTest {
         assertEquals(TransportFailureKind.CERTIFICATE_INVALID,
                 new QuicSecurityException(SecurityFailureReason.HOSTNAME_MISMATCH, "name").failureKind());
         assertFalse(new QuicSecurityException(SecurityFailureReason.PIN_MISMATCH, "pin").fallbackAllowed());
+        QuicSecurityException previousExpired = new QuicSecurityException(
+                SecurityFailureReason.PREVIOUS_PIN_EXPIRED, "previous pin expired");
+        assertEquals(TransportFailureKind.PIN_MISMATCH, previousExpired.failureKind());
+        assertEquals(QuicTransportException.Category.SECURITY, previousExpired.category());
+        assertEquals(SecurityFailureReason.PREVIOUS_PIN_EXPIRED, previousExpired.reason());
+        assertTrue(previousExpired.isSecurityFailure());
+        assertFalse(previousExpired.fallbackAllowed(), "an expired previous pin is still a pin failure and must never fall back to TCP");
+        assertFalse(new QuicSecurityException(SecurityFailureReason.PIN_SCOPE_MISMATCH, "scope").fallbackAllowed());
         QuicUnavailableException explicit = new QuicUnavailableException(
                 TransportFailureKind.QUIC_TIMEOUT, "timeout during StreamInit");
         assertEquals(TransportFailureKind.QUIC_TIMEOUT, explicit.failureKind());

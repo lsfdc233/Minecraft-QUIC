@@ -74,7 +74,7 @@ public final class QuicConfig {
                 .comment("QUIC idle timeout in milliseconds.")
                 .defineInRange("idle_timeout_ms", 30000, 5000, 300000);
         CLIENT_TRUSTED_SERVER_PINS = builder
-                .comment("Pinned server certificate SHA-256 values: host:port=64-hex-chars. Host must match the address entered in Minecraft. Example: 127.0.0.1:25565=AB12...")
+                .comment("Pinned server certificate SHA-256 values: host:port=64-hex-chars. Host must match the address entered in Minecraft. Example: 127.0.0.1:25565=AB12... Phase 4E rotation (backward compatible): an optional second entry for the same host:port of the form 'host:port=<old-hex>;previous_until=<ISO-8601 instant with Z or offset>' accepts the old certificate only strictly before that instant, e.g. 2027-01-31T00:00:00Z. At most one current pin and one previous pin are used per endpoint; a previous pin without an expiry is invalid, an already expired previous pin is rejected, and legacy entries without previous_until keep meaning a current pin. New pins are trusted only after being added to this local config out-of-band; nothing received over QUIC or TCP can add, renew or replace a pin.")
                 .defineList("trusted_server_pins", List.of(), () -> "", value -> value instanceof String);
         builder.pop();
 

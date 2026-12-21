@@ -8,16 +8,29 @@ import java.security.cert.CertificateException;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.X509Certificate;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Trust manager that only trusts the exact leaf certificate pinned by SHA-256.
+ * Trust manager that only trusts a leaf certificate pinned by SHA-256.
+ *
+ * <p>Since Phase 4E the trust decision is delegated to an immutable
+ * {@link PinRotationPolicy}: the current pin is always accepted for a matching leaf and an
+ * optional previous pin is accepted only strictly before its configured expiry. A
+ * fingerprint that only matches an expired previous pin is rejected with
+ * {@link SecurityFailureReason#PREVIOUS_PIN_EXPIRED}; any other unknown fingerprint is
+ * rejected with {@link SecurityFailureReason#PIN_MISMATCH}. Both are security failures
+ * and never allow a TCP fallback. A matching certificate must still pass X.509
+ * {@code checkValidity()}, so an expired leaf is rejected even through an active pin.</p>
  *
  * <p>It intentionally performs no PKIX chain building and no hostname check: hostname
  * verification is still performed by Kwik/agent15 after this manager returns, unless
- * the caller explicitly disabled it. This class never falls back to the JVM trust store.</p>
+ * the caller explicitly disabled it. This class never falls back to the JVM trust store.
+ * No network input can add or extend a pin: the policy comes only from local
+ * configuration.</p>
  *
  * <p>Every rejection stores a machine-readable {@link Rejection} that can be inspected
  * after Kwik wraps the {@link CertificateException} into an alert, allowing the
@@ -33,15 +46,34 @@ public final class PinnedTrustManager implements X509TrustManager {
         }
     }
 
-    private final CertificatePin pin;
+    private final PinRotationPolicy policy;
+    private final Clock clock;
     private final AtomicReference<Rejection> lastRejection = new AtomicReference<>();
 
+    /** Legacy single-pin trust manager: a current-only policy and the system UTC clock. */
     public PinnedTrustManager(CertificatePin pin) {
-        this.pin = Objects.requireNonNull(pin, "pin");
+        this(PinRotationPolicy.currentOnly(pin));
     }
 
+    /** Creates a rotating trust manager using the system UTC clock. */
+    public PinnedTrustManager(PinRotationPolicy policy) {
+        this(policy, Clock.systemUTC());
+    }
+
+    /** Creates a rotating trust manager with an explicit clock (used for deterministic expiry checks). */
+    public PinnedTrustManager(PinRotationPolicy policy, Clock clock) {
+        this.policy = Objects.requireNonNull(policy, "policy");
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /** The current pin of the policy (compatible with the single-pin API). */
     public CertificatePin pin() {
-        return pin;
+        return policy.currentPin();
+    }
+
+    /** The complete current-plus-optional-previous policy evaluated by this manager. */
+    public PinRotationPolicy policy() {
+        return policy;
     }
 
     /** Returns the last rejection, or {@code null} if the latest check passed (or none ran). */
@@ -75,12 +107,29 @@ public final class PinnedTrustManager implements X509TrustManager {
                     "cannot encode the server certificate", e);
         }
 
-        byte[] expected = pin.sha256();
-        if (!MessageDigest.isEqual(expected, actual)) {
-            throw reject(SecurityFailureReason.PIN_MISMATCH,
-                    "server certificate SHA-256 fingerprint mismatch: expected " + pin.hex()
-                            + " but got " + HexFormat.of().formatHex(actual), null);
+        Instant now = clock.instant();
+        PinRotationPolicy.Match match = policy.match(actual, now);
+        String actualHex = HexFormat.of().formatHex(actual);
+        if (match.kind() == PinRotationPolicy.MatchKind.PREVIOUS_EXPIRED) {
+            throw reject(SecurityFailureReason.PREVIOUS_PIN_EXPIRED,
+                    "previous certificate pin " + match.pin().hex() + " expired at "
+                            + policy.previousValidUntil().orElseThrow() + " (checked at " + now
+                            + "): presented certificate matches only the expired previous pin, SHA-256 "
+                            + actualHex, null);
         }
+        if (!match.accepted()) {
+            String previousText = policy.previousPin()
+                    .map(previous -> ", or previous " + previous.hex() + " accepted only before "
+                            + policy.previousValidUntil().orElseThrow())
+                    .orElse("");
+            throw reject(SecurityFailureReason.PIN_MISMATCH,
+                    "server certificate SHA-256 fingerprint mismatch: expected current "
+                            + policy.currentPin().hex() + previousText + " but got " + actualHex
+                            + ". If the server certificate was legitimately rotated, add the new pin to "
+                            + "client.trusted_server_pins through a trusted out-of-band channel; a pin is never "
+                            + "learned from this connection.", null);
+        }
+        // CURRENT or an active PREVIOUS: the leaf must still be inside its X.509 validity window.
 
         try {
             leaf.checkValidity();

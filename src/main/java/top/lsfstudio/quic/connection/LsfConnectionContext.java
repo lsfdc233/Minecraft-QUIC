@@ -1,5 +1,6 @@
 package top.lsfstudio.quic.connection;
 
+import top.lsfstudio.quic.diagnostics.LsfDiagnosticsManager;
 import top.lsfstudio.quic.protocol.v2.Frame;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.stream.LsfStreamRouter;
@@ -226,6 +227,7 @@ public final class LsfConnectionContext implements AutoCloseable {
     public void onChannelInactive() {
         if (deferTransportCloseOnChannelInactive) {
             state.set(State.CLOSED);
+            LsfDiagnosticsManager.onContextClosed(id);
             return;
         }
         close();
@@ -240,6 +242,7 @@ public final class LsfConnectionContext implements AutoCloseable {
     @Override
     public void close() {
         state.set(State.CLOSED);
+        LsfDiagnosticsManager.onContextClosed(id);
         if (closeActionRan.compareAndSet(false, true)) {
             try {
                 closeAction.run();

@@ -23,7 +23,7 @@ public final class QuicSecurityException extends QuicTransportException {
 
     private static TransportFailureKind kindFor(SecurityFailureReason reason) {
         return switch (reason) {
-            case PIN_MISMATCH, PIN_SCOPE_MISMATCH -> TransportFailureKind.PIN_MISMATCH;
+            case PIN_MISMATCH, PIN_SCOPE_MISMATCH, PREVIOUS_PIN_EXPIRED -> TransportFailureKind.PIN_MISMATCH;
             default -> TransportFailureKind.CERTIFICATE_INVALID;
         };
     }
