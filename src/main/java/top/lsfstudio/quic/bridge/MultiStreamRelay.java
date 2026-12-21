@@ -67,8 +67,22 @@ public final class MultiStreamRelay {
     private static final long MAILBOX_MAX_BYTES = 1024L * 1024L;
     /** A writer stuck in OutputStream.write/flush longer than this fails the session. */
     static final Duration DEFAULT_WRITER_STALL_TIMEOUT = Duration.ofSeconds(30);
-    /** Real-wiring dependency wait is intentionally larger than the 250 ms pure-core default. */
+    /** Minimum real-wiring dependency wait (larger than the 250 ms pure-core default). */
     static final long RELAY_DEPENDENCY_TIMEOUT_NANOS = Duration.ofSeconds(5).toNanos();
+    /** Extra receiver wait after the writer-stall budget so the sender's watchdog can fail first. */
+    private static final long RELAY_DEPENDENCY_TIMEOUT_MARGIN_NANOS = Duration.ofSeconds(5).toNanos();
+
+    /**
+     * Receiver dependency wait for a relay using the given writer-stall budget. It must outlast the
+     * sender-side stall watchdog (plus a scheduling margin); otherwise a healthy-but-slow writer
+     * can be failed by the receiver's dependency timeout before the sender detects the stall.
+     */
+    static long relayDependencyTimeoutNanos(Duration writerStallTimeout) {
+        long writerBudget = Objects.requireNonNull(writerStallTimeout, "writerStallTimeout").toNanos();
+        long timeout = writerBudget > Long.MAX_VALUE - RELAY_DEPENDENCY_TIMEOUT_MARGIN_NANOS
+                ? Long.MAX_VALUE : writerBudget + RELAY_DEPENDENCY_TIMEOUT_MARGIN_NANOS;
+        return Math.max(RELAY_DEPENDENCY_TIMEOUT_NANOS, timeout);
+    }
 
     /**
      * Package-private point-in-time spill counters for Phase 4A acceptance harnesses. Production
@@ -250,6 +264,7 @@ public final class MultiStreamRelay {
             throw new IllegalArgumentException("writerStallTimeout must be positive");
         }
         long writerStallNanos = writerStallTimeout.toNanos();
+        long relayDependencyTimeout = relayDependencyTimeoutNanos(writerStallTimeout);
         EnumMap<StreamType, FrameInputStream> readers = new EnumMap<>(StreamType.class);
         EnumMap<StreamType, OutputStream> outputs = new EnumMap<>(StreamType.class);
         for (StreamType type : StreamType.values()) {
@@ -308,7 +323,7 @@ public final class MultiStreamRelay {
         // frames to one shared manager under inboundWriteLock, so dependency release order and
         // local-socket write order are the same linear order. No payload is written twice.
         LsfDependencyTracker relayDependencyTracker = new LsfDependencyTracker(
-                RELAY_DEPENDENCY_TIMEOUT_NANOS, limits.maxPendingFrames(), limits.maxPendingFrames());
+                relayDependencyTimeout, limits.maxPendingFrames(), limits.maxPendingFrames());
         LsfPacketOrderingManager<Frame> inboundOrdering =
                 new LsfPacketOrderingManager<>(limits, relayDependencyTracker);
         boolean[] inboundOrderingPrimed = new boolean[StreamType.values().length];

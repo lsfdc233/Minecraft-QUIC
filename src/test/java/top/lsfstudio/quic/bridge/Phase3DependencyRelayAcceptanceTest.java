@@ -181,17 +181,18 @@ class Phase3DependencyRelayAcceptanceTest {
     }
 
     @Test
-    void receiverDependencyTimeoutAtFiveSecondsPrecedesThirtySecondWriterStallBudget() {
-        // Deterministic logical-clock reproduction of the documented Medium mismatch: the relay
-        // receiver fails the session after 5 s without its dependency target, while the sender's
-        // per-writer stall watchdog tolerates up to 30 s. A hot-stream delay in [5 s, 30 s) can
-        // therefore fail the receiver although the sender still considers the writer healthy.
-        long dependencyTimeout = MultiStreamRelay.RELAY_DEPENDENCY_TIMEOUT_NANOS;
+    void dependencyTimeoutOutlastsWriterStallBudgetAndFailsAfterIt() {
+        long dependencyTimeout = MultiStreamRelay.relayDependencyTimeoutNanos(
+                MultiStreamRelay.DEFAULT_WRITER_STALL_TIMEOUT);
         long writerStallBudget = MultiStreamRelay.DEFAULT_WRITER_STALL_TIMEOUT.toNanos();
-        assertEquals(Duration.ofSeconds(5).toNanos(), dependencyTimeout);
-        assertEquals(Duration.ofSeconds(30).toNanos(), writerStallBudget);
-        assertTrue(dependencyTimeout < writerStallBudget);
-        assertEquals(25_000_000_000L, writerStallBudget - dependencyTimeout);
+        assertEquals(Duration.ofSeconds(35).toNanos(), dependencyTimeout);
+        assertTrue(dependencyTimeout > writerStallBudget,
+                "receiver dependency timeout must outlast the sender writer-stall budget");
+        // The helper also stays consistent for custom (shorter) writer budgets and keeps its 5 s floor.
+        assertEquals(Duration.ofSeconds(7).toNanos(),
+                MultiStreamRelay.relayDependencyTimeoutNanos(Duration.ofSeconds(2)));
+        assertEquals(Duration.ofMillis(5_100).toNanos(),
+                MultiStreamRelay.relayDependencyTimeoutNanos(Duration.ofMillis(100)));
 
         LsfDependencyTracker tracker = new LsfDependencyTracker(dependencyTimeout,
                 LIMITS.maxPendingFrames(), LIMITS.maxPendingFrames());
@@ -212,12 +213,16 @@ class Phase3DependencyRelayAcceptanceTest {
                 realtime2, t0).isEmpty());
         assertEquals(2, manager.pendingFrames());
 
-        manager.checkTimeouts(t0 + dependencyTimeout - 1L); // 4.999999999 s: still waiting
+        // At the old 5 s point, and even at the 30 s writer budget, the receiver must still wait.
+        manager.checkTimeouts(t0 + Duration.ofSeconds(5).toNanos());
+        assertEquals(2, manager.pendingFrames());
+        manager.checkTimeouts(t0 + writerStallBudget - 1L);
+        assertEquals(2, manager.pendingFrames());
+        manager.checkTimeouts(t0 + dependencyTimeout - 1L);
         assertEquals(2, manager.pendingFrames());
         assertThrows(LsfPacketOrderingManager.OrderingException.class,
-                () -> manager.checkTimeouts(t0 + dependencyTimeout), "exactly 5 s: fail closed");
-        // That same sender delay is still 25 s inside the 30 s writer stall budget.
-        assertTrue(t0 + dependencyTimeout < t0 + writerStallBudget);
+                () -> manager.checkTimeouts(t0 + dependencyTimeout),
+                "exactly the post-stall dependency timeout: fail closed");
 
         // After timeout the session must be reset before reuse; a fresh target on the new
         // connection satisfies fresh waits normally and releases the dependent in order.

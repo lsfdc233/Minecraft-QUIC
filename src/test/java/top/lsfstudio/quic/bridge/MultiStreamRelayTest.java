@@ -566,9 +566,11 @@ class MultiStreamRelayTest {
                 return thread;
             });
             try {
+                // Use a short writer-stall budget so relayDependencyTimeoutNanos stays near the old
+                // 5 s wall-clock wait: max(5 s floor, 100 ms + 5 s margin) = 5.1 s.
                 Future<Boolean> result = pumpExecutor.submit(() -> MultiStreamRelay.pump(
                         fixture.localRelay, fixture.readers, fixture.relayOutputs, LIMITS,
-                        fixture.abortAction(), "relay-test-dependency-timeout"));
+                        fixture.abortAction(), "relay-test-dependency-timeout", java.time.Duration.ofMillis(100)));
                 long dependency = top.lsfstudio.quic.ordering.LsfFrameRef.encodeDependency(StreamType.REALTIME, 2L);
                 Frame interaction = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.INTERACTION,
                         StreamType.INTERACTION.defaultPriority(), 2L, dependency, 0x36, new byte[]{0x36, 1});

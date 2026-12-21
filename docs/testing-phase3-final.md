@@ -106,15 +106,11 @@
 - 本地 socket 读回 12 帧：全部各出现一次且与分配 Frame 相等（dependency 字段原样经 wire 保持）；**hot（S0/S1/S2）交付子序列严格等于分配顺序 C2,R2,I2,C3,C4,R3,I3,R4,C5**，即使 S2/S1 先到也不得越序；clean teardown、无 timeout/abort。
 - **S3/S4 边界**：E2、B2 在 hot 链尚未释放时就被交付（dependency=0，不被 pending hot 阻塞）。这证明“当前实现中 S3/S4 不在 hot 因果链中”，**不证明把 S3/S4 与 hot 流随意重排是游戏状态安全的**。Phase 3C 仍未做 S3/S4↔hot 流依赖：没有基于真实 Packet 语义的依赖分类表新增项（chunk 生命周期、玩家进出世界、维度切换、传送、实体交互等均未接），也未新增 epoch 字段/Chunk 生命周期依赖或完整游戏状态一致性验证。按路线要求“无法安全表示的复杂依赖，宁可暂时留在同一 Stream”，本轮不为 S3/S4 添加任何跨流 dependency。
 
-### 3.2 Timeout 失配（5 s vs 30 s）：可稳定复现
+### 3.2 Timeout 对齐（原 5 s vs 30 s 失配已修，后续 lead 跟进）
 
-`receiverDependencyTimeoutAtFiveSecondsPrecedesThirtySecondWriterStallBudget`：
-
-- 直接读取生产常量：`MultiStreamRelay.RELAY_DEPENDENCY_TIMEOUT_NANOS = 5 s`，`DEFAULT_WRITER_STALL_TIMEOUT = 30 s`，差值 **25 s**；断言 `5s < 30s`。
-- 用生产 5 s 超时的 `LsfDependencyTracker` + `LsfPacketOrderingManager` + 逻辑时钟（无 sleep）：t0 时让 S2#2(dep R2)、S1#2(dep C2) 先到并等待；`checkTimeouts(t0+5s-1ns)` 仍等待（pending=2）；`checkTimeouts(t0+5s)` 抛 `OrderingException`（fail-closed，pending 仍 2，调用方必须 reset）。
-- 即：**若发送端某 hot stream 的 writer 被卡 5 s（含）到 30 s 之间，接收端会在 5 s 先判依赖超时失败整个会话，而发送端 30 s writer stall watchdog 仍认为健康**。这是确定性的逻辑时钟复现；既有 `MultiStreamRelayTest.unresolvedInboundDependencyTimesOutAndFailsClosed` 另以真实 5 s 墙钟验证 relay watchdog fail→abort。
-- 结论：**Medium 风险仍开放**（硬编码、不可配置、与 30 s stall 预算不对齐）；本轮只固定复现与边界，不修改超时常量/策略，也不宣称已对齐。Fail-closed 至少不会错序/静默丢帧，但属于可用性取舍。
-- reset 后重新 prime，fresh S1 target 可正常释放新连接的 S2 等依赖；证实超时失败后不能复用同一个 ordering 状态。
+- 原先接受测试只复现了 `receiverDependencyTimeoutAtFiveSecondsPrecedesThirtySecondWriterStallBudget` 的 5 s < 30 s 失配；后续已实现 `MultiStreamRelay.relayDependencyTimeoutNanos(writerStallTimeout)`：接收端依赖等待 = `max(5 s floor, writerStallTimeout + 5 s margin)`。默认 writer stall 30 s → **依赖超时 35 s**，发送端 watchdog 先于接收端超时；测试中的短 writer-stall 预算也按同一公式缩放，避免再失配。
+- 新测试 `dependencyTimeoutOutlastsWriterStallBudgetAndFailsAfterIt`：默认 30 s→35 s；自定义 2 s→7 s、100 ms→5.1 s；逻辑时钟在 5 s/30 s 边界仍等待，35 s 精确 fail-closed；reset 后新 epoch 可恢复依赖交付。既有 `MultiStreamRelayTest.unresolvedInboundDependencyTimesOutAndFailsClosed` 已通过短 writer budget (100 ms→5.1 s) 墙钟验证。
+- 范围：解决“接收端比发送端先误杀”的时序失配；并没有新增可配置的依赖超时命令/配置项，真实高延迟/多玩家环境仍需后续实测。
 
 ### 3.3 Reconnect / epoch 隔离与默认 250 ms 边界
 
@@ -184,7 +180,7 @@
 - **H1 架构未改**：spill 关闭时 BULK 阻塞跨过高水位会停读全部 upload；spill 开启时若 BULK spill 配额满同样回退 upload pause（不丢帧但其他流暂时被挡）。所以仍不能宣称端到端“BULK 阻塞不阻塞 REALTIME”。
 - `LsfBackpressureController.evaluate` 仍没有线上调用者（relay 只用高水位 getter）；上游 Netty outbound 队列的实际上界/阻塞未测；Kwik SendBuffer/MAX_DATA/真实网络 backpressure 未测。
 - 无长时运行/内存增长/磁盘增长统计（只有有界配额与 clean 后 spill 文件删除的自动化断言）；无多玩家/高丢包/真实拥塞压力。
-- watchdog 仅在 abort 能解除 writer 阻塞的前提下有效（默认 30 s）；5 s dependency timeout 失配见 §3.2。
+- watchdog 仅在 abort 能解除 writer 阻塞的前提下有效（默认 30 s）；dependent timeout 已改为相对 writer stall（默认 35 s）见 §3.2。
 
 ## 6. 与路线 Phase 3 验收表的对账 / 仍未完成项
 
@@ -195,7 +191,7 @@
 | 低优先级不饥饿 | 核心：BULK 每 round 一次 / 大帧有限间隔内被服务；relay 阻塞后全量交付 | 不代表网络延迟/抖动下的 starvation 结论 |
 | 单流大 Frame / Writer 阻塞 | 核心单流 100000B 连续进度；relay CONTROL/BULK 阻塞时他流隔离；stall watchdog 既有测试 | 超过高水位 H1 仍全局暂停；watchdog 依赖 abort 解阻 |
 | 不同 Frame 大小公平性 | 不等固定大小 14000 次调用比例误差 <0.1pp（调度字节） | 只调度预算，不网络字节 |
-| S0/S1/S2 因果与 timeout | 新增 Router→wire→relay 重排因果测试通过；5s/30s 失配逻辑时钟可复现；reset epoch 隔离/250ms 边界通过 | timeout 失配 Medium **未修**；无真实重连/多玩家游戏验证 |
+| S0/S1/S2 因果与 timeout | Router→wire→relay 重排因果测试通过；**5s/30s 失配已修**：依赖超时=writer stalled+5s (默认35s)，逻辑时钟/墙钟测试通过；reset epoch 隔离/250ms 边界通过 | 无真实重连/多玩家游戏验证 |
 | S3/S4 扩展 | **未扩展**；仅证明 S3/S4 当前 dependency=0、不被 hot 链阻塞（这是边界，不是安全证明） | S3/S4↔hot 语义依赖、epoch、chunk 生命周期、完整游戏状态一致性全未做 |
 | Coalescing 真实 staged/replaced 证据与收益 | handler 级合成 burst：staged=16/replaced=15、16→1 帧、省 330 wire bytes、promise 全成；边界/容量/跨 turn 无合并测试通过 | **真实游戏 staged/replaced 仍为 0 观察**；CPU/staging 墙钟未测；真实收益未证；保留低收益可选；MC 类身份只 smoke 间接佐证 |
 | Backpressure 端到端有界 / 跨流隔离 | spill 启用下 BULK 实际 spill + 后续 INTERACTION 完整交付，40 BULK 全量 FIFO、无残留；CONTROL 阻塞其他四流仍写 | H1 高水位/spill 配额满全局暂停仍在；evaluate 未接线；无真实/长时资源测量 |
