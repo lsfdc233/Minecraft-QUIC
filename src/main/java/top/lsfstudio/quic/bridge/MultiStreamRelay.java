@@ -61,9 +61,9 @@ public final class MultiStreamRelay {
     private static final int MAILBOX_MAX_FRAMES = 4;
     private static final long MAILBOX_MAX_BYTES = 1024L * 1024L;
     /** A writer stuck in OutputStream.write/flush longer than this fails the session. */
-    private static final Duration DEFAULT_WRITER_STALL_TIMEOUT = Duration.ofSeconds(30);
+    static final Duration DEFAULT_WRITER_STALL_TIMEOUT = Duration.ofSeconds(30);
     /** Real-wiring dependency wait is intentionally larger than the 250 ms pure-core default. */
-    private static final long RELAY_DEPENDENCY_TIMEOUT_NANOS = Duration.ofSeconds(5).toNanos();
+    static final long RELAY_DEPENDENCY_TIMEOUT_NANOS = Duration.ofSeconds(5).toNanos();
 
     /**
      * Package-private point-in-time spill counters for Phase 4A acceptance harnesses. Production
@@ -75,6 +75,37 @@ public final class MultiStreamRelay {
         static SpillMetrics disabled() {
             return new SpillMetrics(false, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
         }
+    }
+
+    /**
+     * Package-private Phase 3 acceptance sample of one scheduler-to-mailbox admission.
+     * {@code mailboxesAfter} is the selected stream's mailbox depth immediately after admission.
+     */
+    record SchedulerHandoff(long index, StreamType stream, int frameBytes, int mailboxFramesAfter) {
+    }
+
+    /** Package-private Phase 3 acceptance sample after a writer finished write+flush and polled its mailbox. */
+    record WriterCompletion(StreamType stream, int frameBytes, int mailboxFramesAfter) {
+    }
+
+    /**
+     * Optional package-private diagnostic observer (null for every production call). Callbacks run
+     * synchronously on relay threads and never while the relay lock is held. Deterministic
+     * acceptance tests may gate the scheduler thread inside onSchedulerReady/onSchedulerHandoff and
+     * wake it from another thread; production callers pass null, leaving the relay unchanged.
+     */
+    interface RelayProgressObserver {
+        /** Called once at scheduler-thread start, before the first scheduling decision. */
+        default void onSchedulerReady() { }
+
+        /** Called after a queue head was admitted to the selected stream mailbox (outside the relay lock). */
+        default void onSchedulerHandoff(SchedulerHandoff handoff) { }
+
+        /** Called after a writer completed write+flush and polled the mailbox (outside the relay lock). */
+        default void onWriterCompleted(WriterCompletion completion) { }
+
+        /** Called by the upload reader once all local frames were admitted and local EOF was observed. */
+        default void onUploadEof() { }
     }
 
     private MultiStreamRelay() {
@@ -152,6 +183,24 @@ public final class MultiStreamRelay {
                         Duration writerStallTimeout,
                         LsfSpillPolicy spillPolicy,
                         Consumer<SpillMetrics> spillObserver) {
+        return pump(local, remoteReaders, remoteOutputs, limits, remoteAbort, threadName,
+                writerStallTimeout, spillPolicy, spillObserver, null);
+    }
+
+    /**
+     * Package-private acceptance/diagnostic overload adding a scheduler/writer progress observer.
+     * {@code progressObserver} may be null; production callers use the public overloads above.
+     */
+    static boolean pump(Socket local,
+                        Map<StreamType, FrameInputStream> remoteReaders,
+                        Map<StreamType, OutputStream> remoteOutputs,
+                        ProtocolLimits limits,
+                        Runnable remoteAbort,
+                        String threadName,
+                        Duration writerStallTimeout,
+                        LsfSpillPolicy spillPolicy,
+                        Consumer<SpillMetrics> spillObserver,
+                        RelayProgressObserver progressObserver) {
         Objects.requireNonNull(local, "local");
         Objects.requireNonNull(remoteReaders, "remoteReaders");
         Objects.requireNonNull(remoteOutputs, "remoteOutputs");
@@ -318,6 +367,11 @@ public final class MultiStreamRelay {
                     }
                 }
                 localEof.set(true);
+                if (progressObserver != null) {
+                    // All local frames were read and admitted by now; deterministic tests wait on this
+                    // before letting the scheduler make its first decision.
+                    progressObserver.onUploadEof();
+                }
                 synchronized (lock) {
                     localInputDone.set(true);
                     lock.notifyAll();
@@ -352,11 +406,20 @@ public final class MultiStreamRelay {
         // one pre-encoded frame to that stream's bounded mailbox. Writers own blocking IO. ----
         Thread schedulerThread = Thread.ofPlatform().daemon().name(threadName + "-scheduler").unstarted(() -> {
             try {
+                if (progressObserver != null) {
+                    progressObserver.onSchedulerReady();
+                }
+                long handoffIndex = 0L;
                 while (true) {
+                    StreamType handedOff = null;
+                    int handedOffBytes = 0;
+                    int handedOffMailboxFrames = 0;
+                    boolean drained = false;
                     synchronized (lock) {
                         while (!failed.get()) {
                             if (localInputDone.get() && !hasPendingOutbound(queues, mailboxes, spill)) {
-                                return;
+                                drained = true;
+                                break;
                             }
                             EnumMap<StreamType, Integer> candidates = new EnumMap<>(StreamType.class);
                             for (StreamType type : StreamType.values()) {
@@ -387,8 +450,20 @@ public final class MultiStreamRelay {
                                 flow.blockStream(selected);
                             }
                             lock.notifyAll(); // upload backpressure wait + selected writer mailbox wait
+                            handedOff = selected;
+                            handedOffBytes = entry.wireSize();
+                            handedOffMailboxFrames = mailboxes.get(selected).size();
+                            break; // release the relay lock before optional observer/test gating
                         }
-                        return; // failed
+                    }
+                    if (drained || handedOff == null) {
+                        return; // all outbound work drained, or failed
+                    }
+                    if (progressObserver != null) {
+                        // Called outside the relay lock so a test observer may gate the scheduler thread
+                        // until the writer consumed the just-admitted mailbox frame, without deadlocking it.
+                        progressObserver.onSchedulerHandoff(new SchedulerHandoff(handoffIndex++, handedOff,
+                                handedOffBytes, handedOffMailboxFrames));
                     }
                 }
             } catch (InterruptedException e) {
@@ -412,6 +487,7 @@ public final class MultiStreamRelay {
                         try {
                             while (true) {
                                 LsfQueuedFrame entry;
+                                int mailboxFramesAfterCompletion;
                                 synchronized (lock) {
                                     while (mailboxes.get(type).isEmpty()) {
                                         // After local EOF the scheduler may still need to move queued
@@ -440,7 +516,12 @@ public final class MultiStreamRelay {
                                     if (flow.isStreamBlocked(type) && !mailboxIsFull(mailboxes.get(type), remaining)) {
                                         flow.unblockStream(type);
                                     }
+                                    mailboxFramesAfterCompletion = mailboxes.get(type).size();
                                     lock.notifyAll();
+                                }
+                                if (progressObserver != null) {
+                                    progressObserver.onWriterCompleted(new WriterCompletion(type, entry.wireSize(),
+                                            mailboxFramesAfterCompletion));
                                 }
                             }
                         } catch (InterruptedException e) {

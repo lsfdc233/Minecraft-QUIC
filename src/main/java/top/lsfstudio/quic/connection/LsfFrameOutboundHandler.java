@@ -49,6 +49,21 @@ public final class LsfFrameOutboundHandler extends ChannelOutboundHandlerAdapter
     private boolean closeListenerInstalled;
     private boolean loggedFirstStaged;
     private boolean loggedFirstCoalesced;
+    // Package-private deterministic acceptance counters; only read from the handler's event loop.
+    private long stagedOffers;
+    private long replacedOffers;
+    private long emittedFrames;
+
+    /**
+     * Package-private Phase 3 acceptance snapshot: staged offers accepted into pre-sequence staging,
+     * offers that replaced an unsent same-slot tail, and frames actually emitted by staging flush.
+     */
+    record CoalescingCounters(long stagedOffers, long replacedOffers, long emittedFrames) {
+    }
+
+    CoalescingCounters coalescingCounters() {
+        return new CoalescingCounters(stagedOffers, replacedOffers, emittedFrames);
+    }
 
     public LsfFrameOutboundHandler(LsfConnectionContext context) {
         this(context, LsfCoalescingRuntime.newPolicy());
@@ -148,6 +163,10 @@ public final class LsfFrameOutboundHandler extends ChannelOutboundHandlerAdapter
             flushPending(ctx);
             outcome = coalescer.offer(descriptor, staged, System.nanoTime());
         }
+        stagedOffers++;
+        if (outcome == LsfPacketCoalescer.OfferOutcome.REPLACED) {
+            replacedOffers++;
+        }
         if (outcome == LsfPacketCoalescer.OfferOutcome.REPLACED && oldTail != null) {
             staged.promises.addAll(oldTail.payload().promises);
         }
@@ -224,6 +243,7 @@ public final class LsfFrameOutboundHandler extends ChannelOutboundHandlerAdapter
                         }
                     });
                     ctx.write(out, aggregate);
+                    emittedFrames++;
                     wrote = true;
                 } catch (Throwable failure) {
                     staged.fail(failure);
