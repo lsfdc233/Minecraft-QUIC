@@ -244,6 +244,26 @@ class QuicTransportIntegrationTest {
     }
 
     @Test
+    @Timeout(60)
+    void repeatedNormalSessionOpenCloseCyclesRemainUsable() throws Exception {
+        try (ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, echoHandler())) {
+            for (int cycle = 0; cycle < 16; cycle++) {
+                byte[] payload = ("short-session-cycle-" + cycle).getBytes();
+                try (QuicClientSession session = QuicClientTransport.connect(
+                        "127.0.0.1", server.port(), identity.pin())) {
+                    assertTrue(session.isOpen());
+                    assertArrayEquals(payload, exchange(session, payload));
+                }
+            }
+            // A final request after all short sessions closed must still succeed on the same server.
+            try (QuicClientSession last = QuicClientTransport.connect("127.0.0.1", server.port(), identity.pin())) {
+                byte[] payload = "after-short-cycles".getBytes();
+                assertArrayEquals(payload, exchange(last, payload));
+            }
+        }
+    }
+
+    @Test
     @Timeout(30)
     void serverForcedCloseWhileSessionActiveClosesClientSessionWithoutHang() throws Exception {
         ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, echoHandler());

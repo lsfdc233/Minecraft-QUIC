@@ -58,7 +58,7 @@
 - 自动 harness（真实 MultiStreamRelay + 真实 loopback TCP socket 对 + 真实 Frame v2 wire bytes + permit 控制的 BULK 输出 + 独立 FIFO consumer）**首次真实触发** spill。三组：单 session 负载、8 session 并发、300 轮部分排空 churn。
 - 结果全部 PASS：`appendedFrames>0`（732 / 1320 / 12242）、`deliveredFrames==appendedFrames`、最终 `pendingBytes=0`；BULK 阻塞时 REALTIME 到达；1500/2880/13000 BULK 帧逐帧 FIFO+payload 校验；真实文件扫描 ≤ per-stream/total quota；结束后 `sessionDirs=0, files=0`。
 - 新增包内 `MultiStreamRelay.SpillMetrics` observer 重载 + `LsfStreamSpill.Stats`（不改默认行为）；并修复**部分排空 churn 下文件可超配额**：append 前按需 `compactLane` 回收已消费前缀，新增 `LsfStreamSpillTest.partialDrainChurn...` 单测；长时验收 `compactions=16, truncations=1, peakMaxFileBytes=1,047,676 ≤ 1,048,576`（累计 appended 12.9 MB）。
-- 全量 **202 individual tests / 37 类 / 0 failures**（`gradlew.bat test`，48 s）；`Phase4ASpillAcceptanceTest` 3 tests **6.095 s**（<2 min）。
+- 全量 **203 individual tests / 37 类 / 0 failures**（`gradlew.bat test`，48 s）；`Phase4ASpillAcceptanceTest` 3 tests **6.095 s**（<2 min）。
 - 交付：`docs/testing-phase4-spill.md`、`docs/research/phase4-spill-performance.md`、`docs/evidence/spill-{load,multiplayer,long-running}-test.log`。
 - **边界**：自动 harness 不是 Youer/Minecraft 实机，也不是真实 Kwik/UDP 验收；无 CPU/磁盘 I/O profiling；长时是 300 轮/~5.1 s 而非小时级 soak；无 server-wide spill 配额；默认 `enabled=false` 未改，未据此决定默认开启。
 
@@ -94,3 +94,7 @@
 
 - `QuicTransportIntegrationTest.serverForcedCloseWhileSessionActiveClosesClientSessionWithoutHang`：真实 UDP server + active client session，先交换数据确认 session 活跃；直接 `server.close()`（关闭 transport 和 executor），确认 server transport closed，client `session.isOpen()` 在 5s 内变为 false，无 hang。
 - 范围：仅验证 forced server close 的客户端关闭路径；4D 其余场景（UDP 中断/恢复、网络切换、部分 FIN/reset 后会话清理、Minecraft 会话不自动恢复、线程/Spill/Dependency 泄漏计量）仍待。
+
+## 4D 补充：16 次正常短会话 open/exchange/close 循环（203 tests）
+
+- `QuicTransportIntegrationTest.repeatedNormalSessionOpenCloseCyclesRemainUsable`：同一真实 UDP server 上顺序 16 次 connect→echo exchange→close；随后第 17 个连接仍能正常 echo。验证正常短连接循环后 server 仍可用，不出现凭据/端口/会话额度枯竭。
