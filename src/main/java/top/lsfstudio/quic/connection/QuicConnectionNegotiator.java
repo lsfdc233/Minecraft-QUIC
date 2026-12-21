@@ -1,5 +1,10 @@
 package top.lsfstudio.quic.connection;
 
+import tech.kwik.core.QuicConnection;
+import top.lsfstudio.quic.diagnostics.LsfConnectionMetrics;
+import top.lsfstudio.quic.diagnostics.LsfDiagnosticsManager;
+import top.lsfstudio.quic.diagnostics.LsfQuicStatsSource;
+import top.lsfstudio.quic.diagnostics.LsfRole;
 import top.lsfstudio.quic.protocol.QuicProtocol;
 import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
 import top.lsfstudio.quic.transport.CertificatePin;
@@ -136,13 +141,18 @@ public final class QuicConnectionNegotiator {
         PinRotationPolicy dialPolicy = logicalPolicy.withoutEndpointBinding();
         QuicMultiStreamSession session = QuicClientTransport.connectMultiStream(
                 dialHost, dialPort, dialPolicy, options, limits, initTimeout);
+        LsfConnectionContext context = null;
         try {
-            LsfConnectionContext context = LsfConnectionContext.negotiatingMultiStream(
+            context = LsfConnectionContext.negotiatingMultiStream(
                     logicalHost, logicalPort, limits, session.router(), session::close);
+            registerClientDiagnostics(context, logicalHost, logicalPort, session.quicConnection());
             context.deferTransportCloseOnChannelInactive();
             context.markActive();
             return new NegotiatedMulti(session, context);
         } catch (RuntimeException e) {
+            if (context != null) {
+                context.close();
+            }
             session.close();
             throw e;
         }
@@ -206,15 +216,28 @@ public final class QuicConnectionNegotiator {
         // The pin was selected for the user-visible endpoint; the same fingerprint is the identity of the resolved one.
         PinRotationPolicy dialPolicy = logicalPolicy.withoutEndpointBinding();
         QuicClientSession session = QuicClientTransport.connect(dialHost, dialPort, dialPolicy, options);
+        LsfConnectionContext context = null;
         try {
-            LsfConnectionContext context = LsfConnectionContext.negotiating(
+            context = LsfConnectionContext.negotiating(
                     TransportMode.QUIC_PACKET_V2, logicalHost, logicalPort, limits, session::close);
+            registerClientDiagnostics(context, logicalHost, logicalPort, session.quicConnection());
             context.deferTransportCloseOnChannelInactive();
             context.markActive();
             return new Negotiated(session, context);
         } catch (RuntimeException e) {
+            if (context != null) {
+                context.close();
+            }
             session.close();
             throw e;
         }
+    }
+
+    /** Phase 5A: attach in-memory client diagnostics before the context becomes visible to Minecraft. */
+    private static void registerClientDiagnostics(LsfConnectionContext context, String logicalHost,
+                                                  int logicalPort, QuicConnection connection) {
+        LsfConnectionMetrics metrics = LsfDiagnosticsManager.attachContext(context, LsfRole.CLIENT);
+        metrics.attachQuicStats(LsfQuicStatsSource.of(connection));
+        metrics.setReconnectOrdinal(LsfDiagnosticsManager.recordClientSessionEstablished(logicalHost, logicalPort));
     }
 }
