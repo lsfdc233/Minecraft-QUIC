@@ -58,7 +58,7 @@
 - 自动 harness（真实 MultiStreamRelay + 真实 loopback TCP socket 对 + 真实 Frame v2 wire bytes + permit 控制的 BULK 输出 + 独立 FIFO consumer）**首次真实触发** spill。三组：单 session 负载、8 session 并发、300 轮部分排空 churn。
 - 结果全部 PASS：`appendedFrames>0`（732 / 1320 / 12242）、`deliveredFrames==appendedFrames`、最终 `pendingBytes=0`；BULK 阻塞时 REALTIME 到达；1500/2880/13000 BULK 帧逐帧 FIFO+payload 校验；真实文件扫描 ≤ per-stream/total quota；结束后 `sessionDirs=0, files=0`。
 - 新增包内 `MultiStreamRelay.SpillMetrics` observer 重载 + `LsfStreamSpill.Stats`（不改默认行为）；并修复**部分排空 churn 下文件可超配额**：append 前按需 `compactLane` 回收已消费前缀，新增 `LsfStreamSpillTest.partialDrainChurn...` 单测；长时验收 `compactions=16, truncations=1, peakMaxFileBytes=1,047,676 ≤ 1,048,576`（累计 appended 12.9 MB）。
-- 全量 **199 individual tests / 36 类 / 0 failures**（`gradlew.bat test`，48 s）；`Phase4ASpillAcceptanceTest` 3 tests **6.095 s**（<2 min）。
+- 全量 **200 individual tests / 37 类 / 0 failures**（`gradlew.bat test`，48 s）；`Phase4ASpillAcceptanceTest` 3 tests **6.095 s**（<2 min）。
 - 交付：`docs/testing-phase4-spill.md`、`docs/research/phase4-spill-performance.md`、`docs/evidence/spill-{load,multiplayer,long-running}-test.log`。
 - **边界**：自动 harness 不是 Youer/Minecraft 实机，也不是真实 Kwik/UDP 验收；无 CPU/磁盘 I/O profiling；长时是 300 轮/~5.1 s 而非小时级 soak；无 server-wide spill 配额；默认 `enabled=false` 未改，未据此决定默认开启。
 
@@ -78,3 +78,9 @@
 
 - `FrameDecoderHostileInputTest.everySingleByteMutationOfAValidFrameIsRejectedOrDecodesSafely`：对合法 Frame 的每个字节 offset 的每个非原值（256 值）逐一替换，全部只允许成功解码为合法 sequence 或 FrameFormatException，不泄漏 unchecked 异常；覆盖 header/flags/stream/priority/sequence/dependency/packetId/length/payload 的确定性变异矩阵。
 - 全量 199 tests / 36 suites。现有 FrameCodecTest 已覆盖 unknown type/stream/flags/非法 sequence/oversize 等确定性用例。真实 QUIC Stream Reset、并发出恶意连接/资源耗尽尚未做。
+
+## 4C 补充：真实 QUIC 并发恶意流 + Stream Reset（2026-12-21 晚，200 tests）
+
+- 新增 `QuicTransportIntegrationTest.concurrentMalformedStreamsAndResetsDoNotKillServerAndValidConnectionStillWorks`：真实 loopback UDP Kwik server，8 个并发 client session；每个 client 发送全零畸形 fixed header 并 flush、等待服务端 handler 接收后 `resetStream(42L)`；服务端 frame handler 必须观测到 8 个 format/read failure；随后同一 server 上新建正常 QUIC connection 发送合法 Frame 并收到回显（sequence/payload 校验）。证明恶意流/reset 不破坏 server、正常连接仍可用。
+- 经验：reset 若在服务端 accept/read 之前抢到，Kwik 可直接丢弃而不调 handler，所以测试在 flush 后留 200ms 让服务端读畸形头后再 reset（首次 observed=0 即此竞态）。
+- 仍待 4C：大量未完成 Frame/持续部分 Frame 超时、并发短连接/资源耗尽指标、真实服务器进程级崩溃验证等。

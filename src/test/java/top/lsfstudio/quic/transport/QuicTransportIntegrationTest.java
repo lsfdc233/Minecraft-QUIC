@@ -2,6 +2,12 @@ package top.lsfstudio.quic.transport;
 
 import org.junit.jupiter.api.BeforeAll;
 import tech.kwik.core.QuicStream;
+import top.lsfstudio.quic.protocol.v2.Frame;
+import top.lsfstudio.quic.protocol.v2.FrameCodec;
+import top.lsfstudio.quic.protocol.v2.FrameType;
+import top.lsfstudio.quic.protocol.v2.ProtocolLimits;
+import top.lsfstudio.quic.protocol.v2.StreamType;
+import top.lsfstudio.quic.stream.FrameInputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -13,14 +19,18 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -265,6 +275,73 @@ class QuicTransportIntegrationTest {
                 assertEquals(0, handlerCalls[0], "a unidirectional stream must never reach the bidirectional handler");
             } finally {
                 one.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(45)
+    void concurrentMalformedStreamsAndResetsDoNotKillServerAndValidConnectionStillWorks() throws Exception {
+        int hostileSessions = 8;
+        CountDownLatch rejected = new CountDownLatch(hostileSessions);
+        AtomicInteger observed = new AtomicInteger();
+        Consumer<QuicStream> frameHandler = stream -> {
+            try {
+                FrameInputStream in = new FrameInputStream(stream.getInputStream(), ProtocolLimits.PACKET_TRANSPORT);
+                Frame frame = in.readFrame();
+                if (frame != null) {
+                    OutputStream out = stream.getOutputStream();
+                    out.write(FrameCodec.encode(frame, ProtocolLimits.PACKET_TRANSPORT));
+                    out.close();
+                }
+            } catch (IOException malformedOrReset) {
+                observed.incrementAndGet();
+                rejected.countDown();
+            }
+        };
+        try (ServerHandle server = startServer(QuicServerTransport.DEFAULT_ALPN, frameHandler)) {
+            ExecutorService clients = Executors.newFixedThreadPool(4);
+            try {
+                List<Future<?>> tasks = new ArrayList<>();
+                for (int i = 0; i < hostileSessions; i++) {
+                    tasks.add(clients.submit(() -> {
+                        try (QuicClientSession bad = QuicClientTransport.connect(
+                                "127.0.0.1", server.port(), identity.pin())) {
+                            OutputStream out = bad.stream().getOutputStream();
+                            // Malformed fixed header magic; then abrupt send reset for the same stream.
+                            out.write(new byte[]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+                            out.flush();
+                            // Give the server handler a chance to accept/read the stream before the reset races it;
+                            // otherwise Kwik can discard a reset-before-accept stream without invoking the handler.
+                            Thread.sleep(200);
+                            bad.stream().resetStream(42L);
+                        } catch (IOException resetOrClose) {
+                            // A reset/close may race with the server; the server-side handler count is authoritative.
+                        }
+                        return null;
+                    }));
+                }
+                for (Future<?> task : tasks) {
+                    task.get(20, TimeUnit.SECONDS);
+                }
+            } finally {
+                clients.shutdownNow();
+            }
+            assertTrue(rejected.await(10, TimeUnit.SECONDS),
+                    "server must observe a format/read failure for every hostile stream; observed=" + observed.get());
+            assertEquals(hostileSessions, observed.get());
+            // The same server must still serve a valid Frame after the hostile concurrent connections.
+            try (QuicClientSession good = QuicClientTransport.connect("127.0.0.1", server.port(), identity.pin())) {
+                Frame probe = new Frame(FrameType.MINECRAFT_PACKET, 0, StreamType.CONTROL, 0,
+                        2L, 0L, 0x01, new byte[]{0x01});
+                OutputStream out = good.stream().getOutputStream();
+                out.write(FrameCodec.encode(probe, ProtocolLimits.PACKET_TRANSPORT));
+                out.flush();
+                FrameInputStream in = new FrameInputStream(good.stream().getInputStream(), ProtocolLimits.PACKET_TRANSPORT);
+                Frame echoed = in.readFrame();
+                assertNotNull(echoed);
+                assertEquals(2L, echoed.sequence());
+                assertArrayEquals(probe.payload(), echoed.payload());
             }
         }
     }
