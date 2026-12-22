@@ -1,0 +1,100 @@
+name: CI
+
+# Every push (any branch or tag), every pull request, and manual dispatches.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: Windows
+            os: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Show toolchain and verify a clean checkout
+        shell: pwsh
+        run: |
+          git rev-parse HEAD
+          $dirty = @(git status --porcelain=v1 --untracked-files=all)
+          if ($dirty.Count -gt 0) { throw "Checkout is not clean: $($dirty -join '; ')" }
+          if (Test-Path -LiteralPath '.research/local-maven') { throw 'CI checkout unexpectedly contains .research/local-maven; CI must resolve dependencies from upstream.' }
+          if (Test-Path -LiteralPath 'build') { throw 'CI checkout unexpectedly contains build/ before the clean build.' }
+          java -version
+          if ($IsWindows) { .\gradlew.bat --version } else { bash ./gradlew --version }
+
+      - name: Clean build and full tests (Linux)
+        if: runner.os == 'Linux'
+        run: ./gradlew clean build --no-build-cache --no-daemon --console=plain --stacktrace
+
+      - name: Clean build and full tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\gradlew.bat clean build --no-build-cache --no-daemon --console=plain --stacktrace
+
+      - name: Verify build side effects and restore tracked evidence logs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Phase4ASpillAcceptanceTest rewrites these tracked evidence logs on every test run.
+          # Any other tracked-file change is an unexpected build side effect and fails the job.
+          unexpected=$(git status --porcelain=v1 --untracked-files=all | grep -v '^ M docs/evidence/' || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::Clean build changed files outside docs/evidence/:"
+            printf '%s\n' "$unexpected"
+            exit 1
+          fi
+          git restore --worktree -- docs/evidence
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Collect JAR, SHA-256 and test summary
+        if: success()
+        shell: pwsh
+        run: ./scripts/ci/collect-artifacts.ps1
+
+      - name: Upload JAR and checksums
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lsf-quic-ci-${{ matrix.name }}
+          path: build/ci-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test results (always, including failing runs)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lsf-quic-test-results-${{ matrix.name }}
+          path: |
+            build/test-results/test/
+            build/reports/tests/test/
+            build/ci-artifacts/test-summary.txt
+          if-no-files-found: warn
+          retention-days: 14

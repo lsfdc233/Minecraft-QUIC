@@ -24,3 +24,6 @@ logs/
 # IDE
 .idea/
 *.iml
+
+# Phase 6E: local release bundle staged by scripts/release.ps1 (generated, never committed)
+/release/
