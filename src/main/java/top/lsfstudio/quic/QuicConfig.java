@@ -172,8 +172,13 @@ public final class QuicConfig {
     }
 
     public static Path resolveConfigPath(String configured) {
+        return resolveConfigPath(FMLPaths.CONFIGDIR.get(), configured);
+    }
+
+    /** Pure path-resolution seam: relative values resolve below {@code configDir}; absolute values stay absolute. */
+    static Path resolveConfigPath(Path configDir, String configured) {
         Path path = Path.of(configured);
-        return path.isAbsolute() ? path.normalize() : FMLPaths.CONFIGDIR.get().resolve(path).normalize();
+        return path.isAbsolute() ? path.normalize() : configDir.resolve(path).normalize();
     }
 
     public static Path certificatePath() {
