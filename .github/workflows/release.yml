@@ -1,0 +1,185 @@
+name: Release
+
+# Triggered only by pushing a v* tag. Maintainers create the annotated tag manually after review.
+# This workflow never creates, moves or pushes tags, and refuses to modify an existing release.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Validate tag and release inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      commit: ${{ steps.validate.outputs.commit }}
+      jar_name: ${{ steps.validate.outputs.jar_name }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+    steps:
+      - name: Checkout the pushed tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate tag, clean tree, tag commit and required release documents
+        id: validate
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw "Release workflow must run from a tag push; got ref type '$env:GITHUB_REF_TYPE'." }
+          if (Test-Path -LiteralPath '.research/local-maven') { throw 'Release checkout unexpectedly contains .research/local-maven; release builds must be clean-room.' }
+          if (Test-Path -LiteralPath 'build') { throw 'Release checkout unexpectedly contains build/ before the clean build.' }
+          ./scripts/release.ps1 -Tag $env:TAG -PreflightOnly
+
+  build:
+    name: Clean build from tag and stage release bundle
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the validated tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Re-check tag, clean tree and required documents before building
+        shell: pwsh
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          if (Test-Path -LiteralPath '.research/local-maven') { throw 'Release checkout unexpectedly contains .research/local-maven; release builds must be clean-room.' }
+          if (Test-Path -LiteralPath 'build') { throw 'Release checkout unexpectedly contains build/ before the clean build.' }
+          ./scripts/release.ps1 -Tag $env:TAG -PreflightOnly
+
+      - name: Show toolchain versions
+        shell: pwsh
+        run: |
+          java -version
+          bash ./gradlew --version
+
+      - name: Clean build and full tests from the tag
+        run: ./gradlew clean build --no-build-cache --no-daemon --console=plain --stacktrace
+
+      - name: Verify build side effects and restore tracked evidence logs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Phase4ASpillAcceptanceTest rewrites these tracked evidence logs on every test run.
+          # Any other tracked-file change is an unexpected build side effect and fails the job.
+          unexpected=$(git status --porcelain=v1 --untracked-files=all | grep -v '^ M docs/evidence/' || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::Clean build changed files outside docs/evidence/:"
+            printf '%s\n' "$unexpected"
+            exit 1
+          fi
+          git restore --worktree -- docs/evidence
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Stage release bundle (checksum, release notes, manifest)
+        shell: pwsh
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: ./scripts/release.ps1 -Tag $env:TAG
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lsf-quic-release-${{ needs.preflight.outputs.version }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload release build test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lsf-quic-release-test-results
+          path: |
+            build/test-results/test/
+            build/reports/tests/test/
+          if-no-files-found: warn
+          retention-days: 90
+
+  publish:
+    name: Publish immutable GitHub Release
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lsf-quic-release-${{ needs.preflight.outputs.version }}
+          path: release
+
+      - name: Verify staged bundle before publishing
+        shell: bash
+        env:
+          JAR_NAME: ${{ needs.preflight.outputs.jar_name }}
+        run: |
+          set -euo pipefail
+          set -- "$JAR_NAME" checksums.txt README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md release-notes.md release-manifest.json
+          expected_count=$#
+          for f in "$@"; do
+            if [ ! -f "release/$f" ]; then
+              echo "::error::Missing staged release file: $f"
+              exit 1
+            fi
+          done
+          actual_count=$(find release -maxdepth 1 -type f | wc -l | tr -d ' ')
+          if [ "$actual_count" -ne "$expected_count" ]; then
+            echo "::error::Unexpected file set in release/: expected $expected_count file(s), found $actual_count"
+            find release -maxdepth 1 -type f | sort
+            exit 1
+          fi
+          ( cd release && sha256sum -c checksums.txt )
+
+      - name: Publish GitHub Release for the existing tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          JAR_NAME: ${{ needs.preflight.outputs.jar_name }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::A GitHub Release for $TAG already exists; refusing to modify immutable release assets."
+            exit 1
+          fi
+
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release create "$TAG" --verify-tag --draft --prerelease --title "LSF QUIC Transport $VERSION" --notes-file release/release-notes.md
+          else
+            gh release create "$TAG" --verify-tag --draft --title "LSF QUIC Transport $VERSION" --notes-file release/release-notes.md
+          fi
+
+          set -- "release/$JAR_NAME" release/checksums.txt release/README.md release/CHANGELOG.md release/LICENSE release/THIRD_PARTY_NOTICES.md release/release-manifest.json
+          gh release upload "$TAG" "$@"
+          gh release edit "$TAG" --draft=false
+          gh release view "$TAG" --json url,isDraft,isPrerelease,assets
